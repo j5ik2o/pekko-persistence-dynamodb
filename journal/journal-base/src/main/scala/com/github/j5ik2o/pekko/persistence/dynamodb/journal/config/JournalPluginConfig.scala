@@ -165,26 +165,12 @@ object JournalPluginConfig extends LoggingSupport {
       queueEnable = config.as[Boolean](queueEnableKey),
       queueBufferSize = config.as[Int](queueBufferSizeKey),
       queueOverflowStrategy = {
-        config.as[String](queueOverflowStrategyKey).toLowerCase match {
-          case s if s == OverflowStrategy.dropHead.getClass.getSimpleName.toLowerCase() =>
-            OverflowStrategy.dropHead
-          case s if s == OverflowStrategy.dropTail.getClass.getSimpleName.toLowerCase() =>
-            OverflowStrategy.dropTail
-          case s if s == OverflowStrategy.dropBuffer.getClass.getSimpleName.toLowerCase() =>
-            OverflowStrategy.dropBuffer
-          case s if s == OverflowStrategy.dropNew.getClass.getSimpleName.toLowerCase() =>
-            logger.warn(
-              "DropNew is not recommended. It may be discontinued in the next version."
-            )
-            OverflowStrategy.dropNew
-          case s if s == OverflowStrategy.fail.getClass.getSimpleName.toLowerCase() =>
-            OverflowStrategy.fail
-          case s if s == OverflowStrategy.backpressure.getClass.getSimpleName.toLowerCase() =>
-            OverflowStrategy.backpressure
-          case _ =>
-            throw new IllegalArgumentException(
-              "queueOverflowStrategy is invalid"
-            )
+        QueueOverflowStrategySetting.parse(config.as[String](queueOverflowStrategyKey)) match {
+          case Right((strategy, notice)) =>
+            notice.foreach(message => logger.warn(message))
+            strategy
+          case Left(message) =>
+            throw new IllegalArgumentException(message)
         }
       },
       queueParallelism = config.as[Int](queueParallelismKey),

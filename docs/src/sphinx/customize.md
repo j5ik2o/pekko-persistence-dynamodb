@@ -1080,3 +1080,11 @@ j5ik2o.dynamo-db-????? {
   }
 }
 ```
+
+## Towards Pekko 2.0
+
+### `queue-overflow-strategy = "dropnew"`
+
+`dropnew` keeps the same meaning in 1.5.x and in 2.0.0, and you do not need to change this setting. Pekko
+deprecates `OverflowStrategy.dropNew`, which this value uses in 1.x, so the journal logs a notice that says so;
+2.0.0 will use `Source.queue(n)`, which Pekko documents as having the same semantics.

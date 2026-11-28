@@ -26,6 +26,11 @@ format does not change, Java stays at 8 or later, and Scala stays at 2.12, 2.13,
 
 - Pekko 1.7.1 and Scala 2.13.18 / 2.12.21: the library now builds and is tested against Pekko 1.7.1, with
   Scala 2.13.18, 2.12.21, and 3.6.4. The CI job names no longer carry the Scala patch version.
+- Pekko 1.7.1: `queue-overflow-strategy = "dropnew"` keeps working with the same meaning in 1.5.x and
+  2.0.0, and you do not need to change it. Pekko deprecates `OverflowStrategy.dropNew`, which this value uses in 1.x,
+  so the journal logs a notice that says so; 2.0.0 will use `Source.queue(n)`, which Pekko documents as having the
+  same semantics. The values are now compared in the root locale, so `"FAIL"` is also accepted under a Turkish or
+  Azerbaijani default locale, and a value with a dotted capital `İ`, which only those locales accepted, is now refused.
 
 - Key migration tools (#1028): `--max-rate` must be a finite number of at least 0.001; a lower value made the rate
   limiter stop pacing after its first request, and `Infinity` did not limit at all. A row under an unknown key names

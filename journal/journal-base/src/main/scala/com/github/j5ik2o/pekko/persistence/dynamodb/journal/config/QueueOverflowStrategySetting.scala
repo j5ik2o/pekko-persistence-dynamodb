@@ -17,7 +17,31 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal.config
 
 import org.apache.pekko.stream.OverflowStrategy
 
-// Placeholder so that the red tests of 1.5.0 (U2) compile; the implementation replaces it.
+import java.util.Locale
+import scala.annotation.nowarn
+
 private[config] object QueueOverflowStrategySetting {
-  def parse(value: String): Either[String, (OverflowStrategy, Option[String])] = ???
+
+  /** The notice that `JournalPluginConfig.fromConfig` logs for `dropnew` (design of 1.5.0, section 3.4). */
+  val DropNewNotice: String =
+    "queue-overflow-strategy = \"dropnew\" keeps the same meaning in pekko-persistence-dynamodb 2.0.0, so you do not need to change this setting. Pekko deprecates OverflowStrategy.dropNew, which 1.x uses for this value, and 2.0.0 uses Source.queue(n), which Pekko documents as having the same semantics."
+
+  private val Values: Seq[String] = Seq("drophead", "droptail", "dropbuffer", "dropnew", "fail", "backpressure")
+
+  def parse(value: String): Either[String, (OverflowStrategy, Option[String])] =
+    value.toLowerCase(Locale.ROOT) match {
+      case "drophead"   => Right((OverflowStrategy.dropHead, None))
+      case "droptail"   => Right((OverflowStrategy.dropTail, None))
+      case "dropbuffer" => Right((OverflowStrategy.dropBuffer, None))
+      case "dropnew"    =>
+        // Pekko 1.x `dropNew`; in 2.0.0 this value moves to `Source.queue(n)` (design of 1.5.0, section 12).
+        @nowarn("cat=deprecation") val strategy = OverflowStrategy.dropNew
+        Right((strategy, Some(DropNewNotice)))
+      case "fail"         => Right((OverflowStrategy.fail, None))
+      case "backpressure" => Right((OverflowStrategy.backpressure, None))
+      case _ =>
+        Left(
+          s"""queue-overflow-strategy is invalid: "$value" is not one of ${Values.mkString(", ")}"""
+        )
+    }
 }
