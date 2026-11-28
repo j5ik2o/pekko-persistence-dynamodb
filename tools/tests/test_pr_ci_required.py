@@ -1,6 +1,8 @@
 """Tests for the "Verify required results" step of the PR CI Required job in ci.yml."""
+import itertools
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import subprocess
@@ -20,9 +22,11 @@ PYYAML_REASON = (
 )
 
 CI = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
-SCALA_VERSIONS = ("2.12.20", "2.13.16", "3.6.4")
-MATRIX = [f"test ({jdk}, {scala})" for jdk in (11, 17, 19) for scala in SCALA_VERSIONS]
-MIMA = [f"mima ({scala})" for scala in SCALA_VERSIONS]
+# The job names carry the Scala line without the patch version, so that a patch upgrade keeps the names that the
+# branch protection requires (design of 1.5.0, section 1.4).
+SCALA_LINES = ("2.12", "2.13", "3.6")
+MATRIX = [f"test ({jdk}, {scala})" for jdk in (11, 17, 19) for scala in SCALA_LINES]
+MIMA = [f"mima ({scala})" for scala in SCALA_LINES]
 
 
 def job(name, step, status="completed", conclusion="success", step_conclusion="success"):
@@ -260,6 +264,57 @@ class PrCiRequiredTests(unittest.TestCase):
         result, reads = self.run_step(RUN_QUINT="true", QUINT_RESULT="success")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(reads, 6)
+
+
+def expand(matrix):
+    """The combinations that GitHub Actions builds from a strategy.matrix, with its rules for include and exclude.
+
+    An include entry adds its values to every combination whose original values it does not change; when it fits no
+    combination, it becomes a combination of its own. Values compare with their YAML types, as GitHub compares them.
+    """
+    keys = [key for key in matrix if key not in ("include", "exclude")]
+    combos = [dict(zip(keys, values)) for values in itertools.product(*(matrix[key] for key in keys))]
+    for entry in matrix.get("exclude", []):
+        combos = [c for c in combos if not all(key in c and c[key] == value and type(c[key]) is type(value)
+                                               for key, value in entry.items())]
+    original = list(combos)
+    for entry in matrix.get("include", []):
+        fits = [c for c in original if all(c[key] == value and type(c[key]) is type(value)
+                                           for key, value in entry.items() if key in keys)]
+        for combo in fits:
+            combo.update({key: value for key, value in entry.items() if key not in keys})
+        if not fits:
+            combos.append(dict(entry))
+    return combos
+
+
+def render(name, combo):
+    """The job name with each ${{ matrix.<key> }} replaced by the value of the combination."""
+    def value(match):
+        key = match.group(1)
+        if key not in combo:
+            raise AssertionError(f"{name!r} uses matrix.{key}, which the combination {combo} does not have")
+        return str(combo[key])
+    return re.sub(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", value, name)
+
+
+@unittest.skipUnless(HAVE_PYYAML, PYYAML_REASON)
+class CiJobNameTests(unittest.TestCase):
+    def test_test_and_mima_jobs_are_named_by_the_scala_line_without_the_patch_version(self):
+        jobs = yaml.safe_load(CI.read_text())["jobs"]
+        names = []
+        for job_id in ("test", "mima"):
+            job = jobs[job_id]
+            self.assertIn("name", job, f"jobs.{job_id} has no name, so GitHub builds the name from every matrix value "
+                                       "including those that include adds")
+            for combo in expand(job["strategy"]["matrix"]):
+                self.assertIsInstance(combo.get("scala"), str,
+                                      f"jobs.{job_id}: scala of {combo} must be a quoted string (2.10 reads as 2.1)")
+                self.assertIn("scala-version", combo, f"jobs.{job_id}: {combo} has no scala-version for sbt")
+                self.assertEqual(combo["scala"], ".".join(str(combo["scala-version"]).split(".")[:2]),
+                                 f"jobs.{job_id}: scala of {combo} is not its scala-version without the patch")
+                names.append(render(job["name"], combo))
+        self.assertEqual(sorted(names), sorted(MATRIX + MIMA))
 
 
 if __name__ == "__main__":
