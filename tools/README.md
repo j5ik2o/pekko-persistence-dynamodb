@@ -45,7 +45,7 @@ Eight tests in `tools/tests/test_landing_effects.py` and every test in `tools/te
 ```sh
 python3 tools/ppd-evidence.py collect --repo j5ik2o/pekko-persistence-dynamodb \
   --pr 123 --reviewed-head FULL_SHA --required-check lint \
-  --required-check 'test (11, 2.13.16)' --output /tmp/pr-evidence.json
+  --required-check 'test (11, 2.13)' --output /tmp/pr-evidence.json
 python3 tools/ppd-evidence.py pr /tmp/pr-evidence.json
 python3 tools/ppd-evidence.py git --output /tmp/worktree-evidence.json
 python3 -m unittest discover -s tools/tests -v

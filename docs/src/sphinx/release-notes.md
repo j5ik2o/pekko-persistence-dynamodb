@@ -13,6 +13,20 @@ Replace `v1.4.0` and `<SHA>` with the approved version and commit. If the lookup
 
 ## Unreleased
 
+```{admonition} Pekko 1.7.1 and Scala 2.13.18
+:class: warning
+
+pekko-persistence-dynamodb 1.5.0 pulls in Pekko 1.7.1. Align every other Pekko component on the class path,
+including the ones that other libraries pull in transitively, to 1.7.1: Pekko has long refused to start an
+ActorSystem when components of different versions are present (pekko.fail-mixed-versions = on, already the
+default in 1.1.1), and that failure appears when the ActorSystem starts, not at compile time. Users of Scala
+2.13 need Scala 2.13.18 or later, whatever build tool they use. No migration of stored data is needed, the data
+format does not change, Java stays at 8 or later, and Scala stays at 2.12, 2.13, and 3.
+```
+
+- Pekko 1.7.1 and Scala 2.13.18 / 2.12.21: the library now builds and is tested against Pekko 1.7.1, with
+  Scala 2.13.18, 2.12.21, and 3.6.4. The CI job names no longer carry the Scala patch version.
+
 - Key migration tools (#1028): `--max-rate` must be a finite number of at least 0.001; a lower value made the rate
   limiter stop pacing after its first request, and `Infinity` did not limit at all. A row under an unknown key names
   the default format locale among the possible causes, and `--reverse --verify` says that it checks the shared keys of
