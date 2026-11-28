@@ -50,7 +50,9 @@ import software.amazon.awssdk.services.dynamodb.DynamoDbClient
 import software.amazon.awssdk.services.dynamodb.model.{ AttributeValue, DeleteItemRequest, ScanRequest }
 
 import java.net.URI
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.Await
@@ -78,9 +80,11 @@ object RejectedJournalRowSpec extends DockerAssignedPort {
 
     /** The event of the same persistence id and sequence number with the message bytes and the `ordering` of this
       * write, written by another write before it: the set U* of the #1026 design. W-S would take it for this write; the
-      * owner chose W-T, whose `write-token` tells it from this write, so it is an event of another write.
+      * owner chose W-T, whose `write-token` tells it from this write, so it is an event of another write. With
+      * `anotherToken` the row carries the valid `write-token` that the other write put, a token of its own and not the
+      * one of this write; without it the row carries none, as a row of a release before the token does.
       */
-    case object SameBytesAndOrdering extends KeyState
+    final case class SameBytesAndOrdering(anotherToken: Boolean) extends KeyState
   }
 
   /** What happens to the PutItem of one row on its way (the sets F_resend and F_put of the #1026 design). */
@@ -135,6 +139,8 @@ object RejectedJournalRowSpec extends DockerAssignedPort {
       result: Try[Long],
       lostResponses: Set[Long],
       after: Map[Long, Option[Stored]],
+      seededTokens: Map[Long, Vector[Byte]] = Map.empty,
+      tokensAfter: Map[Long, Option[Vector[Byte]]] = Map.empty,
       retriedBySdk: Set[Long] = Set.empty,
       lostDeleteResponses: Int = 0,
       lostDeleteKeys: Set[RowKey] = Set.empty,
@@ -376,9 +382,11 @@ final class RejectedJournalRowSpec
   private def storedOf(row: JournalRow): Stored =
     Stored(row.persistenceId.asString, row.sequenceNumber.value, row.deleted, row.message.toVector, row.ordering)
 
-  /** Puts `row` under the key of (`keyId`, `keySequenceNr`) without a condition, as another write did before. */
-  private def seed(keyId: String, keySequenceNr: Long, row: JournalRow): Unit = {
-    val item = directStore.rowCodec.encode(row, keyOf(keyId, keySequenceNr))
+  /** Puts `row` under the key of (`keyId`, `keySequenceNr`) without a condition, as another write did before, with the
+    * `write-token` of that write when `token` is given.
+    */
+  private def seed(keyId: String, keySequenceNr: Long, row: JournalRow, token: Option[Vector[Byte]]): Unit = {
+    val item = directStore.rowCodec.encode(row, keyOf(keyId, keySequenceNr), token)
     await(direct.run(Operation.Put(schema.table, item, None))) shouldBe OperationResult.Written(1)
     ()
   }
@@ -394,6 +402,26 @@ final class RejectedJournalRowSpec
         )
       case other => fail(s"unexpected result of a GetItem: $other")
     }
+
+  /** The `write-token` of the row under the key, read as the table keeps it; `decode` does not read it. */
+  private def readToken(persistenceId: String, sequenceNr: Long): Option[Vector[Byte]] =
+    await(direct.run(Operation.Get(schema.table, keyOf(persistenceId, sequenceNr), consistentRead = true))) match {
+      case OperationResult.Item(item) =>
+        item.flatMap(_.get(schema.writeToken)).map {
+          case DdbValue.Bin(bytes) => bytes
+          case other               => fail(s"the write-token of $persistenceId/$sequenceNr is not binary: $other")
+        }
+      case other => fail(s"unexpected result of a GetItem: $other")
+    }
+
+  /** A token of another write, made as the store makes the token of a write: 16 bytes of a random UUID. */
+  private def tokenOfAnotherWrite(): Vector[Byte] = {
+    val uuid   = UUID.randomUUID()
+    val buffer = ByteBuffer.allocate(16)
+    buffer.putLong(uuid.getMostSignificantBits)
+    buffer.putLong(uuid.getLeastSignificantBits)
+    buffer.array().toVector
+  }
 
   private def write(store: JournalRowStore, rows: Seq[JournalRow]): Try[Long] =
     Try(Await.result(store.write(rows).runWith(Sink.last), timeout))
@@ -440,11 +468,15 @@ final class RejectedJournalRowSpec
           Some(seq -> row(pid, seq, s"other-write-$pid-$seq", deleted, ordering - 1))
         case KeyState.OtherWrite(deleted, true) =>
           Some(seq -> written(seq).copy(deleted = deleted, ordering = ordering - 1))
-        case KeyState.SameBytesAndOrdering =>
+        case KeyState.SameBytesAndOrdering(_) =>
           Some(seq -> written(seq).copy())
       }
     }
-    seededRows.foreach { case (seq, seeded) => seed(pid, seq, seeded) }
+    val seededTokens = writeCase.rows
+      .zip(sequences).collect { case (RowCase(KeyState.SameBytesAndOrdering(true), _), seq) =>
+        seq -> tokenOfAnotherWrite()
+      }.toMap
+    seededRows.foreach { case (seq, seeded) => seed(pid, seq, seeded, seededTokens.get(seq)) }
 
     def eventsWith(fault: PutFault): Set[(String, Long)] =
       writeCase.rows.zip(sequences).collect { case (rowCase, seq) if rowCase.fault == fault => pid -> seq }.toSet
@@ -464,6 +496,8 @@ final class RejectedJournalRowSpec
       result = result,
       lostResponses = adapter.lostResponses.map(_._2),
       after = sequences.map(seq => seq -> readKey(pid, seq)).toMap,
+      seededTokens = seededTokens,
+      tokensAfter = sequences.map(seq => seq -> readToken(pid, seq)).toMap,
       retriedBySdk = adapter.retriedBySdk.map(_._2),
       lostDeleteResponses = adapter.lostDeleteResponses.size,
       lostDeleteKeys = adapter.lostDeleteResponses,
@@ -477,7 +511,7 @@ final class RejectedJournalRowSpec
     * `write-token` is not the one of this write.
     */
   private def isOtherWrite(state: KeyState): Boolean =
-    state.isInstanceOf[KeyState.OtherWrite] || state == KeyState.SameBytesAndOrdering
+    state.isInstanceOf[KeyState.OtherWrite] || state.isInstanceOf[KeyState.SameBytesAndOrdering]
 
   /** The failure that the design gives when rows were refused: `DuplicateJournalEventsException` with the sequence
     * numbers of every event of another write when there is one, otherwise the `KeyConflict` of the row of another id
@@ -503,13 +537,21 @@ final class RejectedJournalRowSpec
         )
     }
 
-  /** Every row that another write put there is unchanged: the write replaces no row, of its own id or another. */
-  private def expectSeededRowsUnchanged(played: Played, except: Set[Long] = Set.empty): Unit =
+  /** Every row that another write put there is unchanged: the write replaces no row, of its own id or another, and a
+    * row seeded with the `write-token` of another write keeps that token.
+    */
+  private def expectSeededRowsUnchanged(played: Played, except: Set[Long] = Set.empty): Unit = {
     played.seeded.foreach { case (seq, seeded) =>
       if (!except(seq)) withClue(s"the row seeded under sequence number $seq: ") {
         played.after(seq) shouldBe Some(seeded)
       }
     }
+    played.seededTokens.foreach { case (seq, token) =>
+      if (!except(seq)) withClue(s"the write-token of the row seeded under sequence number $seq: ") {
+        played.tokensAfter(seq) shouldBe Some(token)
+      }
+    }
+  }
 
   /** The fault was injected: each row whose response the case loses had a request applied and its response lost. */
   private def expectLostAsPlanned(writeCase: WriteCase, played: Played): Unit =
@@ -729,28 +771,36 @@ final class RejectedJournalRowSpec
 
     /** W-T: the row has the message bytes and the `ordering` of this write, as a `PersistentRepr` serializer without
       * the writerUuid and the same millisecond give, but not its `write-token`. The write fails and keeps it. Under W-S
-      * both writes would report the event as written. main rewrites it and succeeds.
+      * both writes would report the event as written. main rewrites it and succeeds. The review of #1055 (the third
+      * review) asks for a row that carries a valid `write-token` of the other write too: a write that took any token as
+      * its own would count that row as written. The row keeps the token it had, and an old row without a token stays
+      * without one.
       *
       * Quint: `markBlindTest` (the version `MarkBlind`), invariant `noDoubleAck`.
       */
-    "fail with DuplicateJournalEventsException and keep the row" in {
-      val writeCase = scenario(RowCase(KeyState.SameBytesAndOrdering, PutFault.NoFault))
-      val played    = play(writeCase)
-      expectClassified(writeCase, played)
-      failureOf(played) shouldBe a[DuplicateJournalEventsException]
-    }
+    for ((anotherToken, carrying) <- Seq(true -> "the token of the other write", false -> "no token, as an old row")) {
+      s"fail with DuplicateJournalEventsException and keep the row, which carries $carrying" in {
+        val writeCase = scenario(RowCase(KeyState.SameBytesAndOrdering(anotherToken), PutFault.NoFault))
+        val played    = play(writeCase)
+        expectClassified(writeCase, played)
+        failureOf(played) shouldBe a[DuplicateJournalEventsException]
+        played.tokensAfter(1L) shouldBe played.seededTokens.get(1L)
+      }
 
-    /** W-T: another row of the call is refused by a row of another id, so the write fails and undoes what it put. The
-      * row of U* was not put by this write, and stays. Under W-S the undo would delete it; main rewrites it and then
-      * deletes it in the undo of the `KeyConflict`, because its message bytes match.
-      *
-      * Quint: `markBlindUndoTest` (the version `MarkBlind`), invariant `noLossAcked`.
-      */
-    "keep the row when another row of the call fails the write" in {
-      val writeCase = scenario(RowCase(KeyState.SameBytesAndOrdering, PutFault.NoFault), otherIdKey)
-      val played    = play(writeCase)
-      expectClassified(writeCase, played)
-      failureOf(played) shouldBe a[DuplicateJournalEventsException]
+      /** W-T: another row of the call is refused by a row of another id, so the write fails and undoes what it put. The
+        * row of U* was not put by this write, and stays. Under W-S the undo would delete it; main rewrites it and then
+        * deletes it in the undo of the `KeyConflict`, because its message bytes match.
+        *
+        * Quint: `markBlindUndoTest` (the version `MarkBlind`), invariant `noLossAcked`.
+        */
+      s"keep the row, which carries $carrying, when another row of the call fails the write" in {
+        val writeCase =
+          scenario(RowCase(KeyState.SameBytesAndOrdering(anotherToken), PutFault.NoFault), otherIdKey)
+        val played = play(writeCase)
+        expectClassified(writeCase, played)
+        failureOf(played) shouldBe a[DuplicateJournalEventsException]
+        played.tokensAfter(1L) shouldBe played.seededTokens.get(1L)
+      }
     }
   }
 
@@ -853,7 +903,7 @@ final class RejectedJournalRowSpec
       * `noLossAcked`. main fails it where it replaces a row.
       */
     "refuse a row of U* as an event of another write, as W-T tells it by its write-token" in {
-      val withUStar = Gen.frequency(5 -> keyStates, 2 -> Gen.const(KeyState.SameBytesAndOrdering))
+      val withUStar = Gen.frequency(5 -> keyStates, 2 -> Gen.oneOf(true, false).map(KeyState.SameBytesAndOrdering(_)))
       forAll(writeCases(withUStar), minSuccessful(40)) { writeCase =>
         val played = play(writeCase)
         withClue(s"$writeCase -> ${played.result}: ") {

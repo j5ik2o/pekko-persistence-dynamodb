@@ -262,6 +262,67 @@ final class WriteTokenItemSizeSpec extends AnyFreeSpec with Matchers with Before
     }
   }
 
+  /** Seeds the JournalHead item of `persistenceId` with the event 1, as a write with the JournalHead leaves it. */
+  private def seedHead(table: InMemoryDdbAdapter): Unit =
+    table.seed(
+      headTable,
+      AttributeMap.of(
+        AttributeName("persistence-id") -> DdbValue.Str(persistenceId.asString),
+        AttributeName("sequence-nr")    -> DdbValue.Num(BigDecimal(1)),
+        AttributeName("events") -> DdbValue.L(
+          Vector(
+            DdbValue.M(
+              Vector(
+                "sequence-nr" -> DdbValue.Num(BigDecimal(1)),
+                "message"     -> DdbValue.Bin("e1".getBytes("UTF-8").toVector)
+              )
+            )
+          )
+        )
+      )
+    )
+
+  /** Review of #1055 (Codex, the third review): a write with the JournalHead puts its journal row with
+    * `rowCodec.encode(row, key)`, the encoding of `V2JournalRowWriteDriver.createTransactWriteItemsRequest`, which
+    * writes no write-token, and the transaction of an update sets the content of the row without adding one. The check
+    * of such an update counts no write-token: a row that the token alone would push over the limit is updated, and the
+    * row keeps no token. A row that a write without the JournalHead put keeps its token, and the update of that row
+    * counts it (the test below).
+    */
+  "an update with head mode does not count a write-token that the stored row does not carry" - {
+    for ((columnsName, columns) <- columnsByName) {
+      s"under $columnsName write-token column name" in {
+        val schema    = schemaOf(columns)
+        val tokenSize = tokenAttributeSize(schema)
+
+        def update(sizeWithoutToken: Int): (Either[Throwable, Unit], AttributeMap) = {
+          val table = newTables(schema)
+          seedHead(table)
+          val store = storeOver(schema, table, Some(headConfig))
+          table.seed(schema.table, store.rowCodec.encode(row(persistenceId, 1L, "e1", ordering = 1L), keyOf(store, 1L)))
+          storedAt(table, store, 1L).contains(schema.writeToken) shouldBe false
+          val updated = rowOfSize(schema, keyOf(store, 1L), 1L, sizeWithoutToken)
+          val result =
+            Await.ready(store.update(updated).runWith(Sink.head), 30.seconds).value.get.toEither.map(_ => ())
+          (result, storedAt(table, store, 1L))
+        }
+
+        val (overByTheToken, rowAfter) = update(limit + 1 - tokenSize)
+        withClue("the stored row carries no write-token, so the update fits: ") {
+          overByTheToken shouldBe Right(())
+        }
+        withClue("the update adds no write-token to the row: ") {
+          rowAfter.contains(schema.writeToken) shouldBe false
+        }
+        update(limit)._1 shouldBe Right(())
+        update(limit + 1)._1 match {
+          case Left(tooLarge: JournalHeadJournalRowTooLargeException) => tooLarge.itemSizeBytes shouldBe limit + 1
+          case other => fail(s"expected the journal row over the limit by one byte, got $other")
+        }
+      }
+    }
+  }
+
   "an update with head mode counts the write-token that the stored new event keeps" - {
     for ((columnsName, columns) <- columnsByName) {
       s"under $columnsName write-token column name" in {
@@ -270,23 +331,7 @@ final class WriteTokenItemSizeSpec extends AnyFreeSpec with Matchers with Before
 
         def update(sizeWithoutToken: Int): Either[Throwable, Unit] = {
           val table = newTables(schema)
-          table.seed(
-            headTable,
-            AttributeMap.of(
-              AttributeName("persistence-id") -> DdbValue.Str(persistenceId.asString),
-              AttributeName("sequence-nr")    -> DdbValue.Num(BigDecimal(1)),
-              AttributeName("events") -> DdbValue.L(
-                Vector(
-                  DdbValue.M(
-                    Vector(
-                      "sequence-nr" -> DdbValue.Num(BigDecimal(1)),
-                      "message"     -> DdbValue.Bin("e1".getBytes("UTF-8").toVector)
-                    )
-                  )
-                )
-              )
-            )
-          )
+          seedHead(table)
           val store = storeOver(schema, table, Some(headConfig))
           await(store.write(Seq(row(persistenceId, 1L, "e1", ordering = 1L))))
           storedAt(table, store, 1L).contains(schema.writeToken) shouldBe true
