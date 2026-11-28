@@ -128,7 +128,7 @@ object RejectedJournalRowSpec extends DockerAssignedPort {
   *   - the key holds the row that this write put there, and the response was lost: the retry counts as written;
   *   - the key holds the event of the same id and sequence number from another write: the write fails with
   *     `DuplicateJournalEventsException` and the row stays as it was;
-  *   - the key cannot be read again: the write fails with `KeyConflict`, whose cause is the failed read.
+  *   - the key cannot be read again: the write fails with `KeyConflict`, with the failed read suppressed in it.
   *
   * A soft delete (`deleted = true`) rewrites the event of the same id as before, and is neither classified nor undone.
   * When rows of more than one class refuse the write, `DuplicateJournalEventsException` wins, then the `KeyConflict` of
@@ -548,12 +548,14 @@ final class RejectedJournalRowSpec
     }
   }
 
-  private def causes(failure: Throwable): Vector[Throwable] =
-    Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).take(10).toVector
+  /** The design attaches the failed GetItem to the `KeyConflict` with `addSuppressed`: `KeyConflict` passes a null
+    * cause to `RuntimeException`, so `initCause` would throw, and a constructor with a cause would widen the public API.
+    */
+  private def suppressed(failure: Throwable): Vector[Throwable] = failure.getSuppressed.toVector
 
   "a rejected row whose key cannot be read again" should {
 
-    "fail with KeyConflict without the other id, with the failed read as its cause, and keep the stored row" in {
+    "fail with KeyConflict without the other id, with the failed read suppressed, and keep the stored row" in {
       val writeCase = scenario(otherWriteKey)
       val played    = play(writeCase, unreadable = Set(1L))
       expectSeededRowsUnchanged(played)
@@ -562,7 +564,7 @@ final class RejectedJournalRowSpec
           conflict.persistenceId shouldBe played.persistenceId
           conflict.sequenceNr shouldBe 1L
           conflict.conflictingPersistenceId shouldBe None
-          causes(conflict).exists(_.isInstanceOf[ReadFailed]) shouldBe true
+          suppressed(conflict).exists(_.isInstanceOf[ReadFailed]) shouldBe true
         case other => fail(s"expected KeyConflict, got $other")
       }
     }
