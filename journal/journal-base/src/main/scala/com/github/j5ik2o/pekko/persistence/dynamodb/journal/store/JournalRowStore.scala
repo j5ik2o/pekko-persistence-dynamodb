@@ -383,7 +383,8 @@ final class JournalRowStore(
     *
     * The failure is a `DuplicateJournalEventsException` of every `SameEvent` row when there is one, else the
     * `KeyConflict` of the refused row with the lowest sequence number, else the cause of the `Failed` row with the
-    * lowest sequence number, with the causes of the other `Failed` rows suppressed in it.
+    * lowest sequence number. Whichever failure is returned, the causes of the `Failed` rows and the failed reads of the
+    * `Unread` rows are suppressed in it, so a refusal does not hide that another row of the write failed too.
     */
   private def settle(settled: Vector[SettledRow]): Either[(Throwable, Vector[WriteEntry]), Long] = {
     val sameEvents = settled.collect { case SettledRow.SameEvent(entry) => entry }
@@ -392,12 +393,15 @@ final class JournalRowStore(
     if (sameEvents.isEmpty && conflicts.isEmpty && failed.isEmpty) {
       Right(settled.size.toLong)
     } else {
+      val otherCauses: Seq[Throwable] = failed.map(_._2) ++ conflicts.flatMap(_.conflict.readFailure)
       val error: Throwable =
         if (sameEvents.nonEmpty) {
-          new DuplicateJournalEventsException(
+          val duplicate = new DuplicateJournalEventsException(
             sameEvents.head.row.persistenceId.asString,
             sameEvents.map(_.row.sequenceNumber.value)
           )
+          addSuppressedDistinct(duplicate, otherCauses)
+          duplicate
         } else if (conflicts.nonEmpty) {
           val lowest = conflicts.minBy(_.entry.row.sequenceNumber.value)
           val failure = new JournalRowStoreException.KeyConflict(
@@ -406,9 +410,9 @@ final class JournalRowStore(
             lowest.conflict.conflictingPersistenceId,
             keyDescription(lowest.entry.key)
           )
-          // `KeyConflict` fixes its cause to null, so the failure of the GetItem that could not read the key is
-          // attached with `addSuppressed` instead (design (a-3b), S3).
-          lowest.conflict.readFailure.foreach(failure.addSuppressed)
+          // `KeyConflict` fixes its cause to null, so the failure of a GetItem that could not read a key is attached
+          // with `addSuppressed` instead (design (a-3b), S3).
+          addSuppressedDistinct(failure, otherCauses)
           failure
         } else {
           val lowestCause = failed.minBy(_._1.row.sequenceNumber.value)._2
