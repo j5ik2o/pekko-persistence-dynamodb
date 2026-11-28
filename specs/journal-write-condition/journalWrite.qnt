@@ -33,6 +33,7 @@ module journalWrite {
     | NoUnreadUndo  // mutant: NewOn that does not undo an Unread row
     | MarkBlind     // mutant: NewOn that tells rows apart only by id, number and deleted (W-S on a row of U*)
     | RejectAll     // broken: a condition that rejects even an empty key
+    | SkipUndoOnLate // mutant (review e): NewOn that skips the undo of a call in which a PutItem timed out
 
   type Shape = PerRow | OneAW   // each row its own AtomicWrite, or all rows of the call in one
 
@@ -60,6 +61,8 @@ module journalWrite {
     finished: Set[int],    // the units that finished
     report: Report,
     faulty: bool,          // the call went through writeTimedOut, undoFails or crashBeforeUndo (F_late, F_undo, F_crash)
+    timedOut: Set[int],    // the rows whose PutItem timed out on the client (F_late)
+    undoBroken: bool,      // the undo did not run to its end: undoFails or crashBeforeUndo (F_undo, F_crash)
     undid: bool,           // an undo of the call deleted a row (a ghost, for a witness)
   }
 
@@ -231,6 +234,7 @@ module journalWrite {
   action initNoUnreadUndo = initVers(Set(NoUnreadUndo))
   action initMarkBlind = initVers(Set(MarkBlind))
   action initRejectAll = initVers(Set(RejectAll))
+  action initSkipUndoOnLate = initVers(Set(SkipUndoOnLate))
   /** A rolling upgrade: one node runs main, the other the fix. */
   action initMixed = {
     nondet oldNode = NODES.oneOf()
@@ -258,7 +262,7 @@ module journalWrite {
       m + count <= MAX_SEQ,
       calls' = calls.put(t, {
         node: n, ver: v, seqs: seqs, unitOf: unitsOf(v, shape, seqs), out: seqs.mapBy(_ => Pending),
-        finished: Set(), report: Running, faulty: false, undid: false,
+        finished: Set(), report: Running, faulty: false, undid: false, timedOut: Set(), undoBroken: false,
       }),
       active' = active.set(n, t),
       nextToken' = t + 1,
@@ -332,7 +336,7 @@ module journalWrite {
     calls.has(t), calls.get(t).seqs.contains(s), calls.get(t).out.get(s) == Pending,
     val c = withOutcome(calls.get(t), s, Failed)
     all {
-      calls' = calls.set(t, { ...c, faulty: true }),
+      calls' = calls.set(t, { ...c, faulty: true, timedOut: c.timedOut.union(Set(s)) }),
       active' = if (c.report != Running) active.set(c.node, 0) else active,
       late' = late.union(Set((t, s))),
       fired' = fired.union(Set("writeTimedOut")),
@@ -406,12 +410,13 @@ module journalWrite {
 
   /** Unit `u` finishes: success, or the undo of `undoSet` and a failure. `undo` false: the undo fails (F_undo). */
   action finishWith(t: int, u: int, undo: bool): bool = all {
-    calls.has(t), unitReady(calls.get(t), u),
+    calls.has(t), calls.get(t).report != Crashed, unitReady(calls.get(t), u),
     val c = calls.get(t)
     val ok = unitOk(c, u)
-    val rows = if (ok or not(undo)) Set() else undoSet(c, u)
+    val rows = if (ok or not(undo) or (c.ver == SkipUndoOnLate and c.timedOut != Set())) Set() else undoSet(c, u)
     val newTable = undoRows(table, c, t, rows)
-    val c1 = { ...afterFinish(c, u, ok), faulty: c.faulty or (not(ok) and not(undo)), undid: c.undid or newTable != table }
+    val c1 = { ...afterFinish(c, u, ok), faulty: c.faulty or (not(ok) and not(undo)),
+               undoBroken: c.undoBroken or (not(ok) and not(undo)), undid: c.undid or newTable != table }
     all {
       not(undo) implies not(ok),
       table' = newTable,
@@ -433,7 +438,7 @@ module journalWrite {
     calls.has(t), calls.get(t).report == Running,
     unitIds(calls.get(t)).forall(u => calls.get(t).finished.contains(u) or unitReady(calls.get(t), u)),
     unitIds(calls.get(t)).exists(u => unitReady(calls.get(t), u) and not(unitOk(calls.get(t), u))),
-    calls' = calls.set(t, { ...calls.get(t), report: Crashed, faulty: true }),
+    calls' = calls.set(t, { ...calls.get(t), report: Crashed, faulty: true, undoBroken: true }),
     active' = active.set(calls.get(t).node, 0),
     fired' = fired.union(Set("crashBeforeUndo")),
     table' = table, initTable' = initTable, idxHist' = idxHist, stuck' = stuck, dax' = dax, nodeVer' = nodeVer,
@@ -526,6 +531,17 @@ module journalWrite {
       table.keys().forall(k => not(table.get(k).token == t and k > lo))
   })
 
+  /**
+   * J1 (ii) per row, and J1' for F_late: after a failed call whose undo ran to its end (no F_undo, no F_crash), a row
+   * with its mark is only one whose PutItem timed out and landed late. `noLeftoverAfterFailedCall` leaves out the whole
+   * call once one row timed out; this one still checks its other rows.
+   */
+  val noLeftoverButLate: bool = calls.keys().forall(t => {
+    val c = calls.get(t)
+    (c.report == FailedCall and not(c.undoBroken)) implies
+      table.keys().forall(k => table.get(k).token == t implies c.timedOut.contains(k))
+  })
+
   /** P9: no sequence number is settled twice (a row of the start, or two calls that reported success). */
   val noDoubleAck: bool = SEQS.forall(s => {
     val pre = if (initTable.has(s) and initTable.get(s).pid == P) 1 else 0
@@ -535,7 +551,7 @@ module journalWrite {
 
   val safety: bool = and {
     noOverwrite, noLossAcked, rejectOnlyOnTaken, noLeftoverAfterFailedCall, noPendingAfterFinish,
-    noLaterNumberAfterReject, noDoubleAck,
+    noLaterNumberAfterReject, noDoubleAck, noLeftoverButLate,
   }
 
   // ---- witnesses: each action fired, and the premises of the invariants were met
@@ -567,6 +583,16 @@ module journalWrite {
   /** A new event was refused by a soft deleted event (P1), and by a row of another id (I3, #1009). */
   val wRefusedBySoftDeleted: bool = rejections.exists(r => match r.held { | Holds(x) => x.deleted | Empty => false })
   val wRefusedByOtherId: bool = rejections.exists(r => match r.held { | Holds(x) => x.pid != P | Empty => false })
+  /** A failed call with a timed-out row left a row (the late one; the premise of noLeftoverButLate). */
+  val wLeftoverLate: bool = calls.keys().exists(t => {
+    val c = calls.get(t)
+    c.report == FailedCall and not(c.undoBroken) and c.timedOut != Set() and table.keys().exists(k => table.get(k).token == t)
+  })
+  /** A failed call with a timed-out row still undid its other rows. */
+  val wTimedOutCallUndid: bool = calls.keys().exists(t => {
+    val c = calls.get(t)
+    c.report == FailedCall and not(c.undoBroken) and c.timedOut != Set() and c.undid
+  })
   /** A call that is not faulty failed after an undo removed one of its rows (the premise of J1 (ii)). */
   val wUndidNonFaulty: bool = calls.keys().exists(t =>
     calls.get(t).report == FailedCall and not(calls.get(t).faulty) and calls.get(t).undid)

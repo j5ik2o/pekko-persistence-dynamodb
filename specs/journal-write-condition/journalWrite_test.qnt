@@ -281,4 +281,26 @@ module journalWrite_test {
     .then(beginCallAt("B", 1, 1, PerRow)).then(writeLanded(1, 2)).then(finishUnit(1, 2))
   run softDeletedRunsOldTest = softDeleted_Old.expect(rep(1) == Succeeded)
   run softDeletedOldTest = softDeleted_Old.expect(not(noOverwrite) and holdsOwn(1, 2) and not(table.get(2).deleted))
+
+  // ---- 19. F_late with a Written row in the same call (the review of c71d06e5, 1): p@3 is written, p@4 times out,
+  //          and the call fails. The undo still removes p@3; only p@4, the timed-out row, may land and stay.
+  //          SkipUndoOnLate (review e) skips the undo once a row timed out and leaves p@3.
+
+  action lateWithWritten_NewOn = start(NewOn, NewOn, false)
+    .then(beginCallAt("A", 2, 2, PerRow)).then(writeLanded(1, 3)).then(writeTimedOut(1, 4)).then(finishUnit(1, 3))
+  run lateWithWrittenRunsNewOnTest = lateWithWritten_NewOn.expect(rep(1) == FailedCall and calls.get(1).undid)
+  run lateWithWrittenNewOnTest = lateWithWritten_NewOn.expect(safety and not(table.has(3)) and table == initTable)
+  run lateWithWrittenLandsRunsNewOnTest = lateWithWritten_NewOn.then(lateLand(1, 4)).expect(late == Set())
+  run lateWithWrittenLandsNewOnTest = lateWithWritten_NewOn.then(lateLand(1, 4))
+    .expect(safety and not(table.has(3)) and holdsOwn(1, 4))
+
+  action lateWithWritten_SkipUndoOnLate = start(SkipUndoOnLate, SkipUndoOnLate, false)
+    .then(beginCallAt("A", 2, 2, PerRow)).then(writeLanded(1, 3)).then(writeTimedOut(1, 4)).then(finishUnit(1, 3))
+  run lateWithWrittenRunsSkipUndoOnLateTest = lateWithWritten_SkipUndoOnLate.expect(rep(1) == FailedCall)
+  run lateWithWrittenSkipUndoOnLateTest = lateWithWritten_SkipUndoOnLate.expect(
+    not(noLeftoverButLate) and holdsOwn(1, 3) and noLeftoverAfterFailedCall and otherThanLeftover)
+
+  // ---- 20. F_crash: the stopped node runs no undo afterwards (finishWith is disabled on a Crashed call).
+
+  run crashNoUndoAfterTest = crash_NewOn.then(finishUnit(1, 3).fail())
 }
