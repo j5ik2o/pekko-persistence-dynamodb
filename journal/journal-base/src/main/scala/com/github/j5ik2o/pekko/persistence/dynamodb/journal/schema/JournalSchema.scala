@@ -39,6 +39,68 @@ final case class JournalSchema(
   def writeToken: AttributeName = customWriteToken.getOrElse(JournalSchema.defaultWriteToken)
 
   def tableSpec: TableSpec = JournalTableSpec.of(this)
+
+  /** A copy of this schema with the given column names; the copy names the same write-token column as this schema. */
+  def copy(
+      table: TableName = this.table,
+      journalRowsIndex: IndexName = this.journalRowsIndex,
+      partitionKey: AttributeName = this.partitionKey,
+      sortKey: AttributeName = this.sortKey,
+      persistenceId: AttributeName = this.persistenceId,
+      sequenceNr: AttributeName = this.sequenceNr,
+      deleted: AttributeName = this.deleted,
+      message: AttributeName = this.message,
+      ordering: AttributeName = this.ordering,
+      tags: AttributeName = this.tags
+  ): JournalSchema = {
+    val copied = JournalSchema(
+      table,
+      journalRowsIndex,
+      partitionKey,
+      sortKey,
+      persistenceId,
+      sequenceNr,
+      deleted,
+      message,
+      ordering,
+      tags
+    )
+    copied.customWriteToken = customWriteToken
+    copied
+  }
+
+  override def equals(other: Any): Boolean = other match {
+    case that: JournalSchema =>
+      this.table == that.table &&
+      this.journalRowsIndex == that.journalRowsIndex &&
+      this.partitionKey == that.partitionKey &&
+      this.sortKey == that.sortKey &&
+      this.persistenceId == that.persistenceId &&
+      this.sequenceNr == that.sequenceNr &&
+      this.deleted == that.deleted &&
+      this.message == that.message &&
+      this.ordering == that.ordering &&
+      this.tags == that.tags &&
+      this.writeToken == that.writeToken
+    case _ => false
+  }
+
+  override def hashCode: Int = {
+    val names = Seq(
+      table,
+      journalRowsIndex,
+      partitionKey,
+      sortKey,
+      persistenceId,
+      sequenceNr,
+      deleted,
+      message,
+      ordering,
+      tags,
+      writeToken
+    )
+    names.foldLeft(1) { (result, name) => 31 * result + (if (name == null) 0 else name.hashCode) }
+  }
 }
 
 object JournalSchema {
