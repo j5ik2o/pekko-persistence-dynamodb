@@ -40,6 +40,9 @@ object DynamoDBItemSizeCalculator {
   private val JournalHeadEventAttributeCount: Int = 2
   private val BooleanSizeBytes: Int               = 1
 
+  /** The mark of one write is a 16-byte binary value; a new event carries it, a rewrite by a soft delete does not. */
+  private val WriteTokenValueSizeBytes: Int = 16
+
   def stringSize(value: String): Int = value.getBytes(StandardCharsets.UTF_8).length
 
   /** Numbers take about (significant digits / 2) + 1 bytes; round up by one byte. */
@@ -61,7 +64,10 @@ object DynamoDBItemSizeCalculator {
       attributeSize(columnsDefConfig.orderingColumnName, numberSize(row.ordering)) +
       attributeSize(columnsDefConfig.deletedColumnName, BooleanSizeBytes) +
       attributeSize(columnsDefConfig.messageColumnName, binarySize(row.message))
-    fixed + row.tags.fold(0)(tags => attributeSize(columnsDefConfig.tagsColumnName, stringSize(tags)))
+    val writeToken =
+      if (row.deleted) 0
+      else attributeSize(columnsDefConfig.writeTokenColumnName, WriteTokenValueSizeBytes)
+    fixed + writeToken + row.tags.fold(0)(tags => attributeSize(columnsDefConfig.tagsColumnName, stringSize(tags)))
   }
 
   def journalHeadItemSize(head: JournalHeadRow, columnsDefConfig: JournalHeadColumnsDefConfig): Int = {

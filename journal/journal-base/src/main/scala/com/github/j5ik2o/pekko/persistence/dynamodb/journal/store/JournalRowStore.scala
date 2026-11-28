@@ -47,7 +47,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{
   SortKeyResolver
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
-import com.typesafe.config.ConfigFactory
+import com.typesafe.config.{ ConfigFactory, ConfigValueFactory }
 
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -70,8 +70,15 @@ final class JournalRowStore(
 
   private val UpdateAttempts: Int = 3
 
+  // The columns are rebuilt from the schema; the write-token name is handed over through the source config, so the
+  // size check counts the mark under the configured name and not under the default.
   private val journalColumns: JournalColumnsDefConfig = JournalColumnsDefConfig(
-    sourceConfig = ConfigFactory.empty(),
+    sourceConfig = ConfigFactory
+      .empty()
+      .withValue(
+        JournalColumnsDefConfig.writeTokenColumnNameKey,
+        ConfigValueFactory.fromAnyRef(schema.writeToken.value)
+      ),
     partitionKeyColumnName = schema.partitionKey.value,
     sortKeyColumnName = schema.sortKey.value,
     persistenceIdColumnName = schema.persistenceId.value,
