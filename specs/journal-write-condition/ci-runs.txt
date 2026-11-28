@@ -12,12 +12,12 @@
 # The design, the counts and the times: docs/design/journal-write-condition-quint.md.
 
 # 1. The design of #1026 (D-on, W-T) on both nodes: every invariant in one run, with a witness for every
-#    action and for the premise of each invariant. The fewest: wRefusedBySoftDeleted, 31 traces of 1000.
-#    wLeftoverLate (5 of 1000) is too rare to list; lateWithWrittenLandsNewOnTest reaches that state.
-pass journalWrite.qnt --invariants noOverwrite noLossAcked rejectOnlyOnTaken noLeftoverAfterFailedCall noPendingAfterFinish noLaterNumberAfterReject noDoubleAck noLeftoverButLate --max-samples 1000 --max-steps 40 --seed 0x7 --witnesses wBeginCall wBeginCallMany wWriteLanded wWriteRejected wWriteLandedButFailed wWriteFailed wWriteTimedOut wLateLand wLateLandAfterFinish wResponseLost wRetryRejected wLostGivesUp wClassifyTaken wClassifyAlreadyWritten wClassifyFails wFinishOk wFinishFail wFinishUndid wUndoFails wCrashBeforeUndo wCatchUp wExpireStuck wStaleRefused wUndidNonFaulty wSucceededAfterResend wUnreadUndone wConcurrentSameSeq wSeenThenUndone wCallSucceeded wRefusedBySoftDeleted wRefusedByOtherId wTimedOutCallUndid
+#    action and for the premise of each invariant. The fewest: wUndoKeptSoftDeleted, 8 traces of 1000.
+#    wLeftoverLate (9 of 1000) is listed too: it meets the rule of 4 or more since #1055.
+pass journalWrite.qnt --invariants noOverwrite noLossAcked rejectOnlyOnTaken noLeftoverAfterFailedCall noPendingAfterFinish noLaterNumberAfterReject noDoubleAck noLeftoverButLate softDeletedStays --max-samples 1000 --max-steps 40 --seed 0x7 --witnesses wBeginCall wBeginCallMany wWriteLanded wWriteRejected wWriteLandedButFailed wWriteFailed wWriteTimedOut wLateLand wLateLandAfterFinish wResponseLost wRetryRejected wLostGivesUp wClassifyTaken wClassifyAlreadyWritten wClassifyFails wFinishOk wFinishFail wFinishUndid wUndoFails wCrashBeforeUndo wCatchUp wExpireStuck wStaleRefused wUndidNonFaulty wSucceededAfterResend wUnreadUndone wConcurrentSameSeq wSeenThenUndone wCallSucceeded wRefusedBySoftDeleted wRefusedByOtherId wTimedOutCallUndid wSoftDeleteInPlace wUndoKeptSoftDeleted wLeftoverLate
 # 2. D-off with the setting off (NewOff): (a-3) and (a-3b) still hold; the overwrite stays (P15 (iv)), see 5.
 pass journalWrite.qnt --init initNewOff --invariants rejectOnlyOnTaken noLeftoverAfterFailedCall noPendingAfterFinish noLaterNumberAfterReject noLeftoverButLate --max-samples 1000 --max-steps 40 --seed 0x7 --witnesses wFinishUndid wUndidNonFaulty wUnreadUndone wTimedOutCallUndid
-# 3 to 12. Negative controls: each part of the design is needed. One invariant per line, because each needs its own
+# 3 to 14. Negative controls: each part of the design is needed. One invariant per line, because each needs its own
 #    --init and a violating run stops at the first violation.
 # 3. main replaces the event that a stale recovery did not see (the report of 2026-11-28, 3).
 violation journalWrite.qnt --init initOld --invariant noOverwrite --max-samples 3000 --max-steps 40 --seed 0x7
@@ -39,3 +39,8 @@ violation journalWrite.qnt --init initRejectAll --invariant rejectOnlyOnTaken --
 violation journalWrite.qnt --init initMixed --invariant noOverwrite --max-samples 3000 --max-steps 40 --seed 0x7
 # 12. J1 (ii) per row: an implementation that skips the undo once a PutItem timed out leaves the other rows (review e).
 violation journalWrite.qnt --init initSkipUndoOnLate --invariant noLeftoverButLate --max-samples 3000 --max-steps 40 --seed 0x7
+# 13. Late arrival before the finish (the review of #1055, 1): an undo that leaves out the rows that timed out leaves a
+#     row that landed before it.
+violation journalWrite.qnt --init initNoUndoTimedOut --invariant noLeftoverButLate --max-samples 3000 --max-steps 40 --seed 0x7
+# 14. The undo keeps a row that a soft delete marked in place: without `deleted = false` (the undo of 279e9946) it deletes it.
+violation journalWrite.qnt --init initUndoIgnoresDeleted --invariant softDeletedStays --max-samples 3000 --max-steps 40 --seed 0x7

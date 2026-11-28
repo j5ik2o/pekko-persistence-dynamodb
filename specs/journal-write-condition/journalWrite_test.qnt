@@ -48,7 +48,7 @@ module journalWrite_test {
   action partialCall_NewOn = start(NewOn, NewOn, true)
     .then(beginCallAt("B", 1, 2, PerRow)).then(writeLanded(1, 2)).then(writeLanded(1, 3)).then(classify(1, 2))
     .then(finishUnit(1, 2))
-  run partialCallRunsNewOnTest = partialCall_NewOn.expect(rep(1) == FailedCall and calls.get(1).undid)
+  run partialCallRunsNewOnTest = partialCall_NewOn.expect(rep(1) == FailedCall and calls.get(1).undone.contains(3))
   run partialCallNewOnTest = partialCall_NewOn.expect(safety and table == initTable)
 
   action partialCall_Old = start(Old, Old, true)
@@ -288,7 +288,7 @@ module journalWrite_test {
 
   action lateWithWritten_NewOn = start(NewOn, NewOn, false)
     .then(beginCallAt("A", 2, 2, PerRow)).then(writeLanded(1, 3)).then(writeTimedOut(1, 4)).then(finishUnit(1, 3))
-  run lateWithWrittenRunsNewOnTest = lateWithWritten_NewOn.expect(rep(1) == FailedCall and calls.get(1).undid)
+  run lateWithWrittenRunsNewOnTest = lateWithWritten_NewOn.expect(rep(1) == FailedCall and calls.get(1).undone.contains(3))
   run lateWithWrittenNewOnTest = lateWithWritten_NewOn.expect(safety and not(table.has(3)) and table == initTable)
   run lateWithWrittenLandsRunsNewOnTest = lateWithWritten_NewOn.then(lateLand(1, 4)).expect(late == Set())
   run lateWithWrittenLandsNewOnTest = lateWithWritten_NewOn.then(lateLand(1, 4))
@@ -303,4 +303,105 @@ module journalWrite_test {
   // ---- 20. F_crash: the stopped node runs no undo afterwards (finishWith is disabled on a Crashed call).
 
   run crashNoUndoAfterTest = crash_NewOn.then(finishUnit(1, 3).fail())
+
+  // ---- 21. A result of a call that already reported (the review of #1055, 2) does not end the node's next call:
+  //          the node keeps one call at a time (`writeInProgress`). One trace per place that clears `active`.
+
+  /** NoSettle: p@4 fails and completes call 1, A begins call 2, and the PutItem of p@3 of call 1 gets its result. */
+  action nextCallPut_NoSettle = start(NoSettle, NoSettle, false)
+    .then(beginCallAt("A", 2, 2, PerRow)).then(writeFailed(1, 4)).then(beginCallAt("A", 2, 1, PerRow))
+    .then(writeLanded(1, 3))
+  run nextCallPutRunsNoSettleTest = nextCallPut_NoSettle.expect(rep(1) == FailedCall and rep(2) == Running)
+  run nextCallPutNoSettleTest = nextCallPut_NoSettle.expect(active.get("A") == 2)
+  run nextCallPutNoThirdNoSettleTest = nextCallPut_NoSettle.then(beginCallAt("A", 3, 1, PerRow).fail())
+
+  /** The same, and the PutItem of p@3 of call 1 times out instead. */
+  action nextCallTimedOut_NoSettle = start(NoSettle, NoSettle, false)
+    .then(beginCallAt("A", 2, 2, PerRow)).then(writeFailed(1, 4)).then(beginCallAt("A", 2, 1, PerRow))
+    .then(writeTimedOut(1, 3))
+  run nextCallTimedOutRunsNoSettleTest = nextCallTimedOut_NoSettle.expect(rep(2) == Running and late == Set((1, 3)))
+  run nextCallTimedOutNoSettleTest = nextCallTimedOut_NoSettle.expect(active.get("A") == 2)
+  run nextCallTimedOutNoThirdNoSettleTest = nextCallTimedOut_NoSettle.then(beginCallAt("A", 2, 1, PerRow).fail())
+
+  /** CondOnly: the unit of p@4 fails first and completes call 1, A begins call 2, and the unit of p@3 finishes. */
+  action nextCallFinish_CondOnly = start(CondOnly, CondOnly, false)
+    .then(beginCallAt("A", 2, 2, PerRow)).then(writeLanded(1, 3)).then(writeFailed(1, 4)).then(finishUnit(1, 4))
+    .then(beginCallAt("A", 3, 1, PerRow)).then(finishUnit(1, 3))
+  run nextCallFinishRunsCondOnlyTest = nextCallFinish_CondOnly.expect(
+    rep(1) == FailedCall and rep(2) == Running and calls.get(1).finished.contains(3))
+  run nextCallFinishCondOnlyTest = nextCallFinish_CondOnly.expect(active.get("A") == 2)
+  run nextCallFinishNoThirdCondOnlyTest = nextCallFinish_CondOnly.then(beginCallAt("A", 3, 1, PerRow).fail())
+
+  // ---- 22. F_late before the finish (the review of #1055, 1): p@4 times out and lands before the unit finishes,
+  //          so the undo finds it with the call's mark and deletes it with p@3. NoUndoTimedOut leaves the rows that
+  //          timed out out of the undo, and p@4 stays although the undo ran after it landed.
+
+  action lateBeforeFinish_NewOn = start(NewOn, NewOn, false)
+    .then(beginCallAt("A", 2, 2, PerRow)).then(writeLanded(1, 3)).then(writeTimedOut(1, 4)).then(lateLand(1, 4))
+    .then(finishUnit(1, 3))
+  run lateBeforeFinishRunsNewOnTest = lateBeforeFinish_NewOn.expect(
+    rep(1) == FailedCall and late == Set() and fired.contains("lateLand") and calls.get(1).undone == Set(3, 4))
+  run lateBeforeFinishNewOnTest = lateBeforeFinish_NewOn.expect(safety and wTimedOutCallUndid and table == initTable)
+
+  action lateBeforeFinish_NoUndoTimedOut = start(NoUndoTimedOut, NoUndoTimedOut, false)
+    .then(beginCallAt("A", 2, 2, PerRow)).then(writeLanded(1, 3)).then(writeTimedOut(1, 4)).then(lateLand(1, 4))
+    .then(finishUnit(1, 3))
+  run lateBeforeFinishRunsNoUndoTimedOutTest = lateBeforeFinish_NoUndoTimedOut.expect(
+    rep(1) == FailedCall and calls.get(1).undone == Set(3))
+  run lateBeforeFinishNoUndoTimedOutTest = lateBeforeFinish_NoUndoTimedOut.expect(
+    not(noLeftoverButLate) and holdsOwn(1, 4) and not(table.has(3)) and noLeftoverAfterFailedCall and otherThanLeftover)
+  /** After the finish the mutant is the same as the fix: a row that lands after the undo stays in both (trace 19). */
+  run lateWithWrittenLandsNoUndoTimedOutTest = start(NoUndoTimedOut, NoUndoTimedOut, false)
+    .then(beginCallAt("A", 2, 2, PerRow)).then(writeLanded(1, 3)).then(writeTimedOut(1, 4)).then(finishUnit(1, 3))
+    .then(lateLand(1, 4)).expect(safety and not(table.has(3)) and holdsOwn(1, 4))
+
+  /** A call of one row: the row times out, lands, and the undo deletes it. No other row was undone (wTimedOutCallUndid). */
+  action lateOnlyRow_NewOn = start(NewOn, NewOn, false)
+    .then(beginCallAt("A", 2, 1, PerRow)).then(writeTimedOut(1, 3)).then(lateLand(1, 3)).then(finishUnit(1, 3))
+  run lateOnlyRowRunsNewOnTest = lateOnlyRow_NewOn.expect(rep(1) == FailedCall and calls.get(1).undone == Set(3))
+  run lateOnlyRowNewOnTest = lateOnlyRow_NewOn.expect(safety and not(wTimedOutCallUndid) and table == initTable)
+
+  // ---- 23. wConcurrentSameSeq holds only for two calls that ran at the same time and met on one number.
+
+  run concurrentWitnessNewOnTest = concurrent_NewOn.expect(wConcurrentSameSeq)
+  /** A writes p@3 and reports; then B recovers with the old number 2 and is refused by A's row. Not at the same time. */
+  action sequentialSameSeq_NewOn = start(NewOn, NewOn, false)
+    .then(beginCallAt("A", 2, 1, PerRow)).then(writeLanded(1, 3)).then(finishUnit(1, 3))
+    .then(beginCallAt("B", 2, 1, PerRow)).then(writeLanded(2, 3)).then(classify(2, 3)).then(finishUnit(2, 3))
+  run sequentialSameSeqRunsNewOnTest = sequentialSameSeq_NewOn.expect(
+    rep(1) == Succeeded and rep(2) == FailedCall and outOf(1, 3) == Written and outOf(2, 3) == Taken)
+  run sequentialSameSeqNewOnTest = sequentialSameSeq_NewOn.expect(safety and not(wConcurrentSameSeq))
+  /** A and B run at the same time on START_SHARED: A writes p@3, B's p@4 is refused by q's row, B's p@3 is pending. */
+  action concurrentOtherSeq_NewOn = startShared(NewOn)
+    .then(beginCallAt("A", 2, 1, PerRow)).then(beginCallAt("B", 2, 2, PerRow))
+    .then(writeLanded(1, 3)).then(writeLanded(2, 4)).then(classify(2, 4))
+  run concurrentOtherSeqRunsNewOnTest = concurrentOtherSeq_NewOn.expect(
+    outOf(1, 3) == Written and outOf(2, 4) == Taken and outOf(2, 3) == Pending)
+  run concurrentOtherSeqNewOnTest = concurrentOtherSeq_NewOn.expect(safety and not(wConcurrentSameSeq))
+
+  // ---- 24. A soft delete in place before the undo (the review of #1055, design 2): p@3 of A's call is written, the
+  //          application soft deletes it (`softDeleteInPlace`, UpdateItem), and the call fails. The undo keeps the
+  //          deleted row with its mark (`deleted = false` in the condition); UndoIgnoresDeleted, the condition of the
+  //          undo with `write-token = :t` alone, deletes it.
+
+  action softDeleteBeforeUndo_NewOn = start(NewOn, NewOn, false)
+    .then(beginCallAt("A", 2, 2, PerRow)).then(writeLanded(1, 3)).then(writeFailed(1, 4)).then(softDeleteInPlace(3))
+    .then(finishUnit(1, 3))
+  run softDeleteBeforeUndoRunsNewOnTest = softDeleteBeforeUndo_NewOn.expect(
+    rep(1) == FailedCall and calls.get(1).softDeleted == Set(3) and calls.get(1).undone == Set())
+  run softDeleteBeforeUndoNewOnTest = softDeleteBeforeUndo_NewOn.expect(
+    safety and wUndoKeptSoftDeleted and table == initTable.put(3, { ...rowOf(1, 3), deleted: true }))
+
+  action softDeleteBeforeUndo_UndoIgnoresDeleted = start(UndoIgnoresDeleted, UndoIgnoresDeleted, false)
+    .then(beginCallAt("A", 2, 2, PerRow)).then(writeLanded(1, 3)).then(writeFailed(1, 4)).then(softDeleteInPlace(3))
+    .then(finishUnit(1, 3))
+  run softDeleteBeforeUndoRunsUndoIgnoresDeletedTest = softDeleteBeforeUndo_UndoIgnoresDeleted.expect(
+    rep(1) == FailedCall and calls.get(1).undone == Set(3))
+  run softDeleteBeforeUndoUndoIgnoresDeletedTest = softDeleteBeforeUndo_UndoIgnoresDeleted.expect(
+    not(softDeletedStays) and table == initTable and noLeftoverAfterFailedCall and noLeftoverButLate
+    and noPendingAfterFinish and otherThanLeftover)
+
+  /** Regression: a soft delete of a row of the start keeps it (noLossAcked allows `deleted` to be set). */
+  run softDeleteStartNewOnTest = start(NewOn, NewOn, false).then(softDeleteInPlace(2))
+    .expect(safety and table == initTable.put(2, row(P, 2, true)))
 }

@@ -34,6 +34,8 @@ module journalWrite {
     | MarkBlind     // mutant: NewOn that tells rows apart only by id, number and deleted (W-S on a row of U*)
     | RejectAll     // broken: a condition that rejects even an empty key
     | SkipUndoOnLate // mutant (review e): NewOn that skips the undo of a call in which a PutItem timed out
+    | NoUndoTimedOut // mutant (review of #1055, 1): NewOn that leaves the rows that timed out out of the undo
+    | UndoIgnoresDeleted // mutant: NewOn whose undo leaves out `deleted = false` and deletes a soft deleted row
 
   type Shape = PerRow | OneAW   // each row its own AtomicWrite, or all rows of the call in one
 
@@ -62,12 +64,16 @@ module journalWrite {
     report: Report,
     faulty: bool,          // the call went through writeTimedOut, undoFails or crashBeforeUndo (F_late, F_undo, F_crash)
     timedOut: Set[int],    // the rows whose PutItem timed out on the client (F_late)
+    landedAfter: Set[int], // the rows of `timedOut` whose PutItem reached the table after their unit finished
     undoBroken: bool,      // the undo did not run to its end: undoFails or crashBeforeUndo (F_undo, F_crash)
-    undid: bool,           // an undo of the call deleted a row (a ghost, for a witness)
+    undone: Set[int],      // the rows that an undo of the call deleted (a ghost, for the witnesses)
+    softDeleted: Set[int], // the rows of the call that a soft delete marked `deleted` in place (a ghost)
+    overlaps: Set[int],    // the calls that were running when this one began (a ghost, for wConcurrentSameSeq)
   }
 
   type Held = Empty | Holds(Row)
-  type Rejection = { seq: int, held: Held }
+  /** A refused PutItem: the call `by`, the number, and what its key held. */
+  type Rejection = { by: int, seq: int, held: Held }
 
   // ---- constants
 
@@ -156,14 +162,18 @@ module journalWrite {
     if (not(settles(c.ver))) rowsOf(c, u).filter(s => c.out.get(s) == Written)
     else rowsOf(c, u).filter(s => {
       val o = c.out.get(s)
-      o == Written or o == AlreadyWritten or o == Failed or (o == Unread and c.ver != NoUnreadUndo)
+      or {
+        o == Written, o == AlreadyWritten, o == Unread and c.ver != NoUnreadUndo,
+        o == Failed and not(c.ver == NoUndoTimedOut and c.timedOut.contains(s)),
+      }
     })
 
-  /** The undo: a conditional DeleteItem per row, which deletes only a row with the call's mark. MarkBlind
-    * compares id, number and deleted only (W-S, where a row of U* has the same bytes and ordering). */
+  /** The undo: a conditional DeleteItem per row, which deletes only a live row with the call's mark
+    * (`write-token = :t AND deleted = false`). MarkBlind compares id, number and deleted only (W-S, where a row of
+    * U* has the same bytes and ordering). UndoIgnoresDeleted leaves out `deleted = false`. */
   pure def undoRows(t: Table, c: Call, token: int, rows: Set[int]): Table =
     rows.fold(t, (acc, s) =>
-      if (acc.has(s) and acc.get(s).pid == P and not(acc.get(s).deleted)
+      if (acc.has(s) and acc.get(s).pid == P and (not(acc.get(s).deleted) or c.ver == UndoIgnoresDeleted)
           and (acc.get(s).token == token or c.ver == MarkBlind)) acc.mapRemove(s)
       else acc)
 
@@ -235,6 +245,8 @@ module journalWrite {
   action initMarkBlind = initVers(Set(MarkBlind))
   action initRejectAll = initVers(Set(RejectAll))
   action initSkipUndoOnLate = initVers(Set(SkipUndoOnLate))
+  action initNoUndoTimedOut = initVers(Set(NoUndoTimedOut))
+  action initUndoIgnoresDeleted = initVers(Set(UndoIgnoresDeleted))
   /** A rolling upgrade: one node runs main, the other the fix. */
   action initMixed = {
     nondet oldNode = NODES.oneOf()
@@ -262,7 +274,9 @@ module journalWrite {
       m + count <= MAX_SEQ,
       calls' = calls.put(t, {
         node: n, ver: v, seqs: seqs, unitOf: unitsOf(v, shape, seqs), out: seqs.mapBy(_ => Pending),
-        finished: Set(), report: Running, faulty: false, undid: false, timedOut: Set(), undoBroken: false,
+        finished: Set(), report: Running, faulty: false, timedOut: Set(), landedAfter: Set(), undoBroken: false,
+        undone: Set(), softDeleted: Set(),
+        overlaps: calls.keys().filter(x => calls.get(x).report == Running),
       }),
       active' = active.set(n, t),
       nextToken' = t + 1,
@@ -285,6 +299,13 @@ module journalWrite {
   /** The row s of call t, as its PutItem writes it (a new event, deleted = false, with the call's mark). */
   def rowOf(t: int, s: int): Row = { pid: P, seq: s, token: t, deleted: false }
 
+  /**
+   * The running call of each node after call `t` became `c1`: the node is free again only when `t` is its running
+   * call. A call that reported already can still get results (Old, NoSettle, CondOnly) after the node began the next.
+   */
+  def freedBy(t: int, c1: Call): str -> int =
+    if (c1.report != Running and active.get(c1.node) == t) active.set(c1.node, 0) else active
+
   /** A PutItem changes the table (or not) and the row gets outcome `o`. */
   action putResult(t: int, s: int, newTable: Table, o: Outcome, name: str): bool = {
     val c = calls.get(t)
@@ -292,7 +313,7 @@ module journalWrite {
     all {
       table' = newTable,
       calls' = calls.set(t, c1),
-      active' = if (c1.report != Running) active.set(c.node, 0) else active,
+      active' = freedBy(t, c1),
       idxHist' = if (newTable != table) idxHist.union(Set(maxP(table))) else idxHist,
       fired' = fired.union(Set(name)),
       initTable' = initTable, stuck' = stuck, dax' = dax, nodeVer' = nodeVer, nextToken' = nextToken,
@@ -310,7 +331,7 @@ module journalWrite {
       rejections' = rejections, late' = late, seenThenUndone' = seenThenUndone, seenRows' = seenRows,
     } else all {
       putResult(t, s, table, Rejected, "writeRejected"),
-      rejections' = rejections.union(Set({ seq: s, held: heldAt(table, s) })),
+      rejections' = rejections.union(Set({ by: t, seq: s, held: heldAt(table, s) })),
       replaced' = replaced, late' = late, seenThenUndone' = seenThenUndone, seenRows' = seenRows,
     },
   }
@@ -337,7 +358,7 @@ module journalWrite {
     val c = withOutcome(calls.get(t), s, Failed)
     all {
       calls' = calls.set(t, { ...c, faulty: true, timedOut: c.timedOut.union(Set(s)) }),
-      active' = if (c.report != Running) active.set(c.node, 0) else active,
+      active' = freedBy(t, c),
       late' = late.union(Set((t, s))),
       fired' = fired.union(Set("writeTimedOut")),
       table' = table, initTable' = initTable, idxHist' = idxHist, stuck' = stuck, dax' = dax, nodeVer' = nodeVer,
@@ -345,19 +366,25 @@ module journalWrite {
     },
   }
 
-  /** The late PutItem reaches the table, with the condition of its version; nobody sees its result. */
+  /**
+   * The late PutItem reaches the table, with the condition of its version; nobody sees its result. A row that lands
+   * after its unit finished comes after the undo and stays (J1'); one that lands before is in the table for the undo.
+   */
   action lateLand(t: int, s: int): bool = all {
     late.contains((t, s)),
+    val c = calls.get(t)
     val r = rowOf(t, s)
-    val pass = passes(calls.get(t).ver, table, r)
+    val pass = passes(c.ver, table, r)
     val newTable = if (pass) table.put(s, r) else table
+    val after = pass and c.finished.contains(c.unitOf.get(s))
     all {
       table' = newTable,
       replaced' = if (pass) replaced.union(replacedBy(table, r)) else replaced,
       late' = late.exclude(Set((t, s))),
       idxHist' = if (newTable != table) idxHist.union(Set(maxP(table))) else idxHist,
-      fired' = fired.union(Set(if (calls.get(t).report != Running) "lateLandAfterFinish" else "lateLand")),
-      calls' = calls, active' = active, initTable' = initTable, stuck' = stuck, dax' = dax, nodeVer' = nodeVer,
+      fired' = fired.union(Set(if (c.report != Running) "lateLandAfterFinish" else "lateLand")),
+      calls' = if (after) calls.set(t, { ...c, landedAfter: c.landedAfter.union(Set(s)) }) else calls,
+      active' = active, initTable' = initTable, stuck' = stuck, dax' = dax, nodeVer' = nodeVer,
       nextToken' = nextToken, rejections' = rejections, seenThenUndone' = seenThenUndone, seenRows' = seenRows,
     },
   }
@@ -381,7 +408,7 @@ module journalWrite {
       rejections' = rejections, late' = late, seenThenUndone' = seenThenUndone, seenRows' = seenRows,
     } else all {
       putResult(t, s, table, Rejected, "retryRejected"),
-      rejections' = rejections.union(Set({ seq: s, held: heldAt(table, s) })),
+      rejections' = rejections.union(Set({ by: t, seq: s, held: heldAt(table, s) })),
       replaced' = replaced, late' = late, seenThenUndone' = seenThenUndone, seenRows' = seenRows,
     },
   }
@@ -416,16 +443,19 @@ module journalWrite {
     val rows = if (ok or not(undo) or (c.ver == SkipUndoOnLate and c.timedOut != Set())) Set() else undoSet(c, u)
     val newTable = undoRows(table, c, t, rows)
     val c1 = { ...afterFinish(c, u, ok), faulty: c.faulty or (not(ok) and not(undo)),
-               undoBroken: c.undoBroken or (not(ok) and not(undo)), undid: c.undid or newTable != table }
+               undoBroken: c.undoBroken or (not(ok) and not(undo)),
+               undone: c.undone.union(table.keys().filter(k => not(newTable.has(k)))) }
     all {
       not(undo) implies not(ok),
       table' = newTable,
       calls' = calls.set(t, c1),
-      active' = if (c1.report != Running) active.set(c.node, 0) else active,
+      active' = freedBy(t, c1),
       idxHist' = if (newTable != table) idxHist.union(Set(maxP(table))) else idxHist,
       seenThenUndone' = seenThenUndone.union(seenRows.filter(x => x._1 == t and table.has(x._2) and not(newTable.has(x._2)))),
       fired' = fired.union(Set(
-        if (ok) "finishOk" else if (not(undo)) "undoFails" else if (newTable != table) "finishUndid" else "finishFail")),
+        if (ok) "finishOk" else if (not(undo)) "undoFails" else if (newTable != table) "finishUndid" else "finishFail"))
+        .union(if (rows.exists(s => newTable.has(s) and newTable.get(s).token == t and newTable.get(s).deleted))
+                 Set("undoKeptSoftDeleted") else Set()),
       initTable' = initTable, stuck' = stuck, dax' = dax, nodeVer' = nodeVer, nextToken' = nextToken, late' = late,
       replaced' = replaced, rejections' = rejections, seenRows' = seenRows,
     },
@@ -443,6 +473,26 @@ module journalWrite {
     fired' = fired.union(Set("crashBeforeUndo")),
     table' = table, initTable' = initTable, idxHist' = idxHist, stuck' = stuck, dax' = dax, nodeVer' = nodeVer,
     nextToken' = nextToken, late' = late, keepGhosts,
+  }
+
+  /**
+   * A soft delete of p@s in place (`softDeleteInPlace`, the UpdateItem `SET deleted = true` of an id with an old
+   * key): the row keeps its mark. The highest number does not change, because its read counts deleted rows. Once per
+   * trace: with no bound it marks most rows of a trace, and the mutants that leave a live row (NoUnreadUndo) were
+   * no longer found in 3000 traces.
+   */
+  action softDeleteInPlace(s: int): bool = all {
+    not(fired.contains("softDeleteInPlace")),
+    table.has(s), table.get(s).pid == P, not(table.get(s).deleted),
+    val r = table.get(s)
+    all {
+      table' = table.set(s, { ...r, deleted: true }),
+      calls' = if (calls.has(r.token)) calls.set(r.token, { ...calls.get(r.token),
+                 softDeleted: calls.get(r.token).softDeleted.union(Set(s)) }) else calls,
+      fired' = fired.union(Set("softDeleteInPlace")),
+      initTable' = initTable, idxHist' = idxHist, stuck' = stuck, dax' = dax, nodeVer' = nodeVer, active' = active,
+      nextToken' = nextToken, late' = late, keepGhosts,
+    },
   }
 
   /** The index catches up: a read returns the table's highest number. */
@@ -483,6 +533,7 @@ module journalWrite {
       finishUnit(t, s), finishUnit(t, s),
       undoFails(t, s),
       crashBeforeUndo(t),
+      softDeleteInPlace(s),
       catchUp,
       expireStuck,
     }
@@ -495,11 +546,12 @@ module journalWrite {
 
   /**
    * The rows that are settled stay: every row of the start, and every row of a call that reported success
-   * (J1 (i)), is in the table with its own contents. It bounds the undo from above: no undo deletes a row
-   * that is not the call's own.
+   * (J1 (i)), is in the table with its own contents (a soft delete may set `deleted`). It bounds the undo from
+   * above: no undo deletes a row that is not the call's own.
    */
   val noLossAcked: bool = and {
-    initTable.keys().forall(k => table.has(k) and table.get(k) == initTable.get(k)),
+    initTable.keys().forall(k => table.has(k) and
+      (table.get(k) == initTable.get(k) or table.get(k) == { ...initTable.get(k), deleted: true })),
     calls.keys().forall(t => calls.get(t).report == Succeeded implies
       calls.get(t).seqs.forall(s => table.has(s) and table.get(s).token == t)),
   }
@@ -510,10 +562,13 @@ module journalWrite {
     | Holds(x) => x.pid != P or x.seq == r.seq
   })
 
-  /** J1 (ii): after a call that is not faulty reported a failure, no row with its mark is in the table. */
+  /** A live row of call `t` (a row that a soft delete marked `deleted` is not replayed; `softDeletedStays`). */
+  def liveOf(t: int, k: int): bool = table.get(k).token == t and not(table.get(k).deleted)
+
+  /** J1 (ii): after a call that is not faulty reported a failure, no live row with its mark is in the table. */
   val noLeftoverAfterFailedCall: bool = calls.keys().forall(t => {
     val c = calls.get(t)
-    (c.report == FailedCall and not(c.faulty)) implies table.keys().forall(k => table.get(k).token != t)
+    (c.report == FailedCall and not(c.faulty)) implies table.keys().forall(k => not(liveOf(t, k)))
   })
 
   /** J1 (iii): after a call reported, none of its PutItems is still without a result (late ones are Failed). */
@@ -528,19 +583,26 @@ module journalWrite {
     val bad = c.seqs.filter(s => c.out.get(s) != Written and c.out.get(s) != AlreadyWritten)
     val lo = bad.fold(MAX_SEQ + 1, (a, s) => if (s < a) s else a)
     (c.report == FailedCall and not(c.faulty)) implies
-      table.keys().forall(k => not(table.get(k).token == t and k > lo))
+      table.keys().forall(k => not(liveOf(t, k) and k > lo))
   })
 
   /**
    * J1 (ii) per row, and J1' for F_late: after a failed call whose undo ran to its end (no F_undo, no F_crash), a row
-   * with its mark is only one whose PutItem timed out and landed late. `noLeftoverAfterFailedCall` leaves out the whole
-   * call once one row timed out; this one still checks its other rows.
+   * with its mark is only one whose PutItem timed out and landed after its unit finished, that is after the undo.
+   * `noLeftoverAfterFailedCall` leaves out the whole call once one row timed out; this one still checks its other
+   * rows, and a timed-out row that landed before the undo.
    */
   val noLeftoverButLate: bool = calls.keys().forall(t => {
     val c = calls.get(t)
     (c.report == FailedCall and not(c.undoBroken)) implies
-      table.keys().forall(k => table.get(k).token == t implies c.timedOut.contains(k))
+      table.keys().forall(k => liveOf(t, k) implies c.landedAfter.contains(k))
   })
+
+  /**
+   * The undo keeps a row that a soft delete marked before it (the condition `deleted = false`): the event was
+   * deleted by the application, and the highest number that the delete saw stays (`deleteMessagesTo`).
+   */
+  val softDeletedStays: bool = calls.keys().forall(t => calls.get(t).softDeleted.forall(s => table.has(s)))
 
   /** P9: no sequence number is settled twice (a row of the start, or two calls that reported success). */
   val noDoubleAck: bool = SEQS.forall(s => {
@@ -551,7 +613,7 @@ module journalWrite {
 
   val safety: bool = and {
     noOverwrite, noLossAcked, rejectOnlyOnTaken, noLeftoverAfterFailedCall, noPendingAfterFinish,
-    noLaterNumberAfterReject, noDoubleAck, noLeftoverButLate,
+    noLaterNumberAfterReject, noDoubleAck, noLeftoverButLate, softDeletedStays,
   }
 
   // ---- witnesses: each action fired, and the premises of the invariants were met
@@ -578,6 +640,9 @@ module journalWrite {
   val wCrashBeforeUndo: bool = fired.contains("crashBeforeUndo")
   val wCatchUp: bool = fired.contains("catchUp")
   val wExpireStuck: bool = fired.contains("expireStuck")
+  val wSoftDeleteInPlace: bool = fired.contains("softDeleteInPlace")
+  /** The undo of a call met a row of it that a soft delete had marked, and kept it (the premise of softDeletedStays). */
+  val wUndoKeptSoftDeleted: bool = fired.contains("undoKeptSoftDeleted")
   /** A recovery read a stale highest number and its write was refused (the report of 2026-11-28 on NewOn). */
   val wStaleRefused: bool = rejections.exists(r => match r.held { | Holds(x) => x.token == 0 | Empty => false })
   /** A new event was refused by a soft deleted event (P1), and by a row of another id (I3, #1009). */
@@ -588,25 +653,38 @@ module journalWrite {
     val c = calls.get(t)
     c.report == FailedCall and not(c.undoBroken) and c.timedOut != Set() and table.keys().exists(k => table.get(k).token == t)
   })
-  /** A failed call with a timed-out row still undid its other rows. */
+  /** A failed call with a timed-out row still undid a row of it that did not time out. */
   val wTimedOutCallUndid: bool = calls.keys().exists(t => {
     val c = calls.get(t)
-    c.report == FailedCall and not(c.undoBroken) and c.timedOut != Set() and c.undid
+    c.report == FailedCall and not(c.undoBroken) and c.timedOut != Set()
+      and c.undone.exists(s => not(c.timedOut.contains(s)))
   })
   /** A call that is not faulty failed after an undo removed one of its rows (the premise of J1 (ii)). */
   val wUndidNonFaulty: bool = calls.keys().exists(t =>
-    calls.get(t).report == FailedCall and not(calls.get(t).faulty) and calls.get(t).undid)
+    calls.get(t).report == FailedCall and not(calls.get(t).faulty) and calls.get(t).undone != Set())
   /** A call succeeded although a row of it went through a lost response (P10a). */
   val wSucceededAfterResend: bool = calls.keys().exists(t =>
     calls.get(t).report == Succeeded and calls.get(t).seqs.exists(s => calls.get(t).out.get(s) == AlreadyWritten))
   /** An Unread row was in the undo of a failed call. */
   val wUnreadUndone: bool = calls.keys().exists(t =>
     calls.get(t).report == FailedCall and calls.get(t).seqs.exists(s => calls.get(t).out.get(s) == Unread))
-  /** Two calls of different nodes wrote the same number at the same time (P9). */
-  val wConcurrentSameSeq: bool = calls.keys().exists(t1 => calls.keys().exists(t2 =>
-    t1 < t2 and calls.get(t1).node != calls.get(t2).node and calls.get(t1).seqs.intersect(calls.get(t2).seqs) != Set()
-    and calls.get(t1).seqs.exists(s => calls.get(t1).out.get(s) == Written)
-    and calls.get(t2).seqs.exists(s => calls.get(t2).out.get(s) == Taken)))
+  /**
+   * Two calls of different nodes ran at the same time and wrote the same number (P9): one call's row is `Written`,
+   * and the other call's PutItem of that number was refused by that row and classified `Taken`.
+   */
+  val wConcurrentSameSeq: bool = calls.keys().exists(t1 => calls.keys().exists(t2 => {
+    val c1 = calls.get(t1)
+    val c2 = calls.get(t2)
+    and {
+      c1.node != c2.node,
+      c1.overlaps.contains(t2) or c2.overlaps.contains(t1),
+      c1.seqs.intersect(c2.seqs).exists(s => and {
+        c1.out.get(s) == Written,
+        c2.out.get(s) == Taken,
+        rejections.exists(r => r.by == t2 and r.seq == s and r.held == Holds(rowOf(t1, s))),
+      }),
+    }
+  }))
   /** F_window: a recovery saw a row that an undo deleted afterwards (P9w, an observation, not a guard). */
   val wSeenThenUndone: bool = seenThenUndone != Set()
   /** A call reported success (the progress of design 4.3, wNextAccepted). */
