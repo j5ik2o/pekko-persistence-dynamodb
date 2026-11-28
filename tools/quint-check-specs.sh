@@ -25,6 +25,7 @@ finding_count=0
 warning_count=0
 error_count=0
 output_seq=0
+copied_name=
 if [ -n "${QUINT_SEED:-}" ]; then
   seeded=1
   if [[ ! $QUINT_SEED =~ ^0x[0-9a-f]{1,16}$ ]]; then
@@ -70,15 +71,17 @@ record_error() {
   append_row errors.jsonl "$(jq -n -c --arg file "$1" --arg message "$2" '{file: $file, message: $message}')"
 }
 
-# copy_output <prefix> <source>: copy a unit's output into the findings directory and
-# print the name it was copied to.
+# copy_output <prefix> <source>: copy a unit's output into the findings
+# directory and set copied_name to the name it was copied to. The count lives
+# in this shell: calling this in $(...) would run it in a child shell, the
+# parent's output_seq would never grow, and every unit would reuse the first
+# name, each copy overwriting the one before.
 copy_output() {
   output_seq=$((output_seq + 1))
-  local name=$1-$output_seq.out
+  copied_name=$1-$output_seq.out
   if [ -n "$findings_dir" ]; then
-    cp "$2" "$findings_dir/$name"
+    cp "$2" "$findings_dir/$copied_name"
   fi
-  printf '%s' "$name"
 }
 
 # count_flag <flag> <args...>: how often --flag appears, in both of its forms.
@@ -183,7 +186,8 @@ check_test() {
     args_json=$(json_array --main "$base" --seed "$test_seed" --max-samples "$test_samples")
     stable_json=$(json_array --main "$base")
     for fname in "${failed_names[@]}"; do
-      out_name=$(copy_output finding "$out")
+      copy_output finding "$out"
+      out_name=$copied_name
       row=$(jq -n -c --arg kind test --arg list "$(dirname "$spec")/ci-runs.txt" --arg file "$spec" \
         --argjson args "$args_json" --argjson stable_args "$stable_json" --arg name "$fname" --arg output "$out_name" \
         '{kind: $kind, list: $list, line: 0, file: $file, args: $args, stable_args: $stable_args, name: $name, output: $output}')
@@ -345,7 +349,8 @@ check_run() {
     fi
     if [ "$expect" = pass ] && [ "$maxrun" = violation ] && [ "$status" -ne 0 ]; then
       vname=$(sed -nE 's/.*❌[[:space:]]+([^[:space:]]+).*/\1/p' "$out" | tail -n 1)
-      out_name=$(copy_output finding "$out")
+      copy_output finding "$out"
+      out_name=$copied_name
       if [ -n "$vname" ]; then
         row=$(jq -n -c --arg kind invariant --arg list "$list" --argjson line "$n" --arg file "$spec" \
           --argjson args "$args_json" --argjson stable_args "$stable_json" --arg name "$vname" --arg output "$out_name" \
@@ -362,7 +367,8 @@ check_run() {
     fi
     if [ "$maxrun" = ok ]; then
       if [ "$expect" = violation ]; then
-        out_name=$(copy_output warning "$out")
+        copy_output warning "$out"
+        out_name=$copied_name
         row=$(jq -n -c --arg kind control --arg list "$list" --argjson line "$n" --arg file "$spec" \
           --argjson args "$args_json" --argjson stable_args "$stable_json" --arg reason no-violation --arg output "$out_name" \
           '{kind: $kind, list: $list, line: $line, file: $file, args: $args, stable_args: $stable_args, name: null, reason: $reason, count: null, output: $output}')
@@ -385,7 +391,8 @@ check_run() {
       if grep -q '^\[State 1\]$' "$out"; then
         : # the counterexample takes a step: the line is fine, witnesses below
       else
-        out_name=$(copy_output warning "$out")
+        copy_output warning "$out"
+        out_name=$copied_name
         row=$(jq -n -c --arg kind control --arg list "$list" --argjson line "$n" --arg file "$spec" \
           --argjson args "$args_json" --argjson stable_args "$stable_json" --arg reason initial-state-only --arg output "$out_name" \
           '{kind: $kind, list: $list, line: $line, file: $file, args: $args, stable_args: $stable_args, name: null, reason: $reason, count: null, output: $output}')
@@ -409,7 +416,8 @@ check_run() {
       count=$(awk -v prefix="$w was witnessed in " 'index($0, prefix) == 1 { rest = substr($0, length(prefix) + 1); sub(/ .*/, "", rest); n = rest } END { print n }' "$out")
       [[ $count =~ ^[0-9]+$ ]] || count=
       if [ -z "$count" ] || [ "$count" -lt 1 ]; then
-        out_name=$(copy_output warning "$out")
+        copy_output warning "$out"
+        out_name=$copied_name
         row=$(jq -n -c --arg kind witness --arg list "$list" --argjson line "$n" --arg file "$spec" \
           --argjson args "$args_json" --argjson stable_args "$stable_json" --arg name "$w" --argjson count "${count:-0}" --arg output "$out_name" \
           '{kind: $kind, list: $list, line: $line, file: $file, args: $args, stable_args: $stable_args, name: $name, reason: null, count: $count, output: $output}')
