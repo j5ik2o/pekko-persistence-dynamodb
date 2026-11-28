@@ -66,7 +66,7 @@ final case class JournalSchema(
       tags
     )
     copied.customWriteToken = customWriteToken
-    copied
+    JournalSchema.requireWriteTokenOfItsOwn(copied)
   }
 
   override def equals(other: Any): Boolean = other match {
@@ -125,6 +125,39 @@ object JournalSchema {
       tags = AttributeName(columns.tagsColumnName)
     )
     schema.customWriteToken = Some(AttributeName(columns.writeTokenColumnName))
+    requireWriteTokenOfItsOwn(schema)
+  }
+
+  /** Refuses a schema whose write-token column shares its name with another column, or has no name: such a schema would
+    * write the mark of a write over that column, or under a name that DynamoDB refuses. The check runs after the name
+    * is set, in the factory and in a copy, because a schema built directly from the column names still carries the
+    * default name while its columns are read. The names are compared as DynamoDB compares attribute names, with the
+    * case distinguished.
+    */
+  private def requireWriteTokenOfItsOwn(schema: JournalSchema): JournalSchema = {
+    val token = schema.writeToken.value
+    if (token.isEmpty) {
+      throw new IllegalArgumentException(
+        s"the ${JournalColumnsDefConfig.writeTokenColumnNameKey} is empty; " +
+        s"set ${JournalColumnsDefConfig.writeTokenColumnNameKey} to the name of a column of its own"
+      )
+    }
+    val others = Seq(
+      JournalColumnsDefConfig.partitionKeyColumnNameKey  -> schema.partitionKey.value,
+      JournalColumnsDefConfig.sortKeyColumnNameKey       -> schema.sortKey.value,
+      JournalColumnsDefConfig.persistenceIdColumnNameKey -> schema.persistenceId.value,
+      JournalColumnsDefConfig.sequenceNrColumnNameKey    -> schema.sequenceNr.value,
+      JournalColumnsDefConfig.deletedColumnNameKey       -> schema.deleted.value,
+      JournalColumnsDefConfig.messageColumnNameKey       -> schema.message.value,
+      JournalColumnsDefConfig.orderingColumnNameKey      -> schema.ordering.value,
+      JournalColumnsDefConfig.tagsColumnNameKey          -> schema.tags.value
+    )
+    others.collectFirst { case (key, name) if name == token => key }.foreach { key =>
+      throw new IllegalArgumentException(
+        s"the column of $key and the column of ${JournalColumnsDefConfig.writeTokenColumnNameKey} " +
+        s"have the same name \"$token\"; set ${JournalColumnsDefConfig.writeTokenColumnNameKey} to another name"
+      )
+    }
     schema
   }
 
