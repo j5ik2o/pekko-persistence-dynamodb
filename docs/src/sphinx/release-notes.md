@@ -57,6 +57,50 @@ later, and Scala stays at 2.12, 2.13, and 3.
 - Key migration tools (#1041): `--segments` and `--parallelism` must be whole numbers from 1 to 1000. The scan of the
   moves and of the dry-run starts one thread for each segment at once, and the rows are then moved or checked with up
   to `--parallelism` threads, so a larger value could exhaust the memory of the JVM while it starts the threads.
+- Journal writes (#1026), a change of the default behavior: with the JournalHead disabled (the default), a new event is
+  written only into a key that holds no row. A write that follows a stale highest sequence number, read through the
+  eventually consistent `persistence-id` index or the query cache of DAX, used to replace the stored event without a
+  trace; it now fails with `DuplicateJournalEventsException`, as with the JournalHead enabled. A row of another
+  `persistenceId` fails it with `KeyConflict`, as before, and so does a row of the same `persistenceId` at another
+  sequence number, which only a sort key resolver of your own that ignores the sequence number gives and which used to
+  be replaced. Pekko calls `onPersistFailure`, the actor stops, and the stored event stays; the actor recovers again
+  when it is restarted. Replays still read the index, so a recovery can still miss events. The JournalHead path does
+  not change. See {ref}`journal writes <journal-write-condition>`.
+- Journal writes (#1026): with the JournalHead disabled, the `AtomicWrite`s of one call of `asyncWriteMessages` go in
+  one write, and a failed write deletes every new event that it may have written, also when a `PutItem` failed for a
+  reason other than the condition (it used to fail at the first failure and leave the rows that were written). The
+  failure is reported once every row has a result, so it can come later. A refused row costs one strongly consistent
+  `GetItem` and a deleted row one conditional `DeleteItem`; a write that succeeds sends the same requests as before. A
+  failed write now reaches DynamoDB Streams and Kinesis Data Streams as an insert and a remove of each deleted row.
+- Stored rows (#1026): each new journal event carries the attribute `write-token`, a 16-byte Binary value that marks
+  the row of one write, about 27 bytes per row. The plugin uses it only while the write runs, to count a row that a
+  resent request already wrote as written and to delete only its own rows in an undo. Its name is
+  `columns-def.write-token-column-name`. A soft delete rewrites a row without it. It is not a key, and the table and
+  index definitions do not change; it appears in the stream records, and in the `persistence-id` index when the index
+  projects all attributes.
+- Compatibility with older releases (#1026): 1.5.0 reads the rows of every older release as before, and releases up to
+  1.4.0 read the rows of 1.5.0 and ignore `write-token`. Nodes of 1.4.0 or earlier keep the old condition, so while they
+  run next to nodes of 1.5.0, their writes can still replace stored events; upgrade every node before you run the key
+  migration tools. After a rollback, the guard is gone. The public API adds
+  `JournalColumnsDefConfig.writeTokenColumnName`, `JournalSchema.writeToken`, and
+  `JournalRowCodec.encode(row, key, writeToken)`, and keeps the existing `apply`, `copy`, and `encode`. The factory
+  `JournalSchema(tableName, journalRowsIndexName, columns)` and `JournalSchema.fromPluginConfig` carry the configured
+  name; a `JournalSchema` made with the constructor of its ten attribute names, or with `copy`, carries the default
+  name `write-token`.
+- DAX users (#1026): a recovery that reads a highest sequence number from the query cache of DAX now makes the next
+  write fail, and an actor that recovers, writes, and recovers again within the TTL of the query cache (5 minutes by
+  default), for example after a passivation or a rebalance, fails on every recovery until the cached result expires,
+  also without a key migration. A cached empty result does this to a new `persistenceId` too. Set `query-ttl-millis` to
+  0 in the parameter group of the DAX cluster of the journal, or restart the actor with a backoff longer than that TTL
+  ({ref}`DAX and journal writes <journal-write-dax>`). DAX was not measured with this change. Sending these queries
+  around DAX is tracked in [#1050](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1050).
+- Timeouts (#1026): a failed write runs its `PutItem`s, the `GetItem`s of its refused rows, and the `DeleteItem`s of its
+  undo one step after another, and with the default settings (no `api-call-timeout`, a Netty `read-timeout` of 30
+  seconds) it can take longer than the `call-timeout` of the circuit breaker of Pekko (10 seconds). The actor then
+  stops while the write runs, and a recovery on another node can replay rows that the undo deletes later. Set
+  `api-call-timeout` (or the timeout of your `client-version`) explicitly, so that the longest requests of the three
+  steps add up to less than `call-timeout`, and stop persistent actors in Cluster Sharding with a stop message of your
+  own. {ref}`Journal writes <journal-write-condition>` gives the setting of each `client-version`.
 
 ## 1.4.0
 
