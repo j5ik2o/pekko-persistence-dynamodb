@@ -52,8 +52,9 @@ import scala.concurrent.duration._
 
 /** Issue #1026: the PutItem of a new event carries the write-token, so the item that DynamoDB stores is larger than the
   * journal row by the token attribute (the length of its column name plus the token). The 400 KB checks of a new event
-  * row, before the write and before an update, count that attribute under the configured column name. A rewrite by a
-  * soft delete carries no token, and its check does not count one.
+  * row, before the head-less write and before an update, count that attribute under the configured column name. A
+  * rewrite by a soft delete carries no token, and its check does not count one; nor does the check of a write with the
+  * JournalHead, whose transaction puts the row without a token.
   *
   * Each boundary is computed: the size of the row without the token is summed by hand from the DynamoDB size rule, the
   * token attribute is measured on a row that a store wrote, and the tags of the row are padded so that the row with the
@@ -207,25 +208,44 @@ final class WriteTokenItemSizeSpec extends AnyFreeSpec with Matchers with Before
 
   private val columnsByName = Seq("the default" -> defaultColumns, "a configured" -> configuredColumns)
 
-  private val checksByPath: Seq[(String, (JournalColumnsDefConfig, JournalRow) => Option[Int])] =
-    Seq("head-less" -> headlessCheck, "JournalHead" -> headPathCheck)
-
-  "the check of a new event row before the write counts the write-token" - {
-    for {
-      (columnsName, columns) <- columnsByName
-      (pathName, checkOfPath) <- checksByPath
-    } {
-      s"on the $pathName path, under $columnsName write-token column name" in {
+  "the check of a new event row before the write counts the write-token on the head-less path" - {
+    for ((columnsName, columns) <- columnsByName) {
+      s"under $columnsName write-token column name" in {
         val schema    = schemaOf(columns)
         val key       = plannedKey(schema, 1L)
         val tokenSize = tokenAttributeSize(schema)
 
         val overByTheToken = rowOfSize(schema, key, 1L, limit + 1 - tokenSize)
         sizeWithoutToken(overByTheToken, schema, key) should be <= limit
-        checkOfPath(columns, overByTheToken) shouldBe Some(limit + 1)
+        headlessCheck(columns, overByTheToken) shouldBe Some(limit + 1)
 
         val atTheLimit = rowOfSize(schema, key, 1L, limit - tokenSize)
-        checkOfPath(columns, atTheLimit) shouldBe None
+        headlessCheck(columns, atTheLimit) shouldBe None
+      }
+    }
+  }
+
+  /** Review of #1055: with the JournalHead enabled, `V2JournalRowWriteDriver.createTransactWriteItemsRequest` puts the
+    * journal row with `rowCodec.encode(row, key)`, which writes no write-token, so the check of that write counts none.
+    * A row that the token alone would push over the limit is written with the JournalHead and refused without it.
+    */
+  "the check of a new event row before the write does not count a write-token on the JournalHead path" - {
+    for ((columnsName, columns) <- columnsByName) {
+      s"under $columnsName write-token column name" in {
+        val schema    = schemaOf(columns)
+        val key       = plannedKey(schema, 1L)
+        val tokenSize = tokenAttributeSize(schema)
+
+        val overByTheToken = rowOfSize(schema, key, 1L, limit + 1 - tokenSize)
+        withClue("the head-less write puts the token, so it refuses the row: ") {
+          headlessCheck(columns, overByTheToken) shouldBe Some(limit + 1)
+        }
+        withClue("the JournalHead write puts no token, so it takes the same row: ") {
+          headPathCheck(columns, overByTheToken) shouldBe None
+        }
+
+        headPathCheck(columns, rowOfSize(schema, key, 1L, limit)) shouldBe None
+        headPathCheck(columns, rowOfSize(schema, key, 1L, limit + 1)) shouldBe Some(limit + 1)
       }
     }
   }

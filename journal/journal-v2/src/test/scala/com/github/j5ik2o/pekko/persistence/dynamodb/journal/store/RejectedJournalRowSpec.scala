@@ -136,7 +136,9 @@ object RejectedJournalRowSpec extends DockerAssignedPort {
       lostResponses: Set[Long],
       after: Map[Long, Option[Stored]],
       retriedBySdk: Set[Long] = Set.empty,
-      lostDeleteResponses: Int = 0
+      lostDeleteResponses: Int = 0,
+      lostDeleteKeys: Set[RowKey] = Set.empty,
+      deleteAttempts: Map[RowKey, Int] = Map.empty
   )
 
   /** The response to a request of the row `sequenceNr` (none for a DeleteItem) was lost after DynamoDB applied it. */
@@ -240,6 +242,7 @@ final class RejectedJournalRowSpec
     private val lost        = ConcurrentHashMap.newKeySet[(String, Long)]()
     private val sentTwice   = ConcurrentHashMap.newKeySet[(String, Long)]()
     private val lostDeletes = ConcurrentHashMap.newKeySet[RowKey]()
+    private val deletesSent = new ConcurrentHashMap[RowKey, AtomicInteger]()
 
     private def setOf[A](values: java.util.Set[A]): Set[A] = {
       val builder = Set.newBuilder[A]
@@ -253,11 +256,24 @@ final class RejectedJournalRowSpec
 
     def lostDeleteResponses: Set[RowKey] = setOf(lostDeletes)
 
+    /** How many times each key was sent a DeleteItem, a resend by the write backoff included. */
+    def deleteAttempts: Map[RowKey, Int] = {
+      val builder = Map.newBuilder[RowKey, Int]
+      deletesSent.forEach((key, count) => builder += key -> count.get())
+      builder.result()
+    }
+
     override val capabilities: CapabilityProfile = direct.capabilities
 
     override def run(operation: Operation): Source[OperationResult, NotUsed] = {
       val target = putItemOf(operation).flatMap(eventOf).filter(lose.contains)
       val twice  = putItemOf(operation).flatMap(eventOf).filter(sdkRetried.contains)
+      operation match {
+        case Operation.Delete(_, key, _) =>
+          deletesSent.computeIfAbsent(key, _ => new AtomicInteger(0)).incrementAndGet()
+          ()
+        case _ => ()
+      }
       operation match {
         case Operation.Get(_, key, _) if unreadable(key) =>
           Source.failed(new ReadFailed(key.toString))
@@ -449,7 +465,9 @@ final class RejectedJournalRowSpec
       lostResponses = adapter.lostResponses.map(_._2),
       after = sequences.map(seq => seq -> readKey(pid, seq)).toMap,
       retriedBySdk = adapter.retriedBySdk.map(_._2),
-      lostDeleteResponses = adapter.lostDeleteResponses.size
+      lostDeleteResponses = adapter.lostDeleteResponses.size,
+      lostDeleteKeys = adapter.lostDeleteResponses,
+      deleteAttempts = adapter.deleteAttempts
     )
   }
 
@@ -815,6 +833,11 @@ final class RejectedJournalRowSpec
           if (loseDeletes && played.result.isFailure && writeCase.at(_ == KeyState.Empty).nonEmpty) {
             withClue("the undo lost the response to a DeleteItem: ") {
               played.lostDeleteResponses should be > 0
+            }
+          }
+          played.lostDeleteKeys.foreach { key =>
+            withClue(s"the DeleteItem of $key lost its response, and the write backoff sent it again: ") {
+              played.deleteAttempts.getOrElse(key, 0) should be >= 2
             }
           }
         }

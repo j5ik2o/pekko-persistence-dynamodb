@@ -207,18 +207,23 @@ final class JournalWriteUnitSpec
   ) extends DdbClientAdapter {
     private implicit val ec: ExecutionContext = system.dispatcher
 
-    private val inFlight    = new AtomicInteger(0)
-    private val putFailures = new AtomicInteger(0)
-    private val late        = new ConcurrentLinkedQueue[Operation]()
-    private val puts        = new ConcurrentLinkedQueue[AttributeMap]()
-    private val releaseHeld = Promise[Unit]()
-    private val undoFailsOf = undoFails.map(seq => keyOfSeq(seq) -> seq).toMap
+    private val inFlight     = new AtomicInteger(0)
+    private val putFailures  = new AtomicInteger(0)
+    private val deliveredPut = new AtomicInteger(0)
+    private val late         = new ConcurrentLinkedQueue[Operation]()
+    private val puts         = new ConcurrentLinkedQueue[AttributeMap]()
+    private val releaseHeld  = Promise[Unit]()
+    private val undoFailsOf  = undoFails.map(seq => keyOfSeq(seq) -> seq).toMap
 
     /** The requests that the adapter received and has not answered yet. */
     def pending: Int = inFlight.get()
 
     /** How many injected PutItem failures the adapter has returned. */
     def returnedPutFailures: Int = putFailures.get()
+
+    /** How many injected PutItem failures have reached the stream of the write, past the `Source` that `run` returned.
+      */
+    def deliveredPutFailures: Int = deliveredPut.get()
 
     /** The item of every PutItem that the plugin sent, in the order sent. */
     def sentPuts: Vector[AttributeMap] = {
@@ -238,11 +243,15 @@ final class JournalWriteUnitSpec
     override val capabilities: CapabilityProfile = direct.capabilities
 
     override def run(operation: Operation): Source[OperationResult, NotUsed] =
-      Source.lazyFuture { () =>
-        inFlight.incrementAndGet()
-        // Drops the count before the stream gets the answer, so a call that completes on it never counts it unanswered.
-        answer(operation).transform { result => inFlight.decrementAndGet(); result }(sameThread)
-      }
+      Source
+        .lazyFuture { () =>
+          inFlight.incrementAndGet()
+          // Drops the count before the stream gets the answer, so a call that completes on it never counts it unanswered.
+          answer(operation).transform { result => inFlight.decrementAndGet(); result }(sameThread)
+        }.mapError { case failure: InjectedPutFailure =>
+          deliveredPut.incrementAndGet()
+          failure
+        }
 
     override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = direct.queryAll(query)
 
@@ -475,9 +484,11 @@ final class JournalWriteUnitSpec
       val call    = start(adapter, Seq(row(id, 1L, "this-write-1"), row(id, 2L, "this-write-2")))
       try {
         val deadline = timeout.fromNow
-        while (adapter.returnedPutFailures == 0 && deadline.hasTimeLeft()) Thread.sleep(20)
+        while (adapter.deliveredPutFailures == 0 && deadline.hasTimeLeft()) Thread.sleep(20)
         adapter.returnedPutFailures shouldBe 1
-        Thread.sleep(500)
+        withClue("the failure of the PutItem of 2 reached the write before the deadline: ") {
+          adapter.deliveredPutFailures shouldBe 1
+        }
         withClue("the call completed while the PutItem of 1 was unanswered: ") {
           call.isCompleted shouldBe false
         }

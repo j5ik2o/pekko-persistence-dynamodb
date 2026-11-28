@@ -164,6 +164,13 @@ final class ConfiguredWriteTokenColumnSpec extends AnyFreeSpec with Matchers wit
   private def tokenOf(item: AttributeMap): Option[Vector[Byte]] =
     item.get(configured).collect { case DdbValue.Bin(bytes) => bytes }
 
+  /** Whether `term` is `condition` or one of the terms that `condition` joins with `And`. */
+  private def hasConjunct(condition: Condition, term: Condition): Boolean =
+    condition == term || (condition match {
+      case Condition.And(left, right) => hasConjunct(left, term) || hasConjunct(right, term)
+      case _                          => false
+    })
+
   override protected def afterAll(): Unit = {
     Await.result(system.terminate(), 30.seconds)
     super.afterAll()
@@ -239,9 +246,11 @@ final class ConfiguredWriteTokenColumnSpec extends AnyFreeSpec with Matchers wit
       withClue(s"the DeleteItem of $seq: ") {
         val token = tokenBySeq(Some(seq))
         token.map(_.size) shouldBe Some(16)
-        conditionByKey(keyOf(seq)) shouldBe Some(
+        val tokenTerm: Condition =
           Condition.Compare(Operand.Column(configured), CompareOp.Eq, Operand.Literal(DdbValue.Bin(token.get)))
-        )
+        withClue(s"${conditionByKey(keyOf(seq))} compares the configured column with the token: ") {
+          conditionByKey(keyOf(seq)).exists(hasConjunct(_, tokenTerm)) shouldBe true
+        }
       }
     }
     withClue("the row that the failed write put is undone: ") {

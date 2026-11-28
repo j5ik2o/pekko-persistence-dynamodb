@@ -60,4 +60,74 @@ final class JournalSchemaSpec extends AnyFreeSpec with Matchers {
     byDefault.writeToken shouldBe JournalSchema.defaultWriteToken
     configured should not equal byDefault
   }
+
+  // --- the write-token column must not be another column (review of #1055) ----------------------------------------
+
+  /** The keys of the columns that the write-token column must not share a name with. */
+  private val otherColumnKeys: Seq[String] = Seq(
+    JournalColumnsDefConfig.partitionKeyColumnNameKey,
+    JournalColumnsDefConfig.sortKeyColumnNameKey,
+    JournalColumnsDefConfig.persistenceIdColumnNameKey,
+    JournalColumnsDefConfig.sequenceNrColumnNameKey,
+    JournalColumnsDefConfig.deletedColumnNameKey,
+    JournalColumnsDefConfig.messageColumnNameKey,
+    JournalColumnsDefConfig.orderingColumnNameKey,
+    JournalColumnsDefConfig.tagsColumnNameKey
+  )
+
+  /** Builds the schema from `columns-def` as the journal does when it starts, with `overrides` over the reference. */
+  private def schemaOf(overrides: String): JournalSchema =
+    JournalSchema(
+      "Journal",
+      "GetJournalRowsIndex",
+      JournalColumnsDefConfig.fromConfig(
+        ConfigFactory
+          .parseString(overrides)
+          .withFallback(ConfigFactory.defaultReference().getConfig("j5ik2o.dynamo-db-journal.columns-def"))
+      )
+    )
+
+  /** The failure of building the schema; the journal stops at its start with it, before anything is written. */
+  private def refusal(overrides: String): RuntimeException =
+    intercept[RuntimeException](schemaOf(overrides))
+
+  /** The message names the key that shares the name, the name itself, and the key to set to another name. */
+  private def expectGuidance(failure: RuntimeException, key: String, name: String): Unit = {
+    val message = Option(failure.getMessage).getOrElse("")
+    withClue(s"the message <$message> names the key that shares the name: ")(message should include(key))
+    withClue(s"the message <$message> names the shared name: ")(message should include(name))
+    withClue(s"the message <$message> tells to set the write-token column to another name: ") {
+      message should include(JournalColumnsDefConfig.writeTokenColumnNameKey)
+    }
+  }
+
+  "a columns config whose column has the default name of the write-token column, with no write-token column set" - {
+    for (key <- otherColumnKeys) {
+      s"is refused when the schema is built, naming $key" in {
+        val name = JournalColumnsDefConfig.defaultWriteTokenColumnName
+        expectGuidance(refusal(s"""$key = "$name""""), key, name)
+      }
+    }
+  }
+
+  "a columns config whose write-token column is set to the name of another column" - {
+    for (key <- otherColumnKeys) {
+      s"is refused when the schema is built, naming $key" in {
+        // A name that no key contains, so the message must name the shared name itself.
+        val name = Seq("shared", "journal", "column").mkString("-")
+        expectGuidance(
+          refusal(s"""$key = "$name"
+                     |${JournalColumnsDefConfig.writeTokenColumnNameKey} = "$name"""".stripMargin),
+          key,
+          name
+        )
+      }
+    }
+  }
+
+  "a columns config whose write-token column shares no name with another column builds the schema" in {
+    schemaOf(s"""${JournalColumnsDefConfig.writeTokenColumnNameKey} = "$configuredName"""").writeToken shouldBe
+    AttributeName(configuredName)
+    schemaOf("").writeToken shouldBe JournalSchema.defaultWriteToken
+  }
 }

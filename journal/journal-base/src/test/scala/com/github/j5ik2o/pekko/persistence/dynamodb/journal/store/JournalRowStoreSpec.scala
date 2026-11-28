@@ -382,6 +382,13 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
     stored.message.toSeq shouldBe JournalTestSupport.row(persistenceId, 2L, "old2").message.toSeq
   }
 
+  /** Whether `term` is `condition` or one of the terms that `condition` joins with `And`. */
+  private def hasConjunct(condition: Condition, term: Condition): Boolean =
+    condition == term || (condition match {
+      case Condition.And(left, right) => hasConjunct(left, term) || hasConjunct(right, term)
+      case _                          => false
+    })
+
   private def rows3 = (1L to 3L).map(sequenceNr => JournalTestSupport.row(persistenceId, sequenceNr, s"e$sequenceNr"))
 
   /** Records every operation and fails the first `failures` PutItem requests with `failure`. */
@@ -625,9 +632,9 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
     deletes should have size 3
     all(deletes.map(_.key.values.get(schema.partitionKey))) shouldBe puts.head.item.get(schema.partitionKey)
     all(deletes.map(_.key.values.get(schema.sortKey))) shouldBe puts.head.item.get(schema.sortKey)
-    all(deletes.map(_.condition)) shouldBe Some(
+    val tokenTerm: Condition =
       Condition.Compare(Operand.Column(schema.writeToken), CompareOp.Eq, Operand.Literal(DdbValue.Bin(token.get)))
-    )
+    all(deletes.map(_.condition.exists(hasConjunct(_, tokenTerm)))) shouldBe true
     // The failure of the undo does not hide the failure of the write.
     failure.getSuppressed.toSeq should not be empty
     all(failure.getSuppressed.toSeq) shouldBe an[IllegalStateException]
@@ -1253,6 +1260,74 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
     storedAt(adapter, "k-account-", 1L).flatMap(_.get(schema.message)) shouldBe Some(
       DdbValue.Bin("z1".getBytes("UTF-8").toVector)
     )
+  }
+
+  /** Review of #1055: call A puts the new event of `account-1` at 1, and before A fails at 2, another call soft deletes
+    * that event. Its key has a 1.3.0 key, so the soft delete updates the row in place: the row keeps the write-token of
+    * A and becomes `deleted = true`. The undo of A must not delete that row, because it is the soft deleted event and
+    * no longer the new event that A put.
+    */
+  "the undo of a failed write keeps its new event that a soft delete through the 1.3.0 key path rewrote in place" in {
+    val table           = new InMemoryDdbAdapter(Map(schema.table -> Vector(schema.partitionKey, schema.sortKey)))
+    val (_, softDelete) = legacyStores(table)
+    val afterSoftDelete = new java.util.concurrent.atomic.AtomicReference[Option[AttributeMap]](None)
+    val putItems        = new java.util.concurrent.ConcurrentLinkedQueue[AttributeMap]()
+    val deleteKeys      = new java.util.concurrent.ConcurrentLinkedQueue[AttributeMap]()
+    def sequenceNrOf(item: AttributeMap): Option[Long] =
+      item.get(schema.sequenceNr).collect { case DdbValue.Num(value) => value.toLong }
+    val adapter = new DdbClientAdapter {
+      override val capabilities: CapabilityProfile = table.capabilities
+      override def run(operation: Operation): Source[OperationResult, NotUsed] = operation match {
+        case put: Operation.Put if sequenceNrOf(put.item).contains(2L) =>
+          putItems.add(put.item)
+          // The PutItem of 1 was applied when its request was made; the other call soft deletes it now, then the
+          // PutItem of 2 fails without reaching the table.
+          softDelete
+            .write(Seq(JournalTestSupport.row(accountX, 1L, "x1", deleted = true)))
+            .flatMapConcat { _ =>
+              afterSoftDelete.set(storedAt(table, "k-account-1", 1L))
+              Source.failed(new IllegalStateException("injected: the PutItem of 2 was not applied"))
+            }
+        case put: Operation.Put =>
+          putItems.add(put.item)
+          table.run(put)
+        case delete: Operation.Delete =>
+          deleteKeys.add(delete.key.values)
+          table.run(delete)
+        case other => table.run(other)
+      }
+      override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = table.queryAll(query)
+      override def close(): Unit                                                   = ()
+    }
+    val (_, store) = legacyStores(adapter)
+
+    val failure = Await.result(
+      store
+        .write(Seq(JournalTestSupport.row(accountX, 1L, "x1"), JournalTestSupport.row(accountX, 2L, "x2")))
+        .runWith(Sink.ignore)
+        .failed,
+      30.seconds
+    )
+    failure.getMessage should include("the PutItem of 2")
+
+    val tokenOfA = putItems
+      .toArray(Array.empty[AttributeMap]).toVector.find(item => sequenceNrOf(item).contains(1L))
+      .flatMap(_.get(schema.writeToken))
+    withClue("the premise: call A put 1 with its write-token: ")(tokenOfA.isDefined shouldBe true)
+    withClue("the premise: the soft delete rewrote the row in place, keeping the write-token of A: ") {
+      afterSoftDelete.get.flatMap(_.get(schema.deleted)) shouldBe Some(DdbValue.Bool(true))
+      afterSoftDelete.get.flatMap(_.get(schema.writeToken)) shouldBe tokenOfA
+    }
+    withClue("the premise: the undo of A sent a DeleteItem for the key of 1: ") {
+      deleteKeys
+        .toArray(Array.empty[AttributeMap]).toVector.exists(key =>
+          key.get(schema.partitionKey).contains(DdbValue.Str("k-account-1")) &&
+          key.get(schema.sortKey).contains(DdbValue.Str("%019d".format(1L)))
+        ) shouldBe true
+    }
+    withClue("the soft deleted event is kept: ") {
+      storedAt(table, "k-account-1", 1L).flatMap(_.get(schema.deleted)) shouldBe Some(DdbValue.Bool(true))
+    }
   }
 
   "an update with head mode checks the size of the row with the key that the row is stored under" in {
