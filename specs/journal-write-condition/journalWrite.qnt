@@ -25,7 +25,7 @@ module journalWrite {
   // ---- types
 
   type Ver =
-    | Old           // main: sameRowOrNone, one write per AtomicWrite, no settle
+    | Old           // main (and 1.4.0): sameRowOrNone, one write per AtomicWrite, no settle, an undo blind to deleted
     | NewOff        // D-off with the setting off: sameRowOrNone, (a-3), (a-3b)
     | NewOn         // D-on (and D-off with the setting on): attribute_not_exists(pkey), (a-3), (a-3b)
     | CondOnly      // mutant: NewOn without (a-3)
@@ -170,10 +170,12 @@ module journalWrite {
 
   /** The undo: a conditional DeleteItem per row, which deletes only a live row with the call's mark
     * (`write-token = :t AND deleted = false`). MarkBlind compares id, number and deleted only (W-S, where a row of
-    * U* has the same bytes and ordering). UndoIgnoresDeleted leaves out `deleted = false`. */
+    * U* has the same bytes and ordering). UndoIgnoresDeleted leaves out `deleted = false`. Old has no
+    * `deleted = false` either: the undo of main compares id, number and `message` (its mark), and a soft delete keeps
+    * `message`. */
   pure def undoRows(t: Table, c: Call, token: int, rows: Set[int]): Table =
     rows.fold(t, (acc, s) =>
-      if (acc.has(s) and acc.get(s).pid == P and (not(acc.get(s).deleted) or c.ver == UndoIgnoresDeleted)
+      if (acc.has(s) and acc.get(s).pid == P and (not(acc.get(s).deleted) or c.ver == Old or c.ver == UndoIgnoresDeleted)
           and (acc.get(s).token == token or c.ver == MarkBlind)) acc.mapRemove(s)
       else acc)
 
@@ -665,9 +667,12 @@ module journalWrite {
   /** A call succeeded although a row of it went through a lost response (P10a). */
   val wSucceededAfterResend: bool = calls.keys().exists(t =>
     calls.get(t).report == Succeeded and calls.get(t).seqs.exists(s => calls.get(t).out.get(s) == AlreadyWritten))
-  /** An Unread row was in the undo of a failed call. */
-  val wUnreadUndone: bool = calls.keys().exists(t =>
-    calls.get(t).report == FailedCall and calls.get(t).seqs.exists(s => calls.get(t).out.get(s) == Unread))
+  /** The undo of a failed call deleted an Unread row of it (its own row, as after a lost response; not a row that
+    * refused it). */
+  val wUnreadUndone: bool = calls.keys().exists(t => {
+    val c = calls.get(t)
+    c.report == FailedCall and c.seqs.exists(s => c.out.get(s) == Unread and c.undone.contains(s))
+  })
   /**
    * Two calls of different nodes ran at the same time and wrote the same number (P9): one call's row is `Written`,
    * and the other call's PutItem of that number was refused by that row and classified `Taken`.

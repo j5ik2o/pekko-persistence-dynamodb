@@ -7,16 +7,16 @@
 | ファイル | 中身 |
 |---|---|
 | `journalWrite.qnt` | 模型。設計 4 章の状態・遷移・不変条件と、ノードの版 |
-| `journalWrite_test.qnt` | 設計 4.4 の決まった筋書き。105 本 |
+| `journalWrite_test.qnt` | 設計 4.4 の決まった筋書き。109 本 |
 | `ci-runs.txt` | CI の `quint` ジョブが流す run。pass 2 本、violation 12 本 |
 
 `tools/quint-check-specs.sh` を、このディレクトリだけを写した `QUINT_SPECS_DIR` に流した結果（quint 0.32.0、seed 0x7）:
 
-- typecheck 2 本、`quint test` 105 本すべて通過（6.7 秒）、`ci-runs.txt` の 14 行すべて期待どおり。合計 32 秒。
+- typecheck 2 本、`quint test` 109 本すべて通過（7.4 秒）、`ci-runs.txt` の 14 行すべて期待どおり。合計 34 秒。
 - 1 行目（全不変条件、1000 本 × 40 歩）は 4 秒で反例なし。最長の trace は 30 歩。
 - 手元だけで、`safety` を 20000 本 × 60 歩（seed 0x1026）でも流し、反例は出なかった（63 秒）。
 
-#1055 のレビューで直した模型の分は、筋書き 21〜24、版 `NoUndoTimedOut` と `UndoIgnoresDeleted`、不変条件 `softDeletedStays`、CI の 13・14 行目にあたる。
+#1055 のレビューで直した模型の分は、筋書き 21〜24、版 `NoUndoTimedOut` と `UndoIgnoresDeleted`、不変条件 `softDeletedStays`、CI の 13・14 行目にあたる。3 回目のレビューで、`Old` の取り消しを main と同じく `deleted` を見ない形にし（筋書き `softDeleteBeforeUndo_Old`）、`wUnreadUndone` に `Unread` の行の取り消しを求めた（筋書き `unreadOnStartRow_NewOn`）。
 
 ジョブの上限は 15 分で、今の key-migration の分が 4〜6 分なので、増えるのは 30 秒ほどになる。
 
@@ -30,7 +30,7 @@
 - 止まったノード（`Crashed`）の呼び出しには、取り消しが動かない（`finishWith` の guard。`crashNoUndoAfterTest` が、guard を外すと落ちることを確かめた）。
 - 印: 呼び出しごとに一意の番号（token）。W-T の `write-token` に当たる。最初からある行の印は 0。
 - ノード: A と B の 2 つ。A が p@1 と p@2 を書いた後から始める。#1026 の 2026-11-28 の調べ（v1.0.60 と main の TCK と再現の報告、3 章）では、ActorSystem 2 つで e1〜e10 を書き、最高番号の読みを 10 から 9 に古くして、e10 が置き換わることを再現した。模型はそれを縮めたもので、B が古い最高番号 1 を読むのが、その再現に当たる。
-- 版（設計 4.1）: `Old`（main）、`NewOff`（D-off で設定が無効）、`NewOn`（D-on。オーナーの答え）、変異版 `CondOnly`・`NoSettle`・`NoUnreadUndo`。ほかに、確かめのために 3 つ足した。`MarkBlind` は印を見ない版で、W-S を U* の行に当てた場合を表す。`RejectAll` は空のキーも拒む、わざと壊した条件。`SkipUndoOnLate` は、時間切れの行が 1 つでもあると取り消しを飛ばす版で、c71d06e5 の独立の読みが作った変異版 e を模型に入れたもの。#1055 のレビューで 2 つ足した。`NoUndoTimedOut` は、時間切れの行を取り消しの対象から外す版。`UndoIgnoresDeleted` は、取り消しの条件から `deleted = false` を外した版で、`279e9946` の時点の本番の `undoCondition`（`write-token = :t` だけ）に当たる。今の `undoCondition` は `deleted = false` も条件に持つ（(c)）。
+- 版（設計 4.1）: `Old`（main と 1.4.0。取り消しは `deleted` を見ない）、`NewOff`（D-off で設定が無効）、`NewOn`（D-on。オーナーの答え）、変異版 `CondOnly`・`NoSettle`・`NoUnreadUndo`。ほかに、確かめのために 3 つ足した。`MarkBlind` は印を見ない版で、W-S を U* の行に当てた場合を表す。`RejectAll` は空のキーも拒む、わざと壊した条件。`SkipUndoOnLate` は、時間切れの行が 1 つでもあると取り消しを飛ばす版で、c71d06e5 の独立の読みが作った変異版 e を模型に入れたもの。#1055 のレビューで 2 つ足した。`NoUndoTimedOut` は、時間切れの行を取り消しの対象から外す版。`UndoIgnoresDeleted` は、取り消しの条件から `deleted = false` を外した版で、`279e9946` の時点の本番の `undoCondition`（`write-token = :t` だけ）に当たる。今の `undoCondition` は `deleted = false` も条件に持つ（(c)）。
 - 結果: `Pending | Lost | Written | Rejected | AlreadyWritten | Taken | Unread | Failed`。`Taken` は SameEvent・OtherId・SameIdOtherSeq・Vanished をまとめたもの。`Lost` は、届いた PutItem の応答が失われ、送り直しを待つ状態。
 
 不変条件（`safety` はこれらの論理積。CI では `--invariants` で 1 回の run にまとめた）:
@@ -45,7 +45,7 @@
 | `noPendingAfterFinish` | J1 (iii) | 報告した呼び出しに、結果の無い PutItem が無い |
 | `noLaterNumberAfterReject` | F1 | faulty でない失敗の呼び出しで、最初に失敗した番号より上の行が残らない |
 | `noDoubleAck` | P9 | 同じ番号が 2 回確定しない（最初からある行と成功の報告、または 2 つの成功の報告） |
-| `softDeletedStays` | 取り消しの条件の `deleted = false` | soft delete で `deleted = true` になった呼び出しの行を、取り消しが消さない。NewOn だけの性質（NewOff は上書きの後に取り消すので破れる） |
+| `softDeletedStays` | 取り消しの条件の `deleted = false` | soft delete で `deleted = true` になった呼び出しの行を、取り消しが消さない。NewOn だけの性質（NewOff は上書きの後に取り消すので破れる。Old は取り消しの条件に `deleted` が無いので、上書きが無くても破れる） |
 
 `noLeftoverAfterFailedCall`・`noLeftoverButLate`・`noLaterNumberAfterReject` の 3 つが見るのは、生きた行だけにした。soft delete で `deleted = true` になった行は replay に出ず、残すのが正しい動き（`softDeletedStays`）だからだ。`deleted = true` で印のある行を作る動作は `softDeleteInPlace` だけなので、ほかの版の取り残しを見逃すことは無い（(a) の表で確かめた）。
 
@@ -66,9 +66,9 @@
 | SkipUndoOnLate | . | . | . | . | . | . | . | X | . |
 | NoUndoTimedOut | . | . | . | . | . | . | . | X | . |
 | UndoIgnoresDeleted | . | . | . | . | . | . | . | . | X |
-| Old と NewOn の混在（片方が必ず Old） | X | X | . | X | X | X | X | X | . |
+| Old と NewOn の混在（片方が必ず Old） | X | X | . | X | X | X | X | X | X |
 
-どの不変条件も、少なくとも 1 つの版で破れる。`noLeftoverButLate` は `noLeftoverAfterFailedCall` を含み、時間切れを含む呼び出しの残りの行も見る。`SkipUndoOnLate` と `NoUndoTimedOut` を捕まえるのは `noLeftoverButLate` だけだった。`NoUndoTimedOut` は、#1055 の前の `noLeftoverButLate`（残ってよい行を「時間切れの行」とした版）では、3000 本で反例が出なかった。今の形（単位の終わりより後に届いた行だけ）にして捕まえた。`UndoIgnoresDeleted` を捕まえるのは `softDeletedStays` だけだった。`Old` と `NewOff` も破る。反例を開くと、どちらも soft delete 済みの行を `sameRowOrNone` の PutItem が生きた行で上書きし（`Old` は自分の送り直し、`NewOff` は別のノードの呼び出し）、その呼び出しの取り消しが消していた。soft delete の動作と、`noLeftover…` を生きた行に絞った直しの後も、前の表の X はすべて X のまま残った。混在の行は、Old のノード 1 つで Old の行と同じものが破れることを示す。例外は `softDeletedStays` で、混在では 20000 本でも反例が出なかった。変異版は、外した部分に当たる不変条件だけを破り、ほかの不変条件は守る（たとえば `MarkBlind` は上書きも取り残しもせず、確定の二重と、確定した行の消失だけを起こす）。`rejectOnlyOnTaken` を破るのは、わざと壊した `RejectAll` だけだった。模型ではキーと番号が同じなので、「同じ id・別の番号の行で拒む」（SameIdOtherSeq）の側は起きない。その側は PBT の P7b と Q4 に任せる（(d)）。
+どの不変条件も、少なくとも 1 つの版で破れる。`noLeftoverButLate` は `noLeftoverAfterFailedCall` を含み、時間切れを含む呼び出しの残りの行も見る。`SkipUndoOnLate` と `NoUndoTimedOut` を捕まえるのは `noLeftoverButLate` だけだった。`NoUndoTimedOut` は、#1055 の前の `noLeftoverButLate`（残ってよい行を「時間切れの行」とした版）では、3000 本で反例が出なかった。今の形（単位の終わりより後に届いた行だけ）にして捕まえた。`UndoIgnoresDeleted` を捕まえるのは `softDeletedStays` だけだった。`Old` と `NewOff` も破る。seed 0x7 の最初の反例を開くと、どちらも soft delete 済みの行を `sameRowOrNone` の PutItem が生きた行で上書きし（`Old` は自分の送り直し、`NewOff` は別のノードの呼び出し）、その呼び出しの取り消しが消していた。`Old` は上書きが無くても破る。main の取り消しの条件は id・番号・`message` だけで（(c)）、soft delete は `message` を変えないので、取り消しの前に soft delete した自分の行も消す。#1055 の 3 回目のレビューの前は、模型の `Old` の取り消しが `deleted = false` を持ち、この経路を隠していた。今は `softDeleteBeforeUndoOldTest` が、上書きの無い筋書きで固定する。soft delete の動作と、`noLeftover…` を生きた行に絞った直しの後も、前の表の X はすべて X のまま残った。混在の行は、Old のノード 1 つで Old の行と同じものが破れることを示す。`softDeletedStays` も、`Old` の取り消しを直してから X になった（前は 20000 本でも反例が出なかった）。反例は上書きを通らない。B（Old）が q@4 に拒まれる 1 つの AtomicWrite で p@3 を書き、p@3 が soft delete された後、B の取り消しが p@3 を消す。変異版は、外した部分に当たる不変条件だけを破り、ほかの不変条件は守る（たとえば `MarkBlind` は上書きも取り残しもせず、確定の二重と、確定した行の消失だけを起こす）。`rejectOnlyOnTaken` を破るのは、わざと壊した `RejectAll` だけだった。模型ではキーと番号が同じなので、「同じ id・別の番号の行で拒む」（SameIdOtherSeq）の側は起きない。その側は PBT の P7b と Q4 に任せる（(d)）。
 
 3 つの不変条件は、ほかの不変条件から導かれる。恒真ではないが、独立した守りでもない。
 
@@ -99,7 +99,7 @@ CI の violation の行（3〜14 行目）は、上の表から、版ごとに 1
 | wWriteFailed | 559 | wStaleRefused | 324 |
 | wWriteTimedOut | 555 | wUndidNonFaulty | 68 |
 | wLateLand | 555 | wSucceededAfterResend | 37 |
-| wLateLandAfterFinish | 106 | wUnreadUndone | 44 |
+| wLateLandAfterFinish | 106 | wUnreadUndone | 4 |
 | wResponseLost | 353 | wConcurrentSameSeq | 196 |
 | wRetryRejected | 176 | wSeenThenUndone | 20 |
 | wLostGivesUp | 202 | wCallSucceeded | 388 |
@@ -116,7 +116,7 @@ CI の violation の行（3〜14 行目）は、上の表から、版ごとに 1
 - `wStaleRefused`: 古い最高番号で書いた行が、最初からある行で拒まれた（2026-11-28 の再現を NewOn で動かした形）。
 - `wUndidNonFaulty`: faulty でない呼び出しが、取り消しで行を消して失敗した。`noLeftoverAfterFailedCall` の前件。
 - `wSucceededAfterResend`: `AlreadyWritten` の行を含む呼び出しが成功した（P10a）。
-- `wUnreadUndone`: `Unread` の行を含む呼び出しが失敗した（RR1）。
+- `wUnreadUndone`: 失敗した呼び出しの取り消しが、その呼び出しの `Unread` の行を消した（RR1）。#1055 の 3 回目のレビューの前は、`Unread` の行を含む呼び出しが失敗しただけで成り立ち、最初からある行に拒まれて GetItem が失敗した呼び出し（取り消しは何も消さない）でも満たせた。その筋書き（`unreadOnStartRowNewOnTest`）で今は成り立たないこと、`lostResponseUnreadNewOnTest` で成り立つことを確かめた。1 行目では 1000 本中 4 本で、CI に載せる決まり（4 本以上）の下限にある。seed 0x1・0x2・0x3・0x1026 では 5〜10 本だった。
 - `wConcurrentSameSeq`: 別のノードの 2 つの呼び出しが同時に実行中で（一方が始めた時に他方が実行中、ghost の `overlaps`）、同じ番号で、一方の行が `Written`、他方の PutItem がその行で拒まれて `Taken` になった（P9）。#1055 のレビューの前は、同時かどうかも番号の一致も見ていなかった。A が報告した後に B が古い番号で拒まれる筋書き（`sequentialSameSeqNewOnTest`）と、B の別の番号が q の行で拒まれる筋書き（`concurrentOtherSeqNewOnTest`）で、今は成り立たないことを確かめた。
 - `wSeenThenUndone`: 後で取り消される行を、別のノードの復旧が見た（F_window、P9w）。守りではなく、起き得ることの記録。
 - （模型の外。witness は無い）書き込み C の行を C の取り消しの前に `update`（UpdateItem で `message`・`ordering`・`tags` を書き換え、印は残す）が書き換えると、C の取り消しがその行を消す。F_window と同じ「決まる前の行にほかの誰かが手を出した」場合として受け入れる。C は失敗を報告するのでその行は保存されていないことになり、`update` した側の成功は無い行への更新になる。取り消しの `deleted = false` では防げない（P9u、#1055）。`JournalRowStoreSpec` の "the undo of a failed write deletes its new event that an update rewrote before the undo (recorded, accepted)" が記録する。
@@ -126,9 +126,9 @@ CI の violation の行（3〜14 行目）は、上の表から、版ごとに 1
 
 c71d06e5 の版との違い: 止まった呼び出しに取り消しが動かないよう guard を足したので、`wFinishFail`（501 → 89）、`wUndoFails`（592 → 106）、`wSeenThenUndone`（309 → 32）などが減った。安全性の結論は変わらない。
 
-`retryWrite` の成功（`Old` と `NewOff` で自分の行を上書きして通る）は NewOn では起きないので、1 行目の witness に入れていない。`lostResponseRetryOldTest` が通ることで確かめた。`NewOff` の 2 行目でも、取り消しの witness を 4 つ確かめる（`wUnreadUndone` は 1000 本中 17 本、`wTimedOutCallUndid` は 38 本）。
+`retryWrite` の成功（`Old` と `NewOff` で自分の行を上書きして通る）は NewOn では起きないので、1 行目の witness に入れていない。`lostResponseRetryOldTest` が通ることで確かめた。`NewOff` の 2 行目でも、取り消しの witness を 3 つ確かめる（`wTimedOutCallUndid` は 1000 本中 38 本）。`wUnreadUndone` は外した。`sameRowOrNone` では p の PutItem を拒むのは q の行だけで、取り消しは q の行を消さないので、`NewOff` では成り立たない（前の 17 本は、取り消しの無い `Unread` だった）。
 
-#1055 のレビューの直しで、`wTimedOutCallUndid`（54 → 38）と `wConcurrentSameSeq`（207 → 196）は条件を強めたので減った。soft delete の動作が 1 本に 1 回入るので、ほかの数もずれた。
+#1055 のレビューの直しで、`wTimedOutCallUndid`（54 → 38）と `wConcurrentSameSeq`（207 → 196）は条件を強めたので減った。soft delete の動作が 1 本に 1 回入るので、ほかの数もずれた。3 回目のレビューの直しで `wUnreadUndone` は 44 → 4 になった。ほかの witness の数は変わっていない（NewOn の遷移は変えていない）。
 
 ## (c) 本番のコードとの対応
 
@@ -150,7 +150,7 @@ c71d06e5 の版との違い: 止まった呼び出しに取り消しが動かな
 | `classify`、`classifyFails` | `95088ffd`: `writeRows` 346〜351 で `Rejected` の行ごとに `classifyRejected` 457〜484（強い整合性の GetItem）。自分の印の生きた行は `AlreadyWritten`、同じ id・番号のほかの行は `SameEvent`、別の id や行の無いキーは `KeyConflict`。読めなければ 484 の `recover` で `readFailure` を持つ `KeyConflict`（模型の `Unread`） | `7e30ab5a` の `conflict` 358〜366 は相手の id を読むだけだった |
 | `finishUnit`（`Old`、`NoSettle`） | `7e30ab5a`: `writeRows` 231〜249（`fold` → `collectFirst` → `undoWrites` → `KeyConflict`）、`undoWrites` 259〜275 | `Old` の印は `message` のバイト列（条件 264〜271。id・番号・`message` を比べ、`deleted` は見ない）。模型の token はこれと同じく呼び出しごとに一意 |
 | `finishUnit`（`NewOn` など） | `95088ffd`: `settle` 389〜432（設計 (a-3b) の S1〜S3。取り消しの対象は 422〜429 の `Written`・`AlreadyWritten`・`Failed`・`Unread` の生きた行）、`writeRows` 363〜371 で `undoWrites` 500〜514、条件付きの DeleteItem（`undoCondition` 522〜526、W-T は `write-token = :t AND deleted = false`）。取り消しの失敗は `addSuppressedDistinct` 438〜441 で書き込みの失敗に抑えて付ける | 取り消しの DeleteItem も値として全部集めるので、1 つの失敗がほかを止めない（J1 (iii)） |
-| `undoRows` の `deleted = false` | `95088ffd`: `undoCondition` 522〜526 の 2 つ目の比較。`JournalRowStoreSpec` の "the undo of a failed write keeps its new event that a soft delete through the 1.3.0 key path rewrote in place" と、PutItem の経路の "… through the PutItem path rewrote"（P9s）が固定する | `279e9946` の `undoCondition`（`write-token = :t` だけ）は `UndoIgnoresDeleted` に当たった |
+| `undoRows` の `deleted = false` | `95088ffd`: `undoCondition` 522〜526 の 2 つ目の比較。`JournalRowStoreSpec` の "the undo of a failed write keeps its new event that a soft delete through the 1.3.0 key path rewrote in place" と、PutItem の経路の "… through the PutItem path rewrote"（P9s）が固定する | `279e9946` の `undoCondition`（`write-token = :t` だけ）は `UndoIgnoresDeleted` に当たった。`Old` も `deleted` を見ない（上の `finishUnit`（`Old`）の行） |
 | `softDeleteInPlace` | `95088ffd`: `JournalRowStore.softDeleteInPlace` 198〜220（今のキーと古いキーへの UpdateItem `SET deleted = true`。条件は id と番号だけで、印は残る） | PutItem で書き直す経路（`deleteMessages` → `writeRows`、印が落ちる）は入れていない |
 | `freedBy`（`active` を解く） | `DynamoDBJournal` の `writeInProgress`。呼び出しの Future の完了で次の書き込みに進む | 報告した後の呼び出しに届く結果は、次の呼び出しを終わらせない |
 | `afterFinish`（最初に失敗した単位で呼び出しが失敗） | `Old`: `7e30ab5a` の `Future.traverse` 153。`NewOn`: 単位が 1 つなので、その単位の結果が呼び出しの結果 | 動きは Java で確かめた（(a)） |
@@ -168,7 +168,7 @@ c71d06e5 の版との違い: 止まった呼び出しに取り消しが動かな
 - 最初の表は 3 通り: p@1 と p@2、p@2 が soft delete 済み、q の行を足したもの。索引は追いついているか、p@1 までしか見せない。DAX の cache はあるか無いか。
 - ノード 2 つ、呼び出しは全部で 3 回まで、1 回の呼び出しは 1〜3 行、`PerRow` と `OneAW`。
 - 故障: F_put（`writeFailed`、`writeLandedButFailed`、`lostGivesUp`）、F_resend（`responseLost` と `retryWrite`）、F_get（`classifyFails`）、F_undo、F_crash、F_late（単位の終わりの前に届くものと後に届くもの）、F_window（2 つのノードの並行）。
-- 行をその場で書き換える soft delete（`softDeleteInPlace`、印を残して `deleted = true`）。取り消しより前に書き換えた行は、取り消しの条件の `deleted = false` で外れ、消されずに残る。模型の外では、PBT の P9s が、この経路と PutItem の経路の両方で同じことを `JournalRowStoreSpec` に固定している（(c) の `undoRows` の行）。
+- 行をその場で書き換える soft delete（`softDeleteInPlace`、印を残して `deleted = true`）。取り消しより前に書き換えた行は、取り消しの条件の `deleted = false` で外れ、消されずに残る。`Old` と `UndoIgnoresDeleted` では消える。模型の外では、PBT の P9s が、この経路と PutItem の経路の両方で同じことを `JournalRowStoreSpec` に固定している（(c) の `undoRows` の行）。
 
 外したものと理由:
 
@@ -203,7 +203,7 @@ quint の気になる動き: quint 0.32.0 の Rust の評価器で、`to()` で�
 - 動作は guard と代入だけか: warn。`writeLanded` と `retryWrite` は、条件の成否で 2 つに分かれる `if` を中に持つ。拒否も同じ PutItem の結果なので 1 つの動作にまとめた。分ける場合は、`passes` を guard にした 2 つの動作になる。
 - 文字列でなく列挙か: warn。版・結果・報告は sum type にした。ghost の `fired` は動作の名前を文字列で持つ（witness の記録。`softDeleteInPlace` を 1 本に 1 回に限る guard にも使う）。
 - 状態をまとめているか: pass。呼び出しは `Call` の record、ノードごとの値は map にした。
-- 動作ごとの witness: pass。CI の 1 行目に載せた 35 個すべてが、1000 本中 8 本以上で見えた。`retryWrite` の成功だけは NewOn で起きないので、筋書きで確かめた。
+- 動作ごとの witness: pass。CI の 1 行目に載せた 35 個すべてが、1000 本中 4 本以上で見えた（いちばん少ないのは `wUnreadUndone` の 4 本）。`retryWrite` の成功だけは NewOn で起きないので、筋書きで確かめた。
 - 抽象の高さ: pass。キーは番号、印は呼び出しの番号にした。直列化や再試行の配管は入れていない。
 - 恒真でない不変条件: pass。(a) の表のとおり、どれも少なくとも 1 つの版で破れる。
 
@@ -228,7 +228,8 @@ quint の気になる動き: quint 0.32.0 の Rust の評価器で、`to()` で�
 | landedButFailed | NewOn、NewOff / NoSettle | 表は最初のまま / p@3 と p@4 が残る | (a-3b) が要る |
 | landedButFailedLate | NoSettle | 完了の時点で p@3 が `Pending`、後から届いて残る | J1 (iii) |
 | landedButFailedOneAW | Old | p@3 と p@4 が残る | main の 1 回の `writeRows` の中でも (a-3b) が要る |
-| lostResponseUnread | NewOn / NoUnreadUndo | 表は最初のまま / p@3 が残る | `Unread` の取り消しが要る |
+| lostResponseUnread | NewOn / NoUnreadUndo | 取り消しが p@3 と p@4 を消し、表は最初のまま（`wUnreadUndone`） / p@3 が残る | `Unread` の取り消しが要る |
+| unreadOnStartRow | NewOn | 最初からある p@2 に拒まれて `Unread` になっても、取り消しは何も消さず、`wUnreadUndone` は成り立たない | witness が `Unread` の行の取り消しを見ること |
 | markBlind、markBlindUndo | MarkBlind | 二重の確定 / 最初からある p@2 を取り消しで消す | W-T が要る |
 | concurrent | NewOn / Old | 一方だけが成功 / 両方が成功 | P9 |
 | mixedNodes | Old と NewOn | B（Old）が上書き | ローリングアップグレードの注意 |
@@ -241,7 +242,7 @@ quint の気になる動き: quint 0.32.0 の Rust の評価器で、`to()` で�
 | lateOnlyRow | NewOn | 1 行の呼び出しで、時間切れの行が届いてから取り消しで消える。`wTimedOutCallUndid` は成り立たない | witness がほかの行の取り消しを見ること |
 | nextCallPut、nextCallTimedOut / nextCallFinish | NoSettle / CondOnly | 報告した呼び出し 1 に後から結果が届いても、ノード A の呼び出し 2 は実行中のまま。A は 3 つ目を始められない | `active` を解くのは自分の結果だけ |
 | sequentialSameSeq、concurrentOtherSeq | NewOn | `wConcurrentSameSeq` が成り立たない（同時でない / 番号が違う） | witness が同時と番号の一致を見ること |
-| softDeleteBeforeUndo | NewOn / UndoIgnoresDeleted | 取り消しの前に soft delete した p@3 が `deleted = true` で残る / 消える（ほかの不変条件は成り立つ） | 取り消しの条件の `deleted = false` が要る |
+| softDeleteBeforeUndo | NewOn / UndoIgnoresDeleted、Old | 取り消しの前に soft delete した p@3 が `deleted = true` で残る / 消える（ほかの不変条件は成り立つ。Old は q@4 に拒まれる 1 つの AtomicWrite） | 取り消しの条件の `deleted = false` が要る。main にも無い |
 | softDeleteStart | NewOn | 最初からある p@2 を soft delete しても `safety` が成り立つ | `noLossAcked` の緩め方が `deleted` だけ |
 | crashNoUndoAfter | NewOn | 止まった呼び出しに `finishUnit` が動かない | F_crash の後に取り消しは無い |
 | lostResponseRetry、failedOnly、lateLand、nextNumber、otherId、undoFails、crash | NewOn（lostResponseRetry は Old も） | `safety` と残る行 | 回帰 |

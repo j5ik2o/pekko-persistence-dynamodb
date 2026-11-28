@@ -123,8 +123,17 @@ module journalWrite_test {
   action lostResponseUnread_NewOn = start(NewOn, NewOn, false)
     .then(beginCallAt("A", 2, 2, PerRow)).then(responseLost(1, 3)).then(retryWrite(1, 3)).then(classifyFails(1, 3))
     .then(writeLanded(1, 4)).then(finishUnit(1, 3))
-  run lostResponseUnreadRunsNewOnTest = lostResponseUnread_NewOn.expect(rep(1) == FailedCall and outOf(1, 3) == Unread)
-  run lostResponseUnreadNewOnTest = lostResponseUnread_NewOn.expect(safety and table == initTable)
+  run lostResponseUnreadRunsNewOnTest = lostResponseUnread_NewOn.expect(
+    rep(1) == FailedCall and outOf(1, 3) == Unread and calls.get(1).undone == Set(3, 4))
+  run lostResponseUnreadNewOnTest = lostResponseUnread_NewOn.expect(safety and table == initTable and wUnreadUndone)
+
+  /** The GetItem fails after p@2 was refused by the row of the start: the call fails with an Unread row, but its undo
+    * deletes nothing, so wUnreadUndone does not hold (the review of #1055: the witness needs the undo of the row). */
+  action unreadOnStartRow_NewOn = start(NewOn, NewOn, true)
+    .then(beginCallAt("B", 1, 1, PerRow)).then(writeLanded(1, 2)).then(classifyFails(1, 2)).then(finishUnit(1, 2))
+  run unreadOnStartRowRunsNewOnTest = unreadOnStartRow_NewOn.expect(
+    rep(1) == FailedCall and outOf(1, 2) == Unread and calls.get(1).undone == Set())
+  run unreadOnStartRowNewOnTest = unreadOnStartRow_NewOn.expect(safety and table == initTable and not(wUnreadUndone))
 
   action lostResponseUnread_NoUnreadUndo = start(NoUnreadUndo, NoUnreadUndo, false)
     .then(beginCallAt("A", 2, 2, PerRow)).then(responseLost(1, 3)).then(retryWrite(1, 3)).then(classifyFails(1, 3))
@@ -398,6 +407,19 @@ module journalWrite_test {
   run softDeleteBeforeUndoRunsUndoIgnoresDeletedTest = softDeleteBeforeUndo_UndoIgnoresDeleted.expect(
     rep(1) == FailedCall and calls.get(1).undone == Set(3))
   run softDeleteBeforeUndoUndoIgnoresDeletedTest = softDeleteBeforeUndo_UndoIgnoresDeleted.expect(
+    not(softDeletedStays) and table == initTable and noLeftoverAfterFailedCall and noLeftoverButLate
+    and noPendingAfterFinish and otherThanLeftover)
+
+  /**
+   * main (and 1.4.0) has the same gap: its undo compares the id, the number and `message`, not `deleted`. Only a row of
+   * another id refuses a PutItem of main, so the call is one AtomicWrite of p@3 and p@4, and q@4 refuses p@4.
+   */
+  action softDeleteBeforeUndo_Old = startShared(Old)
+    .then(beginCallAt("A", 2, 2, OneAW)).then(writeLanded(1, 3)).then(softDeleteInPlace(3)).then(writeLanded(1, 4))
+    .then(finishUnit(1, 3))
+  run softDeleteBeforeUndoRunsOldTest = softDeleteBeforeUndo_Old.expect(
+    rep(1) == FailedCall and outOf(1, 4) == Rejected and calls.get(1).undone == Set(3))
+  run softDeleteBeforeUndoOldTest = softDeleteBeforeUndo_Old.expect(
     not(softDeletedStays) and table == initTable and noLeftoverAfterFailedCall and noLeftoverButLate
     and noPendingAfterFinish and otherThanLeftover)
 

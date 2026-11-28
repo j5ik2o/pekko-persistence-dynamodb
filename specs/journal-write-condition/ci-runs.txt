@@ -12,11 +12,13 @@
 # The design, the counts and the times: docs/design/journal-write-condition-quint.md.
 
 # 1. The design of #1026 (D-on, W-T) on both nodes: every invariant in one run, with a witness for every
-#    action and for the premise of each invariant. The fewest: wUndoKeptSoftDeleted, 8 traces of 1000.
-#    wLeftoverLate (9 of 1000) is listed too: it meets the rule of 4 or more since #1055.
+#    action and for the premise of each invariant. The fewest: wUnreadUndone, 4 traces of 1000 (it needs the undo
+#    of the Unread row since the third review of #1055; seeds 0x1, 0x2, 0x3 and 0x1026 see it 5 to 10 times), then
+#    wUndoKeptSoftDeleted, 8. wLeftoverLate (9 of 1000) is listed too: it meets the rule of 4 or more since #1055.
 pass journalWrite.qnt --invariants noOverwrite noLossAcked rejectOnlyOnTaken noLeftoverAfterFailedCall noPendingAfterFinish noLaterNumberAfterReject noDoubleAck noLeftoverButLate softDeletedStays --max-samples 1000 --max-steps 40 --seed 0x7 --witnesses wBeginCall wBeginCallMany wWriteLanded wWriteRejected wWriteLandedButFailed wWriteFailed wWriteTimedOut wLateLand wLateLandAfterFinish wResponseLost wRetryRejected wLostGivesUp wClassifyTaken wClassifyAlreadyWritten wClassifyFails wFinishOk wFinishFail wFinishUndid wUndoFails wCrashBeforeUndo wCatchUp wExpireStuck wStaleRefused wUndidNonFaulty wSucceededAfterResend wUnreadUndone wConcurrentSameSeq wSeenThenUndone wCallSucceeded wRefusedBySoftDeleted wRefusedByOtherId wTimedOutCallUndid wSoftDeleteInPlace wUndoKeptSoftDeleted wLeftoverLate
 # 2. D-off with the setting off (NewOff): (a-3) and (a-3b) still hold; the overwrite stays (P15 (iv)), see 5.
-pass journalWrite.qnt --init initNewOff --invariants rejectOnlyOnTaken noLeftoverAfterFailedCall noPendingAfterFinish noLaterNumberAfterReject noLeftoverButLate --max-samples 1000 --max-steps 40 --seed 0x7 --witnesses wFinishUndid wUndidNonFaulty wUnreadUndone wTimedOutCallUndid
+#    No wUnreadUndone: under sameRowOrNone only the row of q refuses a PutItem, and the undo never deletes it.
+pass journalWrite.qnt --init initNewOff --invariants rejectOnlyOnTaken noLeftoverAfterFailedCall noPendingAfterFinish noLaterNumberAfterReject noLeftoverButLate --max-samples 1000 --max-steps 40 --seed 0x7 --witnesses wFinishUndid wUndidNonFaulty wTimedOutCallUndid
 # 3 to 14. Negative controls: each part of the design is needed. One invariant per line, because each needs its own
 #    --init and a violating run stops at the first violation.
 # 3. main replaces the event that a stale recovery did not see (the report of 2026-11-28, 3).
