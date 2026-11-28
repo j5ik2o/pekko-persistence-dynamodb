@@ -932,7 +932,16 @@ final class JournalKeyMigrationSpec extends AnyWordSpec with Matchers with Dynam
       // plain has the JournalHead disabled, the default
       val lines = scala.collection.mutable.ArrayBuffer.empty[String]
       JournalKeyMigration.run(Seq("--persistence-id", id), config(plain), lines += _)
-      lines.exists(l => l.contains("JournalHead is disabled") && l.contains("apart")) shouldBe true
+      // From #1026 the write that follows a lower highest sequence number fails, so the warning no longer says that it
+      // overwrites a moved event; a node of 1.4.0 or earlier still does (customize.md, "Stop the application before
+      // you move the rows").
+      lines should contain(
+        "warning: the JournalHead is disabled; an actor that recovers while the index lags can take a lower highest " +
+        "sequence number and miss events in its replay. From 1.5.0 its next write fails and the actor stops; a node " +
+        "of 1.4.0 or earlier replaces a moved event with it. Keep the application stopped until --verify matches " +
+        "twice, some minutes apart; two matches make a lag less likely and do not prove that there is none"
+      )
+      lines.exists(_.contains("overwrite a moved event")) shouldBe false
       lines.exists(_.contains("without DAX")) shouldBe false
       val executed = scala.collection.mutable.ArrayBuffer.empty[String]
       JournalKeyMigration.run(

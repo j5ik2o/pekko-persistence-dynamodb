@@ -1,0 +1,63 @@
+/*
+ * Copyright 2026 Junichi Kato
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.github.j5ik2o.pekko.persistence.dynamodb.journal.schema
+
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ AttributeName, TableName }
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalColumnsDefConfig
+import com.typesafe.config.ConfigFactory
+import org.scalatest.freespec.AnyFreeSpec
+import org.scalatest.matchers.should.Matchers
+
+/** Issue #1026: the name of the column of the write-token (`columns-def.write-token-column-name`) is part of the
+  * schema, so every schema derived from a configured one names the same column.
+  */
+final class JournalSchemaSpec extends AnyFreeSpec with Matchers {
+
+  private val configuredName = "mark-of-write"
+
+  private val columns: JournalColumnsDefConfig = JournalColumnsDefConfig.fromConfig(
+    ConfigFactory
+      .parseString(s"""write-token-column-name = "$configuredName"""")
+      .withFallback(ConfigFactory.defaultReference().getConfig("j5ik2o.dynamo-db-journal.columns-def"))
+  )
+
+  private val configured: JournalSchema = JournalSchema("Journal", "GetJournalRowsIndex", columns)
+
+  "the factory takes the write-token column from the columns config" in {
+    columns.writeTokenColumnName shouldBe configuredName
+    configured.writeToken shouldBe AttributeName(configuredName)
+  }
+
+  "a copy of the columns config keeps the write-token column" in {
+    columns.copy(tagsColumnName = "labels").writeTokenColumnName shouldBe configuredName
+  }
+
+  "a copy of a configured schema keeps the write-token column" in {
+    configured.copy().writeToken shouldBe AttributeName(configuredName)
+    configured.copy(table = TableName("OtherJournal")).writeToken shouldBe AttributeName(configuredName)
+    configured.copy(tags = AttributeName("labels")).writeToken shouldBe AttributeName(configuredName)
+  }
+
+  "two schemas that name different write-token columns are not equal" in {
+    val byDefault = JournalSchema(
+      "Journal",
+      "GetJournalRowsIndex",
+      columns.copy(sourceConfig = ConfigFactory.empty())
+    )
+    byDefault.writeToken shouldBe JournalSchema.defaultWriteToken
+    configured should not equal byDefault
+  }
+}
