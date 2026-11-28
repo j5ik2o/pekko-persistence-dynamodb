@@ -44,10 +44,7 @@ object JournalColumnsDefConfig extends LoggingSupport {
       deletedColumnName = config.as[String](deletedColumnNameKey),
       messageColumnName = config.as[String](messageColumnNameKey),
       orderingColumnName = config.as[String](orderingColumnNameKey),
-      tagsColumnName = config.as[String](tagsColumnNameKey),
-      writeTokenColumnName =
-        if (config.hasPath(writeTokenColumnNameKey)) config.as[String](writeTokenColumnNameKey)
-        else defaultWriteTokenColumnName
+      tagsColumnName = config.as[String](tagsColumnNameKey)
     )
     logger.debug("result = {}", result)
     result
@@ -64,6 +61,14 @@ final case class JournalColumnsDefConfig(
     deletedColumnName: String,
     messageColumnName: String,
     orderingColumnName: String,
-    tagsColumnName: String,
-    writeTokenColumnName: String = JournalColumnsDefConfig.defaultWriteTokenColumnName
-)
+    tagsColumnName: String
+) {
+
+  /** The name of the column that carries the mark of one write, read from the source config; the default name when the
+    * config does not name one.
+    */
+  val writeTokenColumnName: String =
+    if (sourceConfig.hasPath(JournalColumnsDefConfig.writeTokenColumnNameKey))
+      sourceConfig.as[String](JournalColumnsDefConfig.writeTokenColumnNameKey)
+    else JournalColumnsDefConfig.defaultWriteTokenColumnName
+}
