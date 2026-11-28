@@ -1,6 +1,6 @@
 # Quint の採る前の確かめ（#1026 の journal の書き込み条件）
 
-対象: [#1026](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1026) の設計（リポジトリの外の `design.md`。この節はその新しい節の写し）。仕様は `specs/journal-write-condition/` に置いた。行番号は `7e30ab5a` のもの。
+対象: [#1026](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1026) の設計（リポジトリの外の `design.md`。この節はその新しい節の写し）。仕様は `specs/journal-write-condition/` に置いた。(c) の行番号は、`Old` の行が main の `7e30ab5a`（対象のファイルは今の main の `fdd58a89` でも同じ）、新しい書き込みの行がこの枝の `95088ffd` のもの。
 
 ## 置いたものと結果
 
@@ -30,7 +30,7 @@
 - 止まったノード（`Crashed`）の呼び出しには、取り消しが動かない（`finishWith` の guard。`crashNoUndoAfterTest` が、guard を外すと落ちることを確かめた）。
 - 印: 呼び出しごとに一意の番号（token）。W-T の `write-token` に当たる。最初からある行の印は 0。
 - ノード: A と B の 2 つ。A が p@1 と p@2 を書いた後から始める。#1026 の 2026-11-28 の調べ（v1.0.60 と main の TCK と再現の報告、3 章）では、ActorSystem 2 つで e1〜e10 を書き、最高番号の読みを 10 から 9 に古くして、e10 が置き換わることを再現した。模型はそれを縮めたもので、B が古い最高番号 1 を読むのが、その再現に当たる。
-- 版（設計 4.1）: `Old`（main）、`NewOff`（D-off で設定が無効）、`NewOn`（D-on。オーナーの答え）、変異版 `CondOnly`・`NoSettle`・`NoUnreadUndo`。ほかに、確かめのために 3 つ足した。`MarkBlind` は印を見ない版で、W-S を U* の行に当てた場合を表す。`RejectAll` は空のキーも拒む、わざと壊した条件。`SkipUndoOnLate` は、時間切れの行が 1 つでもあると取り消しを飛ばす版で、c71d06e5 の独立の読みが作った変異版 e を模型に入れたもの。#1055 のレビューで 2 つ足した。`NoUndoTimedOut` は、時間切れの行を取り消しの対象から外す版。`UndoIgnoresDeleted` は、取り消しの条件から `deleted = false` を外した版で、`279e9946` の本番の `undoCondition`（`write-token = :t` だけ）に当たる。
+- 版（設計 4.1）: `Old`（main）、`NewOff`（D-off で設定が無効）、`NewOn`（D-on。オーナーの答え）、変異版 `CondOnly`・`NoSettle`・`NoUnreadUndo`。ほかに、確かめのために 3 つ足した。`MarkBlind` は印を見ない版で、W-S を U* の行に当てた場合を表す。`RejectAll` は空のキーも拒む、わざと壊した条件。`SkipUndoOnLate` は、時間切れの行が 1 つでもあると取り消しを飛ばす版で、c71d06e5 の独立の読みが作った変異版 e を模型に入れたもの。#1055 のレビューで 2 つ足した。`NoUndoTimedOut` は、時間切れの行を取り消しの対象から外す版。`UndoIgnoresDeleted` は、取り消しの条件から `deleted = false` を外した版で、`279e9946` の時点の本番の `undoCondition`（`write-token = :t` だけ）に当たる。今の `undoCondition` は `deleted = false` も条件に持つ（(c)）。
 - 結果: `Pending | Lost | Written | Rejected | AlreadyWritten | Taken | Unread | Failed`。`Taken` は SameEvent・OtherId・SameIdOtherSeq・Vanished をまとめたもの。`Lost` は、届いた PutItem の応答が失われ、送り直しを待つ状態。
 
 不変条件（`safety` はこれらの論理積。CI では `--invariants` で 1 回の run にまとめた）:
@@ -119,6 +119,7 @@ CI の violation の行（3〜14 行目）は、上の表から、版ごとに 1
 - `wUnreadUndone`: `Unread` の行を含む呼び出しが失敗した（RR1）。
 - `wConcurrentSameSeq`: 別のノードの 2 つの呼び出しが同時に実行中で（一方が始めた時に他方が実行中、ghost の `overlaps`）、同じ番号で、一方の行が `Written`、他方の PutItem がその行で拒まれて `Taken` になった（P9）。#1055 のレビューの前は、同時かどうかも番号の一致も見ていなかった。A が報告した後に B が古い番号で拒まれる筋書き（`sequentialSameSeqNewOnTest`）と、B の別の番号が q の行で拒まれる筋書き（`concurrentOtherSeqNewOnTest`）で、今は成り立たないことを確かめた。
 - `wSeenThenUndone`: 後で取り消される行を、別のノードの復旧が見た（F_window、P9w）。守りではなく、起き得ることの記録。
+- （模型の外。witness は無い）書き込み C の行を C の取り消しの前に `update`（UpdateItem で `message`・`ordering`・`tags` を書き換え、印は残す）が書き換えると、C の取り消しがその行を消す。F_window と同じ「決まる前の行にほかの誰かが手を出した」場合として受け入れる。C は失敗を報告するのでその行は保存されていないことになり、`update` した側の成功は無い行への更新になる。取り消しの `deleted = false` では防げない（P9u、#1055）。`JournalRowStoreSpec` の "the undo of a failed write deletes its new event that an update rewrote before the undo (recorded, accepted)" が記録する。
 - `wTimedOutCallUndid`: 時間切れの行を含む失敗の呼び出しが、時間切れでない行を取り消した（ghost の `undone`）。`noLeftoverButLate` の前件。#1055 のレビューの前は、取り消しが時間切れの行そのものを消しただけでも成り立った（`lateOnlyRowNewOnTest`）。
 - `wSoftDeleteInPlace`: soft delete が行をその場で書き換えた。`wUndoKeptSoftDeleted`: 取り消しが、soft delete で `deleted = true` になった自分の行を、消さずに残した。`softDeletedStays` の前件。
 - `wLeftoverLate`: 時間切れの行を含む失敗の呼び出しの行が、表に残った（遅れて届いた行）。前は 1000 本中 5 本で CI に載せていなかった。#1055 の直しの後は 9 本になり、4 本以上の決まりに合うので載せた。`lateWithWrittenLandsNewOnTest` もこの状態に届く。
@@ -131,31 +132,33 @@ c71d06e5 の版との違い: 止まった呼び出しに取り消しが動かな
 
 ## (c) 本番のコードとの対応
 
-`Old` の行は main の実在の行に当てた。設計で足すもの（`RowOutcome`、`classifyRejected`、`settle`、`write-token`）はまだコードが無いので、行番号を書かず「未実装」とした。
+`Old` の行は main の `7e30ab5a` の行に当てた（`DynamoDBJournal`、`JournalRowStore`、`WriteJournalDaoImpl`、2 つの driver は、今の main の `fdd58a89` でも同じ）。`NewOn` の行は、この枝の `95088ffd` の行に当てた。`settle` と `write-token` は ff6e9e3a と 61984a98 から入り、#1055 のレビューの直し（同期の例外、取り消しの `deleted = false`、印の列名の拒否、印の大きさ、抑えた原因）もこの枝に入っている。`NewOff`（D-off）は実装していない。オーナーの答えが D-on なので、`MarkBlind` と同じく採らない分岐の版にあたる。
 
-| 模型 | 本番（`7e30ab5a`） | 注 |
+| 模型 | 本番 | 注 |
 |---|---|---|
-| `beginCallAt` の最高番号の読み（`views`） | `DynamoDBJournal.asyncReadHighestSequenceNr` 274〜296 → `JournalAggregateStore.highestSequenceNr` 35〜49 → `JournalRowStore.highestSequenceNr` 118〜144（GSI を `limit 1`、逆順） | `idxHist` は GSI の遅れ、`stuck` は DAX の query cache。どちらもコードの外 |
-| `active(n) == 0`（同じノードは前の呼び出しを待つ） | `DynamoDBJournal` の `writeInProgress` 100、206、286〜292、`WriteFinished` 320 | 別のノードは待たない（F_window） |
-| 呼び出しと単位（`unitOf`） | `asyncWriteMessages` 109〜120、`executeInParallel` 137〜164 の `Future.traverse` 153 | `Old` と `CondOnly` の `PerRow` は AtomicWrite ごとの `putMessages`。`OneAW` は AtomicWrite 1 つ |
-| 単位の中の書き込み | `WriteJournalDaoImpl.putMessages` 192 → `putJournalRows` 195 → `V2JournalRowWriteDriver.multiPutJournalRowsFlow` 373〜376（1 行なら `singlePutJournalRowFlow` 363〜366）→ `JournalRowStore.write` 160 → `writeRows` 206。V1 も同じ `store.write` を通る（`V1JournalRowWriteDriver.singlePutJournalRowFlow` 98〜101 の 100、`multiPutJournalRowsFlow` 103〜106） | 1 単位 = 1 回の `writeRows` |
-| `passes`（`Old`、`NewOff`） | `writeRows` 223 の `Some(sameRowOrNone(...))`、`sameRowOrNone` 347〜348 | |
-| `passes`（`NewOn` と変異版） | 未実装。設計 (a-1) の `attribute_not_exists(pkey)` | |
-| `writeLanded`（`Written` / `Rejected`） | `writeRows` 219〜228。`ConditionRejected` は `Left`、それ以外は `expectWritten` 792〜796 | |
-| `writeLandedButFailed`、`writeFailed`、`lostGivesUp` | `run` 801〜808（`write-backoff` 無効なら adapter の失敗がそのまま、有効なら `RestartSource` が `maxRestarts` で失敗） | `Old`・`NoSettle` の即時の完了は、`flatMapMerge` 219 の失敗が `fold` 231 に届かないこと |
-| `responseLost`、`retryWrite` | `run` 801〜808 の `RestartSource` と SDK の再試行（同じ `Operation` を送り直す） | 設計 F_resend |
+| `beginCallAt` の最高番号の読み（`views`） | `95088ffd`: `DynamoDBJournal.asyncReadHighestSequenceNr` 287〜317 → `JournalAggregateStore.highestSequenceNr` 35〜48 → `JournalRowStore.highestSequenceNr` 130〜156（GSI を `limit 1`、逆順）。中身は `7e30ab5a` から変えていない | `idxHist` は GSI の遅れ、`stuck` は DAX の query cache。どちらもコードの外 |
+| `active(n) == 0`（同じノードは前の呼び出しを待つ） | `95088ffd`: `DynamoDBJournal` の `writeInProgress` 100、219、299〜304、`WriteFinished` 221 と 333〜334 | 別のノードは待たない（F_window） |
+| 呼び出しと単位（`unitOf`）、`OneAW` と `oneUnit` の版 | `95088ffd`: `asyncWriteMessages` 109〜230、`executeInParallel` 141〜177。直列化できた AtomicWrite の行をまとめて 1 回の `putMessages`（164〜165）に渡す。`serializeAll` 128 の `Future.traverse` は直列化だけをまとめる | 1 回の呼び出し = 1 単位（設計 (a-3)）。直列化の失敗はその AtomicWrite の `Failure` のまま（(d) の外したもの） |
+| 呼び出しと単位（`PerRow`、`Old` と `CondOnly`） | `7e30ab5a`: `executeInParallel` 137〜164 の `Future.traverse` 153。AtomicWrite ごとに `putMessages` | |
+| 単位の中の書き込み | `95088ffd`: `WriteJournalDaoImpl.putMessages` 192 → `putJournalRows` 195 → `V2JournalRowWriteDriver.multiPutJournalRowsFlow` 373〜376（1 行なら `singlePutJournalRowFlow` 363〜366）→ `JournalRowStore.write` 176〜190 → `writeRows` 293〜375。V1 も同じ `store.write` を通る（`V1JournalRowWriteDriver.singlePutJournalRowFlow` 98〜101、`multiPutJournalRowsFlow` 103〜106） | 1 単位 = 1 回の `writeRows`。`write` は、古いキーを持つ id の soft delete だけを `softDeleteInPlace` に分ける |
+| `passes`（`Old`、`NewOff`） | `7e30ab5a`: `writeRows` 223 の `Some(sameRowOrNone(...))`、`sameRowOrNone` 347〜348 | `95088ffd` では、soft delete の書き直し（`deleted = true`）だけが `sameRowOrNone` 598〜599 を使う |
+| `passes`（`NewOn` と変異版） | `95088ffd`: `writeCondition` 448〜449 の `Condition.AttributeNotExists(schema.partitionKey)`（設計 (a-1)） | |
+| `writeLanded`（`Written` / `Rejected`） | `95088ffd`: `writeRows` 325〜343。`OperationResult.Written` は `RowOutcome.Written`、`ConditionRejected` は `RowOutcome.Rejected`（333〜334）。行の結果は `fold` 344 で全部集める | `7e30ab5a` では 219〜228。`ConditionRejected` は `Left`、それ以外は `expectWritten` 792〜796 |
+| `writeLandedButFailed`、`writeFailed`、`lostGivesUp` | `95088ffd`: `writeRows` 341 の `recover` で `RowOutcome.Failed`。要求を作る時の失敗（`rowCodec.encode` など）も、送る前に 313〜323 で `Failed` にする。`run` 1047〜1054（`write-backoff` 無効なら adapter の失敗がそのまま、有効なら `RestartSource` が `maxRestarts` で失敗）。`adapter.run` の同期の例外も、`run` 1049 の factory の中の `Try` で 1 回の失敗になり、`writeFailed`（届いたかもしれないと見れば `writeLandedButFailed`）に当たる。分類では `classifyFails`、取り消しでは `undoFails` に当たる（#1055） | `Old`・`NoSettle` の即時の完了は、`7e30ab5a` の `flatMapMerge` 219 の失敗が `fold` 231 に届かないこと |
+| `responseLost`、`retryWrite` | `run` 1047〜1054 の `RestartSource` と SDK の再試行（同じ `Operation` を送り直す）。印は `WriteEntry` を作る時（`writeRows` 297〜303）に 1 回だけ作るので、送り直しも同じ印を持つ | 設計 F_resend |
 | `writeTimedOut`、`lateLand` | SDK の client 側の時間切れ（`api-call-timeout` など）。対応するコードの行は無い | 設計 F_late |
-| `classify`、`classifyFails` | 未実装。設計 (a-2) の `classifyRejected` と、強い整合性の GetItem。今の `conflict` 358〜366 は相手の id を読むだけ | |
-| `finishUnit`（`Old`、`NoSettle`） | `writeRows` 231〜249（`fold` → `collectFirst` → `undoWrites` → `KeyConflict`）、`undoWrites` 259〜275 | `Old` の印は `message` のバイト列（条件 264〜271。id・番号・`message` を比べ、`deleted` は見ない）。模型の token はこれと同じく呼び出しごとに一意 |
-| `finishUnit`（`NewOn` など） | 未実装。設計 (a-3b) の `settle` と、条件付きの DeleteItem（W-T は `write-token = :t`） | |
-| `undoRows` の `deleted = false` | `279e9946` の `JournalRowStore.undoCondition` 507〜519 には無い（`write-token = :t` だけ）。#1055 の設計の直し 2 で足す。`JournalRowStoreSpec` の "the undo of a failed write keeps its new event that a soft delete through the 1.3.0 key path rewrote in place"（`279e9946`）が固定する | `279e9946` の本番は `UndoIgnoresDeleted` に当たる |
-| `softDeleteInPlace` | `279e9946` の `JournalRowStore.softDeleteInPlace` 198〜220（今のキーと古いキーへの UpdateItem `SET deleted = true`。条件は id と番号だけで、印は残る） | PutItem で書き直す経路（`deleteMessages` → `writeRows`、印が落ちる）は入れていない |
+| `classify`、`classifyFails` | `95088ffd`: `writeRows` 346〜351 で `Rejected` の行ごとに `classifyRejected` 457〜484（強い整合性の GetItem）。自分の印の生きた行は `AlreadyWritten`、同じ id・番号のほかの行は `SameEvent`、別の id や行の無いキーは `KeyConflict`。読めなければ 484 の `recover` で `readFailure` を持つ `KeyConflict`（模型の `Unread`） | `7e30ab5a` の `conflict` 358〜366 は相手の id を読むだけだった |
+| `finishUnit`（`Old`、`NoSettle`） | `7e30ab5a`: `writeRows` 231〜249（`fold` → `collectFirst` → `undoWrites` → `KeyConflict`）、`undoWrites` 259〜275 | `Old` の印は `message` のバイト列（条件 264〜271。id・番号・`message` を比べ、`deleted` は見ない）。模型の token はこれと同じく呼び出しごとに一意 |
+| `finishUnit`（`NewOn` など） | `95088ffd`: `settle` 389〜432（設計 (a-3b) の S1〜S3。取り消しの対象は 422〜429 の `Written`・`AlreadyWritten`・`Failed`・`Unread` の生きた行）、`writeRows` 363〜371 で `undoWrites` 500〜514、条件付きの DeleteItem（`undoCondition` 522〜526、W-T は `write-token = :t AND deleted = false`）。取り消しの失敗は `addSuppressedDistinct` 438〜441 で書き込みの失敗に抑えて付ける | 取り消しの DeleteItem も値として全部集めるので、1 つの失敗がほかを止めない（J1 (iii)） |
+| `undoRows` の `deleted = false` | `95088ffd`: `undoCondition` 522〜526 の 2 つ目の比較。`JournalRowStoreSpec` の "the undo of a failed write keeps its new event that a soft delete through the 1.3.0 key path rewrote in place" と、PutItem の経路の "… through the PutItem path rewrote"（P9s）が固定する | `279e9946` の `undoCondition`（`write-token = :t` だけ）は `UndoIgnoresDeleted` に当たった |
+| `softDeleteInPlace` | `95088ffd`: `JournalRowStore.softDeleteInPlace` 198〜220（今のキーと古いキーへの UpdateItem `SET deleted = true`。条件は id と番号だけで、印は残る） | PutItem で書き直す経路（`deleteMessages` → `writeRows`、印が落ちる）は入れていない |
 | `freedBy`（`active` を解く） | `DynamoDBJournal` の `writeInProgress`。呼び出しの Future の完了で次の書き込みに進む | 報告した後の呼び出しに届く結果は、次の呼び出しを終わらせない |
-| `afterFinish`（最初に失敗した単位で呼び出しが失敗） | `Future.traverse` 153 | 動きは Java で確かめた（(a)） |
-| `undoFails`、`crashBeforeUndo` | 取り消しの DeleteItem の最終的な失敗、ノードの停止 | 設計 F_undo、F_crash。`undoFails` は全部か無しかで、一部の DeleteItem だけが失敗する場合は PBT の P8c に任せる |
-| 行 `Row` | `JournalRow` と `JournalRowCodec.encode`。`token` は未実装の `write-token` | |
+| `afterFinish`（最初に失敗した単位で呼び出しが失敗） | `Old`: `7e30ab5a` の `Future.traverse` 153。`NewOn`: 単位が 1 つなので、その単位の結果が呼び出しの結果 | 動きは Java で確かめた（(a)） |
+| `undoFails`、`crashBeforeUndo` | 取り消しの DeleteItem の最終的な失敗（`undoWrites` 509〜512 の `recover`）、ノードの停止 | 設計 F_undo、F_crash。`undoFails` は全部か無しかで、一部の DeleteItem だけが失敗する場合は PBT の P8c に任せる |
+| 行 `Row` と印 `token` | `JournalRow` と `JournalRowCodec.encode` 39〜51。印は `columns-def.write-token-column-name`（既定 `write-token`）の 16 バイトで、`newWriteToken` 248〜254 が `WriteEntry` 226 ごとに作る。soft delete の書き直しには付けない | 本番の印は行ごとに一意で、模型は呼び出しごとに一意。どちらも、ほかの呼び出しの行と同じ印にならないことだけを使う。`JournalSchema.requireWriteTokenOfItsOwn` 137〜163 が、ほかの列と同じ名前と空の名前を拒む |
 | `MarkBlind` | W-S（(a-4-S')）で U* の行。採らない分岐 | 変異版 |
-| `CondOnly`、`NoSettle`、`NoUnreadUndo`、`RejectAll`、`SkipUndoOnLate`、`NoUndoTimedOut` | 実在しない | 証拠のための版 |
+| `NewOff` | D-off。採らない分岐 | 実装していない |
+| `CondOnly`、`NoSettle`、`NoUnreadUndo`、`RejectAll`、`SkipUndoOnLate`、`NoUndoTimedOut`、`UndoIgnoresDeleted` | 実在しない（`UndoIgnoresDeleted` は `279e9946` の時点の本番） | 証拠のための版 |
 
 ## (d) 模型の範囲
 
@@ -165,12 +168,12 @@ c71d06e5 の版との違い: 止まった呼び出しに取り消しが動かな
 - 最初の表は 3 通り: p@1 と p@2、p@2 が soft delete 済み、q の行を足したもの。索引は追いついているか、p@1 までしか見せない。DAX の cache はあるか無いか。
 - ノード 2 つ、呼び出しは全部で 3 回まで、1 回の呼び出しは 1〜3 行、`PerRow` と `OneAW`。
 - 故障: F_put（`writeFailed`、`writeLandedButFailed`、`lostGivesUp`）、F_resend（`responseLost` と `retryWrite`）、F_get（`classifyFails`）、F_undo、F_crash、F_late（単位の終わりの前に届くものと後に届くもの）、F_window（2 つのノードの並行）。
-- 行をその場で書き換える soft delete（`softDeleteInPlace`、印を残して `deleted = true`）。取り消しより前に書き換えた行は、取り消しの条件の `deleted = false` で外れ、消されずに残る。
+- 行をその場で書き換える soft delete（`softDeleteInPlace`、印を残して `deleted = true`）。取り消しより前に書き換えた行は、取り消しの条件の `deleted = false` で外れ、消されずに残る。模型の外では、PBT の P9s が、この経路と PutItem の経路の両方で同じことを `JournalRowStoreSpec` に固定している（(c) の `undoRows` の行）。
 
 外したものと理由:
 
 - JournalHead が有効の経路（`executeSequentially`、`putJournalRowsWithHeadFlow`）。設計で変えない（P13）。
-- soft delete の PutItem での書き直し（`deleteMessages` → `writeRows`）。項目を印の無い `deleted = true` の行で置き換えるので、取り消しの条件に合わず、その場の書き換えと同じく行が残る。PBT の P5b に任せた。
+- soft delete の PutItem での書き直し（`deleteMessages` → `writeRows`）。項目を印の無い `deleted = true` の行で置き換えるので、取り消しの条件に合わず、その場の書き換えと同じく行が残る。PBT の P5b と、P9s の PutItem の経路（"the undo of a failed write keeps its new event that a soft delete through the PutItem path rewrote"）に任せた。
 - hard delete、古いキー（集合 L、P12）、キー移行のツール。`keyMigrationWriters.qnt` が扱う。`noDuplicateW` と `copiesBound` は古いキーが無いと起きないので置いていない。
 - resolver の単射。キー = 番号と置いた（P7b で確かめる）。そのため SameIdOtherSeq は起きない。
 - 直列化の失敗（Pekko の reject）、400 KB 超え、`queue-enable`、`batchWriteLimit` の並行度。成否と表の結果を変えない。
