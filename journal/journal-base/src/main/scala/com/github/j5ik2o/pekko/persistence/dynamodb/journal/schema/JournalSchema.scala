@@ -28,7 +28,8 @@ final case class JournalSchema(
     deleted: AttributeName,
     message: AttributeName,
     ordering: AttributeName,
-    tags: AttributeName
+    tags: AttributeName,
+    writeToken: AttributeName = AttributeName("write-token")
 ) {
 
   def tableSpec: TableSpec = JournalTableSpec.of(this)
@@ -50,7 +51,8 @@ object JournalSchema {
     deleted = AttributeName(columns.deletedColumnName),
     message = AttributeName(columns.messageColumnName),
     ordering = AttributeName(columns.orderingColumnName),
-    tags = AttributeName(columns.tagsColumnName)
+    tags = AttributeName(columns.tagsColumnName),
+    writeToken = AttributeName(columns.writeTokenColumnName)
   )
 
   def fromPluginConfig(config: JournalPluginConfig): JournalSchema =

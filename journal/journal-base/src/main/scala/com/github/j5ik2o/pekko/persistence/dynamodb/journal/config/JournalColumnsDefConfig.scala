@@ -29,6 +29,9 @@ object JournalColumnsDefConfig extends LoggingSupport {
   val messageColumnNameKey       = "message-column-name"
   val orderingColumnNameKey      = "ordering-column-name"
   val tagsColumnNameKey          = "tags-column-name"
+  val writeTokenColumnNameKey    = "write-token-column-name"
+
+  val defaultWriteTokenColumnName = "write-token"
 
   def fromConfig(config: Config): JournalColumnsDefConfig = {
     logger.debug("config = {}", config)
@@ -41,7 +44,10 @@ object JournalColumnsDefConfig extends LoggingSupport {
       deletedColumnName = config.as[String](deletedColumnNameKey),
       messageColumnName = config.as[String](messageColumnNameKey),
       orderingColumnName = config.as[String](orderingColumnNameKey),
-      tagsColumnName = config.as[String](tagsColumnNameKey)
+      tagsColumnName = config.as[String](tagsColumnNameKey),
+      writeTokenColumnName =
+        if (config.hasPath(writeTokenColumnNameKey)) config.as[String](writeTokenColumnNameKey)
+        else defaultWriteTokenColumnName
     )
     logger.debug("result = {}", result)
     result
@@ -58,5 +64,6 @@ final case class JournalColumnsDefConfig(
     deletedColumnName: String,
     messageColumnName: String,
     orderingColumnName: String,
-    tagsColumnName: String
+    tagsColumnName: String,
+    writeTokenColumnName: String = JournalColumnsDefConfig.defaultWriteTokenColumnName
 )

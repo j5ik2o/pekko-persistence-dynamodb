@@ -27,6 +27,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.PersistenceIdWithSeqNr
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head.{
+  DuplicateJournalEventsException,
   DynamoDBItemSizeCalculator,
   JournalHeadAsyncUpdateEventUnsupportedException,
   JournalHeadConcurrentUpdateException,
@@ -48,6 +49,8 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
 import com.typesafe.config.ConfigFactory
 
+import java.nio.ByteBuffer
+import java.util.UUID
 import scala.concurrent.duration._
 
 final class JournalRowStore(
@@ -145,12 +148,16 @@ final class JournalRowStore(
 
   /** Writes the rows, each with its own conditional PutItem, at most `batchWriteLimit` at a time.
     *
-    * A row is written only when its key holds no row or a row of the same persistence id. Two persistence ids can
+    * A new event is written only when its key holds no row (`attribute_not_exists(pkey)`), so a write that follows a
+    * stale view of the highest sequence number fails instead of replacing the event that is already stored (issue
+    * #1026). A refused row is classified by a strongly consistent read of its key (see `classifyRejected`): a row of
+    * another persistence id fails with `JournalRowStoreException.KeyConflict`, an event of the same persistence id and
+    * sequence number from another write fails with `DuplicateJournalEventsException`, and a row that this write itself
+    * put there (a resend refused by its own row, told by its `write-token`) counts as written. Two persistence ids can
     * resolve to the same key (issue #1009), and an unconditional write would replace the event of the other id without
-    * a trace. Such a write fails with `JournalRowStoreException.KeyConflict` and writes nothing under that key; the
-    * other new events of the same write are deleted again (see `undoWrites`). A rewrite of an event of the same
-    * persistence id, such as a soft delete, is accepted. BatchWriteItem is not used, because it cannot carry a
-    * condition.
+    * a trace. When a write fails, the new events it did write are deleted again (see `undoWrites`). A rewrite of an
+    * event of the same persistence id, such as a soft delete, is accepted. BatchWriteItem is not used, because it
+    * cannot carry a condition.
     *
     * A row with `deleted = true` is the rewrite of an existing event by a soft delete. Releases up to 1.3.0 may have
     * stored that event under another key (see `legacyKeyOf`), and the current key can hold a row of another persistence
@@ -203,76 +210,197 @@ final class JournalRowStore(
       .fold(false)(_ || _)
   }
 
+  /** One row of a write, its key, and the mark of the write. The mark (`write-token`, 16 bytes) is made once per row
+    * before the first send, so a resend of the same request by the SDK or by `write-backoff` carries the same mark. A
+    * rewrite by a soft delete (`deleted = true`) carries no mark.
+    */
+  private final case class WriteEntry(row: JournalRow, key: RowKey, writeToken: Option[Vector[Byte]])
+
+  /** How a row that the write condition refused is classified by the row under its key, read back with a strongly
+    * consistent GetItem (see `classifyRejected`).
+    */
+  private sealed trait RejectedClass
+
+  private object RejectedClass {
+
+    /** The key holds the row that this write itself put there: a resend was refused by its own row. */
+    case object AlreadyWritten extends RejectedClass
+
+    /** The key holds an event of the same persistence id and sequence number from another write. */
+    case object SameEvent extends RejectedClass
+
+    /** The key holds a row of another persistence id, a row of the same id at another sequence number, or no row any
+      * more, or the row under the key could not be read (`readFailure` then holds the failure of the GetItem).
+      */
+    final case class KeyConflict(conflictingPersistenceId: Option[String], readFailure: Option[Throwable])
+        extends RejectedClass
+  }
+
+  private def newWriteToken(): Vector[Byte] = {
+    val uuid   = UUID.randomUUID()
+    val buffer = ByteBuffer.allocate(16)
+    buffer.putLong(uuid.getMostSignificantBits)
+    buffer.putLong(uuid.getLeastSignificantBits)
+    buffer.array().toVector
+  }
+
   private def writeRows(rows: Seq[JournalRow]): Source[Long, NotUsed] = {
     if (rows.isEmpty) {
       Source.single(0L)
     } else {
-      val entries = rows.map(row => row -> keyOf(row.persistenceId, row.sequenceNumber))
-      if (entries.map { case (_, key) => key }.distinct.size != entries.size) {
+      val entries = rows.map { row =>
+        WriteEntry(
+          row,
+          keyOf(row.persistenceId, row.sequenceNumber),
+          if (row.deleted) None else Some(newWriteToken())
+        )
+      }.toVector
+      if (entries.map(_.key).distinct.size != entries.size) {
         // Two rows that resolve to the same key would silently collapse in one batch. Report it as a rejected write
         // instead of throwing: a throw here runs inside a stream stage and aborts every later write on the queue.
         val persistenceId = rows.head.persistenceId.asString
-        val keys          = entries.map { case (_, key) => key.toString }
+        val keys          = entries.map(entry => entry.key.toString)
         Source.failed(WriteRejection.DuplicateJournalKeys(persistenceId, keys).toJournalHeadException)
       } else {
-        Source(entries.toVector)
+        Source(entries)
           .flatMapMerge(
             batchWriteLimit,
-            { case (row, key) =>
+            entry =>
               run(
-                Operation.Put(schema.table, rowCodec.encode(row, key), Some(sameRowOrNone(row.persistenceId))),
+                Operation.Put(
+                  schema.table,
+                  rowCodec.encode(entry.row, entry.key, entry.writeToken),
+                  Some(writeCondition(entry.row))
+                ),
                 writeBackoffConfig
               ).map {
-                case OperationResult.ConditionRejected(_) => Left(row -> key)
-                case other                                => expectWritten(other); Right(row -> key)
+                case OperationResult.ConditionRejected(_) => Left(entry)
+                case other                                => expectWritten(other); Right(entry)
               }
-            }
           )
-          .fold(Vector.empty[Either[(JournalRow, RowKey), (JournalRow, RowKey)]])(_ :+ _)
+          .fold(Vector.empty[Either[WriteEntry, WriteEntry]])(_ :+ _)
           .flatMapConcat { results =>
-            results.collectFirst { case Left(rejected) => rejected } match {
-              case None => Source.single(results.size.toLong)
-              case Some((row, key)) =>
-                val written = results.collect { case Right(entry) => entry }
-                undoWrites(written)
-                  .flatMapConcat(_ => conflict(key)).flatMapConcat(other =>
-                    Source.failed(
-                      new JournalRowStoreException.KeyConflict(
-                        row.persistenceId.asString,
-                        row.sequenceNumber.value,
-                        other,
-                        key.values.entries.map { case (name, value) => s"${name.value}=$value" }.mkString(", ")
-                      )
-                    )
-                  )
+            val rejected = results.collect { case Left(entry) => entry }
+            if (rejected.isEmpty) {
+              Source.single(results.size.toLong)
+            } else {
+              val written = results.collect { case Right(entry) => entry }
+              Source(rejected)
+                .flatMapMerge(batchWriteLimit, entry => classifyRejected(entry).map(entry -> _))
+                .fold(Vector.empty[(WriteEntry, RejectedClass)])(_ :+ _)
+                .flatMapConcat { classified =>
+                  val alreadyWritten = classified.collect { case (entry, RejectedClass.AlreadyWritten) => entry }
+                  val sameEvents     = classified.collect { case (entry, RejectedClass.SameEvent) => entry }
+                  val conflicts = classified.collect { case (entry, conflict: RejectedClass.KeyConflict) =>
+                    entry -> conflict
+                  }
+                  if (sameEvents.isEmpty && conflicts.isEmpty) {
+                    // Every refused row was put there by this write itself, so the write wrote every row.
+                    Source.single(results.size.toLong)
+                  } else {
+                    val error: Throwable =
+                      if (sameEvents.nonEmpty) {
+                        new DuplicateJournalEventsException(
+                          sameEvents.head.row.persistenceId.asString,
+                          sameEvents.map(_.row.sequenceNumber.value)
+                        )
+                      } else {
+                        val (entry, conflict) = conflicts.minBy(_._1.row.sequenceNumber.value)
+                        val failure = new JournalRowStoreException.KeyConflict(
+                          entry.row.persistenceId.asString,
+                          entry.row.sequenceNumber.value,
+                          conflict.conflictingPersistenceId,
+                          keyDescription(entry.key)
+                        )
+                        // `KeyConflict` fixes its cause to null, so the failure of the GetItem that could not read
+                        // the key is attached with `addSuppressed` instead (design (a-3b), S3).
+                        conflict.readFailure.foreach(failure.addSuppressed)
+                        failure
+                      }
+                    undoWrites(written ++ alreadyWritten).flatMapConcat(_ => Source.failed(error))
+                  }
+                }
             }
           }
       }
     }
   }
 
-  /** Deletes the new events of a write that failed with a key conflict, so the failed write leaves no part of itself: a
-    * restarted actor must not replay the later events of a `persistAll` without the event that was refused. A row is
-    * deleted only while it still holds the message that this write put there. A rewrite of an existing event, such as a
-    * soft delete (`deleted = true`), is not undone, because deleting it would delete the event.
+  /** The condition of one PutItem of `writeRows`. A new event is written only into an empty key
+    * (`attribute_not_exists(pkey)`, the condition of the JournalHead path), so a stale view of the highest sequence
+    * number can no longer replace an event that is already stored. A rewrite by a soft delete keeps the condition it
+    * has always had.
     */
-  private def undoWrites(written: Vector[(JournalRow, RowKey)]): Source[Unit, NotUsed] =
-    Source(written.filterNot { case (row, _) => row.deleted })
+  private def writeCondition(row: JournalRow): Condition =
+    if (row.deleted) sameRowOrNone(row.persistenceId) else Condition.AttributeNotExists(schema.partitionKey)
+
+  /** Classifies one refused row by the row under its key, read with a strongly consistent GetItem, which DynamoDB
+    * answers itself even when the client goes through DAX. A row of another persistence id is a `KeyConflict`; a row
+    * that carries the mark of this write counts as written; any other event of the same persistence id and sequence
+    * number is a `SameEvent`; a key that holds no row any more, or whose row cannot be read, is a `KeyConflict` with no
+    * other persistence id, and a failed read is never counted as written.
+    */
+  private def classifyRejected(entry: WriteEntry): Source[RejectedClass, NotUsed] =
+    run(Operation.Get(schema.table, entry.key, consistentRead = true), readBackoffConfig)
+      .map {
+        case OperationResult.Item(Some(item)) =>
+          val storedId      = item.get(schema.persistenceId).collect { case DdbValue.Str(value) => value }
+          val storedSeq     = item.get(schema.sequenceNr).collect { case DdbValue.Num(value) => value.toLong }
+          val storedDeleted = item.get(schema.deleted).collect { case DdbValue.Bool(value) => value }
+          val storedToken   = item.get(schema.writeToken).collect { case DdbValue.Bin(value) => value }
+          (storedId, storedSeq) match {
+            case (Some(id), _) if id != entry.row.persistenceId.asString =>
+              RejectedClass.KeyConflict(Some(id), None)
+            case (Some(_), Some(seq)) if seq != entry.row.sequenceNumber.value =>
+              RejectedClass.KeyConflict(Some(entry.row.persistenceId.asString), None)
+            case (Some(_), Some(_))
+                if storedDeleted.contains(false) && entry.writeToken.isDefined &&
+                storedToken == entry.writeToken =>
+              RejectedClass.AlreadyWritten
+            case _ => RejectedClass.SameEvent
+          }
+        case OperationResult.Item(None) =>
+          RejectedClass.KeyConflict(None, None)
+        case other =>
+          RejectedClass.KeyConflict(
+            None,
+            Some(new IllegalStateException(s"unexpected result for a read of a refused row: $other"))
+          )
+      }
+      .recover { case failure => RejectedClass.KeyConflict(None, Some(failure)) }
+
+  private def keyDescription(key: RowKey): String =
+    key.values.entries.map { case (name, value) => s"${name.value}=$value" }.mkString(", ")
+
+  /** Deletes the new events of a write that failed, so the failed write leaves no part of itself: a restarted actor
+    * must not replay the later events of a `persistAll` without the event that was refused. A row is deleted only while
+    * it still carries the mark of this write (`write-token`), so a row of another write is never deleted. A rewrite of
+    * an existing event, such as a soft delete (`deleted = true`), is not undone, because deleting it would delete the
+    * event.
+    */
+  private def undoWrites(written: Vector[WriteEntry]): Source[Unit, NotUsed] =
+    Source(written.filterNot(_.row.deleted))
       .flatMapMerge(
         batchWriteLimit,
-        { case (row, key) =>
-          val sameWrite = Condition.And(
-            Condition.And(samePersistenceId(row.persistenceId), sameSequenceNr(row.sequenceNumber)),
-            Condition.Compare(
-              Operand.Column(schema.message),
-              CompareOp.Eq,
-              Operand.Literal(DdbValue.Bin(row.message.toVector))
-            )
-          )
-          run(Operation.Delete(schema.table, key, Some(sameWrite)), writeBackoffConfig).map(_ => ())
-        }
+        entry =>
+          run(Operation.Delete(schema.table, entry.key, Some(undoCondition(entry))), writeBackoffConfig).map(_ => ())
       )
       .fold(())((_, _) => ())
+
+  private def undoCondition(entry: WriteEntry): Condition =
+    entry.writeToken match {
+      case Some(token) =>
+        Condition.Compare(Operand.Column(schema.writeToken), CompareOp.Eq, Operand.Literal(DdbValue.Bin(token)))
+      case None =>
+        Condition.And(
+          Condition.And(samePersistenceId(entry.row.persistenceId), sameSequenceNr(entry.row.sequenceNumber)),
+          Condition.Compare(
+            Operand.Column(schema.message),
+            CompareOp.Eq,
+            Operand.Literal(DdbValue.Bin(entry.row.message.toVector))
+          )
+        )
+    }
 
   private def sameSequenceNr(sequenceNumber: SequenceNumber): Condition =
     Condition.Compare(
@@ -353,16 +481,6 @@ final class JournalRowStore(
       CompareOp.Eq,
       Operand.Literal(DdbValue.Str(persistenceId.asString))
     )
-
-  /** The persistence id of the row under `key` that refused a write, or none when it cannot be read. */
-  private def conflict(key: RowKey): Source[Option[String], NotUsed] =
-    run(Operation.Get(schema.table, key, consistentRead = true), readBackoffConfig)
-      .map {
-        case OperationResult.Item(item) =>
-          item.flatMap(_.get(schema.persistenceId)).collect { case DdbValue.Str(value) => value }
-        case _ => None
-      }
-      .recover { case _ => None }
 
   /** Rewrites one journal row. With `head.enabled`, the JournalHead event of the same sequence number is rewritten in
     * the same transaction, so the journal and the head stream cannot disagree about the event.
