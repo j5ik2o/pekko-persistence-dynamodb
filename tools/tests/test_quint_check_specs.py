@@ -699,6 +699,57 @@ class QuintCheckSpecsSeededTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(stable, STABLE_ARGS)
 
+    def test_keeps_a_separate_output_for_every_finding_and_warning(self):
+        """Two invariant findings, two test findings and two control warnings in one check: every
+        row names its own output file, and that file holds the counterexample of that row."""
+        invariant_names = ("invFirst", "invSecond")
+        control_names = ("ctlFirst", "ctlSecond")
+        plans = [f"// fake: run {name}Init violation violated={name}\n" for name in invariant_names]
+        plans += [f"// fake: run {name}Init violation state1=no violated={name}\n" for name in control_names]
+        common = "--invariant safety --max-samples 10 --max-steps 5 --seed 0x7"
+        lines = [f"pass spec.qnt --init {name}Init {common}\n" for name in invariant_names]
+        lines += [f"violation spec.qnt --init {name}Init {common}\n" for name in control_names]
+        files = {
+            "spec.qnt": "module spec {}\n" + "".join(plans),
+            "spec_test.qnt": "module spec_test {}\n// fake: runs aTest bTest cTest\n" + TEST_PLANS["named-fail"],
+            "ci-runs.txt": "".join(lines),
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            findings_dir = Path(temp) / "findings"
+            result = run_script(files, {**SEEDED, "QUINT_FINDINGS": str(findings_dir)}, findings=False)
+            self.assert_started({"started": (findings_dir / "started").read_text()
+                                 if (findings_dir / "started").is_file() else None,
+                                 "output": result["output"]}, "0x1038", "two findings and two warnings")
+            rows = {}
+            for name in ("findings", "warnings"):
+                path = findings_dir / f"{name}.jsonl"
+                rows[name] = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+            outputs = {name: (findings_dir / name).read_text() if (findings_dir / name).is_file() else None
+                       for name in {str(r.get("output")) for r in rows["findings"] + rows["warnings"]}}
+        context = f"{rows}\n{result['output'][-3000:]}"
+        self.assertEqual(sorted((r.get("kind"), r.get("name")) for r in rows["findings"]),
+                         sorted([("invariant", n) for n in invariant_names] + [("test", "bTest"), ("test", "cTest")]),
+                         context)
+        self.assertEqual(sorted((r.get("kind"), r.get("reason"), r.get("line")) for r in rows["warnings"]),
+                         [("control", "initial-state-only", 3), ("control", "initial-state-only", 4)], context)
+        names = [r.get("output") for r in rows["findings"] + rows["warnings"]]
+        self.assertEqual(len(set(names)), len(names),
+                         f"two rows name the same output file, so a later output overwrote an earlier one: {names}")
+        for row in rows["findings"] + rows["warnings"]:
+            with self.subTest(kind=row.get("kind"), name=row.get("name"), line=row.get("line")):
+                text = outputs[str(row["output"])]
+                self.assertIsNotNone(text, f"the output {row['output']} is not in QUINT_FINDINGS")
+                if row.get("kind") == "test":
+                    self.assertIn(f"{row['name']} failed after", text)
+                    self.assertNotIn("[violation]", text, "a test finding holds the output of a quint run")
+                    continue
+                own = row["name"] if row.get("kind") == "invariant" else control_names[row["line"] - 3]
+                self.assertIn(f"❌ {own}", text, f"the output {row['output']} is not the counterexample of {own}")
+                for other in invariant_names + control_names:
+                    if other != own:
+                        self.assertNotIn(f"❌ {other}", text,
+                                         f"the output {row['output']} of {own} holds the counterexample of {other}")
+
 
 class QuintCheckSpecsWithoutSeedTests(unittest.TestCase):
     """R-2 and the no-seed half of R-4. These pass on origin/main too: they are the green
