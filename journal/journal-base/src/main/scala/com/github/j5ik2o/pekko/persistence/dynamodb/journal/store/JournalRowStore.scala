@@ -52,6 +52,8 @@ import com.typesafe.config.ConfigFactory
 import java.nio.ByteBuffer
 import java.util.UUID
 import scala.concurrent.duration._
+import scala.util.control.NonFatal
+import scala.util.{ Failure, Success, Try }
 
 final class JournalRowStore(
     val schema: JournalSchema,
@@ -244,6 +246,43 @@ final class JournalRowStore(
     buffer.array().toVector
   }
 
+  /** The result of the PutItem of one row, as a value. A failure for a reason other than the condition is a `Failed`,
+    * never a failure of the stream, so one failed row cannot cancel the requests of the other rows: the write collects
+    * the result of every row before it decides (design (a-3b)).
+    */
+  private sealed trait RowOutcome {
+
+    def entry: WriteEntry
+  }
+
+  private object RowOutcome {
+
+    final case class Written(entry: WriteEntry) extends RowOutcome
+
+    final case class Rejected(entry: WriteEntry) extends RowOutcome
+
+    final case class Failed(entry: WriteEntry, cause: Throwable) extends RowOutcome
+  }
+
+  /** A row outcome after the refused rows were classified (see `classifyRejected`). */
+  private sealed trait SettledRow {
+
+    def entry: WriteEntry
+  }
+
+  private object SettledRow {
+
+    final case class Written(entry: WriteEntry) extends SettledRow
+
+    final case class AlreadyWritten(entry: WriteEntry) extends SettledRow
+
+    final case class SameEvent(entry: WriteEntry) extends SettledRow
+
+    final case class Conflicted(entry: WriteEntry, conflict: RejectedClass.KeyConflict) extends SettledRow
+
+    final case class Failed(entry: WriteEntry, cause: Throwable) extends SettledRow
+  }
+
   private def writeRows(rows: Seq[JournalRow]): Source[Long, NotUsed] = {
     if (rows.isEmpty) {
       Source.single(0L)
@@ -262,69 +301,133 @@ final class JournalRowStore(
         val keys          = entries.map(entry => entry.key.toString)
         Source.failed(WriteRejection.DuplicateJournalKeys(persistenceId, keys).toJournalHeadException)
       } else {
-        Source(entries)
+        // Every request is built before the first one is sent: an encoding failure is the `Failed` outcome of its
+        // row, not a failure of the merge, which would cancel the other rows (design (a-3b), J1 (iii)).
+        val prepared: Vector[Either[RowOutcome, (WriteEntry, Operation)]] = entries.map { entry =>
+          Try(
+            Operation.Put(
+              schema.table,
+              rowCodec.encode(entry.row, entry.key, entry.writeToken),
+              Some(writeCondition(entry.row))
+            )
+          ) match {
+            case Success(operation) => Right(entry -> operation)
+            case Failure(cause)     => Left(RowOutcome.Failed(entry, cause))
+          }
+        }
+        Source(prepared)
           .flatMapMerge(
             batchWriteLimit,
-            entry =>
-              run(
-                Operation.Put(
-                  schema.table,
-                  rowCodec.encode(entry.row, entry.key, entry.writeToken),
-                  Some(writeCondition(entry.row))
-                ),
-                writeBackoffConfig
-              ).map {
-                case OperationResult.ConditionRejected(_) => Left(entry)
-                case other                                => expectWritten(other); Right(entry)
-              }
-          )
-          .fold(Vector.empty[Either[WriteEntry, WriteEntry]])(_ :+ _)
-          .flatMapConcat { results =>
-            val rejected = results.collect { case Left(entry) => entry }
-            if (rejected.isEmpty) {
-              Source.single(results.size.toLong)
-            } else {
-              val written = results.collect { case Right(entry) => entry }
-              Source(rejected)
-                .flatMapMerge(batchWriteLimit, entry => classifyRejected(entry).map(entry -> _))
-                .fold(Vector.empty[(WriteEntry, RejectedClass)])(_ :+ _)
-                .flatMapConcat { classified =>
-                  val alreadyWritten = classified.collect { case (entry, RejectedClass.AlreadyWritten) => entry }
-                  val sameEvents     = classified.collect { case (entry, RejectedClass.SameEvent) => entry }
-                  val conflicts = classified.collect { case (entry, conflict: RejectedClass.KeyConflict) =>
-                    entry -> conflict
+            {
+              case Left(outcome) => Source.single(outcome)
+              case Right((entry, operation)) =>
+                run(operation, writeBackoffConfig)
+                  .map {
+                    case OperationResult.Written(_)           => RowOutcome.Written(entry): RowOutcome
+                    case OperationResult.ConditionRejected(_) => RowOutcome.Rejected(entry): RowOutcome
+                    case other =>
+                      RowOutcome.Failed(
+                        entry,
+                        new IllegalStateException(s"unexpected result for a write: $other")
+                      ): RowOutcome
                   }
-                  if (sameEvents.isEmpty && conflicts.isEmpty) {
-                    // Every refused row was put there by this write itself, so the write wrote every row.
-                    Source.single(results.size.toLong)
-                  } else {
-                    val error: Throwable =
-                      if (sameEvents.nonEmpty) {
-                        new DuplicateJournalEventsException(
-                          sameEvents.head.row.persistenceId.asString,
-                          sameEvents.map(_.row.sequenceNumber.value)
-                        )
-                      } else {
-                        val (entry, conflict) = conflicts.minBy(_._1.row.sequenceNumber.value)
-                        val failure = new JournalRowStoreException.KeyConflict(
-                          entry.row.persistenceId.asString,
-                          entry.row.sequenceNumber.value,
-                          conflict.conflictingPersistenceId,
-                          keyDescription(entry.key)
-                        )
-                        // `KeyConflict` fixes its cause to null, so the failure of the GetItem that could not read
-                        // the key is attached with `addSuppressed` instead (design (a-3b), S3).
-                        conflict.readFailure.foreach(failure.addSuppressed)
-                        failure
-                      }
-                    undoWrites(written ++ alreadyWritten).flatMapConcat(_ => Source.failed(error))
-                  }
-                }
+                  .recover { case NonFatal(cause) => RowOutcome.Failed(entry, cause) }
             }
+          )
+          .fold(Vector.empty[RowOutcome])(_ :+ _)
+          .flatMapConcat { outcomes =>
+            val rejected = outcomes.collect { case RowOutcome.Rejected(entry) => entry }
+            Source(rejected)
+              .flatMapMerge(batchWriteLimit, entry => classifyRejected(entry).map(entry -> _))
+              .fold(Map.empty[RowKey, RejectedClass]) { case (classified, (entry, rejectedClass)) =>
+                classified.updated(entry.key, rejectedClass)
+              }
+              .flatMapConcat { classified =>
+                val settled = outcomes.map {
+                  case RowOutcome.Written(entry)       => SettledRow.Written(entry)
+                  case RowOutcome.Failed(entry, cause) => SettledRow.Failed(entry, cause)
+                  case RowOutcome.Rejected(entry) =>
+                    classified(entry.key) match {
+                      case RejectedClass.AlreadyWritten        => SettledRow.AlreadyWritten(entry)
+                      case RejectedClass.SameEvent             => SettledRow.SameEvent(entry)
+                      case conflict: RejectedClass.KeyConflict => SettledRow.Conflicted(entry, conflict)
+                    }
+                }
+                settle(settled) match {
+                  case Right(count) => Source.single(count)
+                  case Left((error, undo)) =>
+                    undoWrites(undo).flatMapConcat { undoFailures =>
+                      addSuppressedDistinct(error, undoFailures)
+                      Source.failed(error)
+                    }
+                }
+              }
           }
       }
     }
   }
+
+  /** Decides a write from the settled outcome of every row (design (a-3b), settle S1 to S3). The write succeeds exactly
+    * when every row is `Written` or `AlreadyWritten`. Otherwise the result is the failure to report and the rows to
+    * undo: the rows of this write that may be under their key, which are the `deleted = false` rows that are `Written`,
+    * `AlreadyWritten`, `Failed` (a request that DynamoDB applied can still report a failure), or `Unread` (a refused
+    * row whose key could not be read, which may hold the row of this write). A row whose key is known to hold another
+    * row, or no row, is not undone, and a rewrite by a soft delete is never undone.
+    *
+    * The failure is a `DuplicateJournalEventsException` of every `SameEvent` row when there is one, else the
+    * `KeyConflict` of the refused row with the lowest sequence number, else the cause of the `Failed` row with the
+    * lowest sequence number, with the causes of the other `Failed` rows suppressed in it.
+    */
+  private def settle(settled: Vector[SettledRow]): Either[(Throwable, Vector[WriteEntry]), Long] = {
+    val sameEvents = settled.collect { case SettledRow.SameEvent(entry) => entry }
+    val conflicts  = settled.collect { case row @ SettledRow.Conflicted(_, _) => row }
+    val failed     = settled.collect { case SettledRow.Failed(entry, cause) => entry -> cause }
+    if (sameEvents.isEmpty && conflicts.isEmpty && failed.isEmpty) {
+      Right(settled.size.toLong)
+    } else {
+      val error: Throwable =
+        if (sameEvents.nonEmpty) {
+          new DuplicateJournalEventsException(
+            sameEvents.head.row.persistenceId.asString,
+            sameEvents.map(_.row.sequenceNumber.value)
+          )
+        } else if (conflicts.nonEmpty) {
+          val lowest = conflicts.minBy(_.entry.row.sequenceNumber.value)
+          val failure = new JournalRowStoreException.KeyConflict(
+            lowest.entry.row.persistenceId.asString,
+            lowest.entry.row.sequenceNumber.value,
+            lowest.conflict.conflictingPersistenceId,
+            keyDescription(lowest.entry.key)
+          )
+          // `KeyConflict` fixes its cause to null, so the failure of the GetItem that could not read the key is
+          // attached with `addSuppressed` instead (design (a-3b), S3).
+          lowest.conflict.readFailure.foreach(failure.addSuppressed)
+          failure
+        } else {
+          val lowestCause = failed.minBy(_._1.row.sequenceNumber.value)._2
+          addSuppressedDistinct(lowestCause, failed.map(_._2))
+          lowestCause
+        }
+      val undo = settled.collect {
+        case SettledRow.Written(entry) if !entry.row.deleted        => entry
+        case SettledRow.AlreadyWritten(entry) if !entry.row.deleted => entry
+        case SettledRow.Failed(entry, _) if !entry.row.deleted      => entry
+        case SettledRow.Conflicted(entry, conflict)
+            if !entry.row.deleted && conflict.conflictingPersistenceId.isEmpty && conflict.readFailure.isDefined =>
+          entry
+      }
+      Left(error -> undo)
+    }
+  }
+
+  /** Attaches every distinct failure to `error` with `addSuppressed`, leaving out `error` itself and any failure that
+    * is already attached: a failure cannot suppress itself, and the same instance can be the cause of more than one row
+    * (design (a-3b), S3).
+    */
+  private def addSuppressedDistinct(error: Throwable, failures: Seq[Throwable]): Unit =
+    failures.foreach { failure =>
+      if ((failure ne error) && !error.getSuppressed.exists(_ eq failure)) error.addSuppressed(failure)
+    }
 
   /** The condition of one PutItem of `writeRows`. A new event is written only into an empty key
     * (`attribute_not_exists(pkey)`, the condition of the JournalHead path), so a stale view of the highest sequence
@@ -377,15 +480,22 @@ final class JournalRowStore(
     * it still carries the mark of this write (`write-token`), so a row of another write is never deleted. A rewrite of
     * an existing event, such as a soft delete (`deleted = true`), is not undone, because deleting it would delete the
     * event.
+    *
+    * Every DeleteItem is collected as a value, as the PutItems are, so one failed DeleteItem cannot cancel the others
+    * and the write does not complete while a DeleteItem of it is still unanswered (J1 (iii)). The result is the
+    * failures of the DeleteItems, which the caller suppresses in the failure of the write itself, so an undo failure
+    * never hides the reason the write failed.
     */
-  private def undoWrites(written: Vector[WriteEntry]): Source[Unit, NotUsed] =
+  private def undoWrites(written: Vector[WriteEntry]): Source[Vector[Throwable], NotUsed] =
     Source(written.filterNot(_.row.deleted))
       .flatMapMerge(
         batchWriteLimit,
         entry =>
-          run(Operation.Delete(schema.table, entry.key, Some(undoCondition(entry))), writeBackoffConfig).map(_ => ())
+          run(Operation.Delete(schema.table, entry.key, Some(undoCondition(entry))), writeBackoffConfig)
+            .map(_ => Option.empty[Throwable])
+            .recover { case NonFatal(cause) => Some(cause) }
       )
-      .fold(())((_, _) => ())
+      .fold(Vector.empty[Throwable]) { case (failures, failure) => failures ++ failure.toVector }
 
   private def undoCondition(entry: WriteEntry): Condition =
     entry.writeToken match {
