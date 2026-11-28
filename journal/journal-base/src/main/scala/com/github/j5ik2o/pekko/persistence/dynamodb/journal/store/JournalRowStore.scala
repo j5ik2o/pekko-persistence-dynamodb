@@ -1032,9 +1032,15 @@ final class JournalRowStore(
 
   /** With `write-backoff` enabled the operation restarts after any failure, at most `max-restarts` times in total
     * however long each attempt takes.
+    *
+    * An adapter can throw before it returns a Source, as an SDK client can before it returns its future. The `Try` sits
+    * inside the factory, so such a throw is one failed attempt of the operation: with the backoff the operation is sent
+    * again, and without it the caller collects the throw as the failure of this one request, instead of the throw
+    * escaping the function that built the Source and failing the whole stage.
     */
   private def run(operation: Operation, backoffConfig: BackoffConfig): Source[OperationResult, NotUsed] = {
-    def source: Source[OperationResult, NotUsed] = adapter.run(operation)
+    def source: Source[OperationResult, NotUsed] =
+      Try(adapter.run(operation)).fold(failure => Source.failed(failure), identity)
     if (backoffConfig.enabled) {
       RestartSource.onFailuresWithBackoff(Backoff.restartSettings(backoffConfig))(() => source)
     } else {
