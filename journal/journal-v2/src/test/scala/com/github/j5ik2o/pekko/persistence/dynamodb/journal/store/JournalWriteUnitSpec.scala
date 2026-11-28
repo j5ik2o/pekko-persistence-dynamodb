@@ -575,11 +575,19 @@ final class JournalWriteUnitSpec
       val rows    = Seq(row(id, 1L, "this-write-1"), row(id, 2L, "this-write-2"))
       complete(adapter, rows).result shouldBe Success(2L)
 
-      val tokens = adapter.sentPuts.map(_.get(writeToken))
+      // The rows are written in parallel, so the PutItems are matched to the rows by their sequence numbers, not by the
+      // order in which they were sent.
+      val tokenOf = adapter.sentPuts.map(put => put.get(schema.sequenceNr) -> put.get(writeToken))
+      tokenOf.map(_._1) should contain theSameElementsAs Seq(1L, 2L).map(seq => Some(DdbValue.Num(BigDecimal(seq))))
+      val tokens = tokenOf.map(_._2)
       all(tokens.map(_.collect { case DdbValue.Bin(bytes) => bytes.size })) shouldBe Some(16)
       tokens.distinct.size shouldBe 2
-      readItem(id, 1L).flatMap(_.get(writeToken)) shouldBe tokens.head
-      readItem(id, 2L).flatMap(_.get(writeToken)) shouldBe tokens(1)
+      tokenOf.foreach { case (sequenceNr, token) =>
+        val seq = sequenceNr.collect { case DdbValue.Num(value) => value.toLong }.get
+        withClue(s"the row of $seq keeps the write-token of its own PutItem: ") {
+          readItem(id, seq).flatMap(_.get(writeToken)) shouldBe token
+        }
+      }
 
       val rewriter = new FaultyAdapter(keyOf(id, _))
       complete(rewriter, Seq(row(id, 1L, "this-write-1", deleted = true))).result shouldBe Success(1L)

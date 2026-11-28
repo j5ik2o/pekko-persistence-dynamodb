@@ -279,6 +279,28 @@ final class ReleasedRowsMigrationSpec extends AnyWordSpec with Matchers with Dyn
     moved
   }
 
+  private val writeToken = "write-token"
+
+  /** `shapes` without the write-token that this code base adds to the rows of its new events (issue #1026). */
+  private def withoutWriteToken(shapes: Set[String]): Set[String] =
+    shapes.map(_.split(' ').filterNot(_ == s"$writeToken:B").mkString(" "))
+
+  /** The persistence ids and sequence numbers of the journal rows that carry a write-token, which is a 16-byte binary.
+    */
+  private def markedRows(): Set[(String, String)] = {
+    val result = dynamoDBClient.scan(new ScanRequest(journalTableName).withConsistentRead(true))
+    result.getLastEvaluatedKey shouldBe null
+    result.getItems.asScala
+      .filter(_.containsKey(writeToken)).map { item =>
+        val id  = item.get("persistence-id").getS
+        val seq = item.get("sequence-nr").getN
+        withClue(s"the write-token of $id $seq: ") {
+          Option(item.get(writeToken).getB).map(_.remaining) shouldBe Some(16)
+        }
+        id -> seq
+      }.toSet
+  }
+
   private def sortKeys(table: String): Seq[String] =
     dynamoDBClient.scan(new ScanRequest(table).withConsistentRead(true)).getItems.asScala.map(_.get("skey").getS).toSeq
 
@@ -324,16 +346,37 @@ final class ReleasedRowsMigrationSpec extends AnyWordSpec with Matchers with Dyn
     shapes(snapshotTableName) shouldBe snapshotShapes
 
     drive(forwardReader, locale, "read,mutate,read", ids) shouldBe written(ids) ++ mutatedOnce(ids)
-    // The rows that this code base wrote have the names and the types of the rows of the release.
-    shapes(journalTableName) shouldBe journalShapes
+    // The rows that this code base wrote have the names and the types of the rows of the release, and the rows of its
+    // new events (4 and 5) also carry a write-token (issue #1026). The rows that it rewrote by a soft delete carry none.
+    val marked = forwardReader == current
+    if (marked) {
+      journalShapes.exists(_.split(' ').exists(_.startsWith(s"$writeToken:"))) shouldBe false
+      withoutWriteToken(shapes(journalTableName)) shouldBe journalShapes
+      markedRows() shouldBe newEvents(ids, 4L, 5L)
+    } else {
+      shapes(journalTableName) shouldBe journalShapes
+    }
     shapes(snapshotTableName) shouldBe snapshotShapes
 
     migrateBothKeepingValues(locale, reverse = true) shouldBe ((reverseMovers, reverseMovers))
 
+    // The release reads and changes the rows that carry a write-token, so a rollback to it reads them.
     drive(reverseReader, locale, "read,mutate,read", ids) shouldBe mutatedOnce(ids) ++ mutatedTwice(ids)
-    shapes(journalTableName) shouldBe journalShapes
+    if (marked) {
+      withoutWriteToken(shapes(journalTableName)) shouldBe journalShapes
+      // The release rewrites the whole row of 4 by its soft delete, which drops the write-token, and leaves 5 as is.
+      markedRows() shouldBe newEvents(ids, 5L)
+    } else {
+      shapes(journalTableName) shouldBe journalShapes
+    }
     shapes(snapshotTableName) shouldBe snapshotShapes
   }
+
+  private def newEvents(ids: Seq[String], sequenceNrs: Long*): Set[(String, String)] =
+    (for {
+      id <- ids
+      seq <- sequenceNrs
+    } yield id -> seq.toString).toSet
 
   // No separator, one, and two. The second part of each id differs, so no two ids share a key of 1.3.0.
   private def ids(tag: String) = Seq(s"Plain$tag", s"Order-$tag", s"Account-$tag-x")

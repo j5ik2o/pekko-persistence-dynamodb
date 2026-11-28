@@ -451,9 +451,18 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
     operations.collect { case batch: Operation.BatchWrite => batch } shouldBe empty
     val puts = operations.collect { case put: Operation.Put => put }
     puts.size shouldBe 30
-    puts.map(_.condition).distinct shouldBe Vector(Some(sameRowOrNone(persistenceId)))
+    // A new event is written only into an empty key, so a stale view of the highest sequence number cannot replace an
+    // event that is already stored (issue #1026).
+    puts.map(_.condition).distinct shouldBe Vector(Some(Condition.AttributeNotExists(schema.partitionKey)))
     run(store.read(persistenceId, None, SequenceNumber(30), None, None)).map(_.sequenceNumber.value) shouldBe
     (1L to 30L).toVector
+
+    // A rewrite by a soft delete keeps the condition it has always had, and carries no write-token.
+    adapter.operations.clear()
+    run(store.write(Seq(JournalTestSupport.row(persistenceId, 1L, "e1", deleted = true)))) shouldBe Vector(1L)
+    val rewrites = adapter.operations.toArray.toVector.collect { case put: Operation.Put => put }
+    rewrites.map(_.condition) shouldBe Vector(Some(sameRowOrNone(persistenceId)))
+    rewrites.map(_.item.get(schema.writeToken)) shouldBe Vector(None)
   }
 
   "write refuses a row whose key holds an event of another persistence id, and keeps that event" in {
@@ -550,22 +559,33 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
     Vector(1L, 2L, 3L)
   }
 
-  /** Fails every single-row write after `attemptDuration`, which is longer than `min-backoff`. */
+  /** Fails every single-row write after `attemptDuration`, which is longer than `min-backoff`, and records the PutItem
+    * and DeleteItem requests it received.
+    */
   private final class SlowFailingWriteAdapter(delegate: InMemoryDdbAdapter, attemptDuration: FiniteDuration)
       extends DdbClientAdapter {
-    private val attempts = new AtomicInteger(0)
+    private val putRequests    = new java.util.concurrent.ConcurrentLinkedQueue[Operation.Put]()
+    private val deleteRequests = new java.util.concurrent.ConcurrentLinkedQueue[Operation.Delete]()
 
-    def writeAttempts: Int = attempts.get()
+    def puts: Vector[Operation.Put] = putRequests.toArray(Array.empty[Operation.Put]).toVector
+
+    def deletes: Vector[Operation.Delete] = deleteRequests.toArray(Array.empty[Operation.Delete]).toVector
 
     override val capabilities: CapabilityProfile = delegate.capabilities
 
     override def run(operation: Operation): Source[OperationResult, NotUsed] = operation match {
-      case _: Operation.Put | _: Operation.Delete =>
-        attempts.incrementAndGet()
-        Source
-          .single(()).initialDelay(attemptDuration).flatMapConcat(_ => Source.failed(new IllegalStateException("slow")))
+      case put: Operation.Put =>
+        putRequests.add(put)
+        slowFailure
+      case delete: Operation.Delete =>
+        deleteRequests.add(delete)
+        slowFailure
       case _ => delegate.run(operation)
     }
+
+    private def slowFailure: Source[OperationResult, NotUsed] =
+      Source
+        .single(()).initialDelay(attemptDuration).flatMapConcat(_ => Source.failed(new IllegalStateException("slow")))
 
     override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = delegate.queryAll(query)
 
@@ -591,7 +611,26 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
     )
 
     failure shouldBe an[IllegalStateException]
-    adapter.writeAttempts shouldBe 3
+    val puts = adapter.puts
+    puts should have size 3
+    // Every restart resends the same request, with the write-token made once before the first send.
+    val tokens = puts.map(_.item.get(schema.writeToken)).distinct
+    tokens should have size 1
+    val token = tokens.head.collect { case DdbValue.Bin(bytes) => bytes }
+    token.map(_.size) shouldBe Some(16)
+
+    // A failed PutItem may have reached DynamoDB, so the write undoes its row (design (a-3b)), by its write-token only,
+    // with the same restarts.
+    val deletes = adapter.deletes
+    deletes should have size 3
+    all(deletes.map(_.key.values.get(schema.partitionKey))) shouldBe puts.head.item.get(schema.partitionKey)
+    all(deletes.map(_.key.values.get(schema.sortKey))) shouldBe puts.head.item.get(schema.sortKey)
+    all(deletes.map(_.condition)) shouldBe Some(
+      Condition.Compare(Operand.Column(schema.writeToken), CompareOp.Eq, Operand.Literal(DdbValue.Bin(token.get)))
+    )
+    // The failure of the undo does not hide the failure of the write.
+    failure.getSuppressed.toSeq should not be empty
+    all(failure.getSuppressed.toSeq) shouldBe an[IllegalStateException]
   }
 
   "stop a single-row delete after the configured restarts when each attempt is slower than the minimum backoff" in {
@@ -604,7 +643,8 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
     )
 
     failure shouldBe an[IllegalStateException]
-    adapter.writeAttempts shouldBe 3
+    adapter.deletes should have size 3
+    adapter.puts shouldBe empty
   }
 
   "reject two rows that resolve to the same key" in {
