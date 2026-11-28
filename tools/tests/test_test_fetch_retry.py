@@ -186,17 +186,17 @@ class TestFetchRetryTests(unittest.TestCase):
         steps = [step.get("name", step.get("uses")) for step in self.job["steps"]]
         self.assertLess(steps.index(STEP), steps.index(TEST_STEP))
         test_step = next(step for step in self.job["steps"] if step.get("name") == TEST_STEP)
-        self.assertEqual(test_step["run"].strip(), "sbt -v ++${{ matrix.scala }} test")
+        self.assertEqual(test_step["run"].strip(), "sbt -v ++${{ matrix.scala-version }} test")
 
     def test_keeps_a_dependency_cache_for_each_scala_version(self):
         caches = [step for step in self.job["steps"] if str(step.get("uses", "")).startswith("actions/cache@")]
         self.assertEqual(len(caches), 1)
         cache = caches[0]["with"]
-        self.assertIn("${{ matrix.scala }}", cache["key"])
+        self.assertIn("${{ matrix.scala-version }}", cache["key"])
         self.assertNotIn("matrix.jdk", cache["key"])
         restore_keys = cache["restore-keys"].splitlines()
-        self.assertEqual(restore_keys, ["test-deps-${{ runner.os }}-${{ matrix.scala }}-",
-                                        "mima-deps-${{ runner.os }}-${{ matrix.scala }}-"])
+        self.assertEqual(restore_keys, ["test-deps-${{ runner.os }}-${{ matrix.scala-version }}-",
+                                        "mima-deps-${{ runner.os }}-${{ matrix.scala-version }}-"])
         # The mima cache restores here only when both caches list the same paths.
         mima = yaml.safe_load(CI.read_text())["jobs"]["mima"]
         mima_cache = next(step for step in mima["steps"] if str(step.get("uses", "")).startswith("actions/cache@"))

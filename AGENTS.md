@@ -103,7 +103,7 @@ The script exits 0 when every step passes and 1 at the first failure. A pass cov
 
 ## Keep binary compatibility
 
-MiMa compares each of the 13 published modules with the release that `mimaPreviousVersion` in `build.sbt` names. The `mima` job of `.github/workflows/ci.yml` runs `mimaReportBinaryIssues` once for each of Scala 2.12, 2.13, and 3, and `PR CI Required` fails when one of the three fails. Run `sbt -batch mimaReportBinaryIssues` before you push a change to the main sources of a published module, and add `++2.12.20` or `++3.6.4` for the other versions. It starts no Docker container. A published module uses `publishedModuleSettings`, and a project that is not published uses `unpublishedModuleSettings`. A new published module has no artifact to compare with until `mimaPreviousVersion` names a release that contains it, so set `mimaPreviousArtifacts := Set.empty` and `mimaFailOnNoPrevious := false` in it until then.
+MiMa compares each of the 13 published modules with the release that `mimaPreviousVersion` in `build.sbt` names. The `mima` job of `.github/workflows/ci.yml` runs `mimaReportBinaryIssues` once for each of Scala 2.12, 2.13, and 3, and `PR CI Required` fails when one of the three fails. Run `sbt -batch mimaReportBinaryIssues` before you push a change to the main sources of a published module, and add `++2.12.21` or `++3.6.4` for the other versions. It starts no Docker container. A published module uses `publishedModuleSettings`, and a project that is not published uses `unpublishedModuleSettings`. A new published module has no artifact to compare with until `mimaPreviousVersion` names a release that contains it, so set `mimaPreviousArtifacts := Set.empty` and `mimaFailOnNoPrevious := false` in it until then.
 
 Accept an incompatibility only on purpose. Add a `ProblemFilters.exclude[...]` entry to `mimaBinaryIssueFilters` of the module in `build.sbt`, with `import com.typesafe.tools.mima.core._` at the top of the file. Write a comment directly above each entry that names the pull request, the member that it changes, and why users can accept the break, such as "only test code calls it" or "the class is internal". A filter without that comment does not pass review. Describe the same break in the release notes of the next version. When `mimaPreviousVersion` moves to a release that contains the change, remove the entry, because the new baseline no longer reports it.
 
@@ -124,24 +124,24 @@ Read `.github/workflows/ci.yml` for the current matrix. At the time of writing i
 
 | Axis | Values |
 |:--|:--|
-| Scala | `2.12.20`, `2.13.16` (default), `3.6.4` |
+| Scala | `2.12.21`, `2.13.18` (default), `3.6.4` |
 | Java, lint job | `11` |
 | Java, test matrix | `11`, `17`, `19` |
 | sbt | the version in `project/build.properties` |
 | CI test jobs | 9, one per Java and Scala pair, after the lint job |
 
-`ThisBuild / crossScalaVersions` in `build.sbt` lists the three Scala versions. `ThisBuild / scalaVersion` defaults to 2.13.16. Tests fork a JVM (`ThisBuild / Test / fork := true`) and run one at a time (`ThisBuild / Test / parallelExecution := false`).
+`ThisBuild / crossScalaVersions` in `build.sbt` lists the three Scala versions. `ThisBuild / scalaVersion` defaults to 2.13.18. Tests fork a JVM (`ThisBuild / Test / fork := true`) and run one at a time (`ThisBuild / Test / parallelExecution := false`).
 
 The README still claims Java 1.8+. CI tests Java 11, 17, and 19. Treat CI as the matrix that gates a merge.
 
 ## Docker cost
 
-37 concrete test classes extend `DynamoDBContainerHelper`, directly or through `BaseCounterSpec`, and each one starts an `amazon/dynamodb-local` container on a temporary port with an in-memory database. Each name below works as a `testOnly` pattern of its module, such as `sbt -batch "journal-v2/testOnly *JournalHeadPreflightIntegrationSpec"`.
+38 concrete test classes extend `DynamoDBContainerHelper`, directly or through `BaseCounterSpec`, and each one starts an `amazon/dynamodb-local` container on a temporary port with an in-memory database. Each name below works as a `testOnly` pattern of its module, such as `sbt -batch "journal-v2/testOnly *JournalHeadPreflightIntegrationSpec"`.
 
 | Module | Suites |
 |:--|:--|
 | `journal-v1` | `DynamoDBJournalV1SyncSpec`, `DynamoDBJournalV1AsyncSpec`, `PersistenceIdKeyConflictSpec`, `PersistenceIdKeySpec` |
-| `journal-v2` | `DynamoDBJournalV2SyncSpec`, `DynamoDBJournalV2AsyncSpec`, `JournalHeadSpec`, `JournalHeadInPlaceUpdateSpec`, `JournalHeadMigrationSpec`, `JournalHeadPreflightIntegrationSpec`, `PersistenceIdKeyConflictSpec`, `PersistenceIdKeySpec`, `JournalKeyMigrationSpec`, `ReleasedRowsMigrationSpec`, `RejectedJournalRowSpec`, `StaleHighestSequenceNrSpec`, `JournalWriteUnitSpec` |
+| `journal-v2` | `DynamoDBJournalV2SyncSpec`, `DynamoDBJournalV2AsyncSpec`, `JournalHeadSpec`, `JournalHeadInPlaceUpdateSpec`, `JournalHeadMigrationSpec`, `JournalHeadPreflightIntegrationSpec`, `PersistenceIdKeyConflictSpec`, `PersistenceIdKeySpec`, `JournalKeyMigrationSpec`, `ReleasedRowsMigrationSpec`, `RejectedJournalRowSpec`, `StaleHighestSequenceNrSpec`, `JournalWriteUnitSpec`, `ReplayBatchSizeRecoverySpec` |
 | `snapshot-v1` | `DynamoDBSnapshotStoreV1SyncSpec`, `DynamoDBSnapshotStoreV1AsyncSpec`, `DynamoDBSnapshotStoreV1LegacySyncSpec` |
 | `snapshot-v2` | `DynamoDBSnapshotStoreV2SyncSpec`, `DynamoDBSnapshotStoreV2AsyncSpec` |
 | `state-v1` | `DynamoDBStateV1SyncSpec`, `DynamoDBStateV1AsyncSpec` |
@@ -152,7 +152,7 @@ The README still claims Java 1.8+. CI tests Java 11, 17, and 19. Treat CI as the
 
 The `example` module declares each Counter suite twice, once in the `softdelete` package and once in the `harddelete` package, so `example/testOnly *CounterV1AsyncSpec` runs two classes. The file `CounterSpec.scala` declares no class named `CounterSpec`, so `example/testOnly *CounterSpec` runs no test. `DockerSuiteReferenceSpec` checks this table and every `testOnly` pattern in Verification commands against the test sources.
 
-Tests do not run in parallel, so the full suite starts and stops the 37 containers one after another. Each start waits for a log message and retries a table check up to 10 times at one second, and table creation and deletion add fixed 500 millisecond sleeps. The full `sbt test` therefore spends minutes in Docker even when the code is correct.
+Tests do not run in parallel, so the full suite starts and stops the 38 containers one after another. Each start waits for a log message and retries a table check up to 10 times at one second, and table creation and deletion add fixed 500 millisecond sleeps. The full `sbt test` therefore spends minutes in Docker even when the code is correct.
 
 The fast gates start no container. Run `schema-check/test`, `lint`, `checkModuleBoundaries`, and the cross-compiles before the Docker-backed suites. Start Docker before any command that names a suite.
 
@@ -164,7 +164,7 @@ Run these before you push. They are the checks of this change, in the order that
 
 ```bash
 sbt -batch "schema-check/test"
-sbt -batch "++2.12.20 schema-check/Test/compile"
+sbt -batch "++2.12.21 schema-check/Test/compile"
 sbt -batch "++3.6.4 schema-check/Test/compile"
 sbt -batch lint
 sbt -batch checkModuleBoundaries

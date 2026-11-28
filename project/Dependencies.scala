@@ -3,13 +3,13 @@ import sbt._
 object Dependencies {
 
   object Versions {
-    val scala212Version = "2.12.20"
-    val scala213Version = "2.13.16"
+    val scala212Version = "2.12.21"
+    val scala213Version = "2.13.18"
     val scala3Version   = "3.6.4"
 
     val scalaCollectionCompatVersion = "2.14.0"
 
-    val pekkoVersion = "1.1.1"
+    val pekkoVersion = "1.7.1"
 
     val logbackVersion      = "1.5.34"
     val slf4jVersion        = "1.7.36"
@@ -40,7 +40,7 @@ object Dependencies {
 
   object fasterxml {
 
-    val jacksonModuleScala = "com.fasterxml.jackson.module" %% "jackson-module-scala" % "2.20.1"
+    val jacksonModuleScala = "com.fasterxml.jackson.module" %% "jackson-module-scala" % "2.21.6"
 
   }
 

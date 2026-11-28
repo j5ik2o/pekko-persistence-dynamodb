@@ -178,12 +178,20 @@ jobs:
         run: sbt -v lint
   # Compare each published module with the release in build.sbt's mimaPreviousVersion.
   mima:
+    name: mima (${{ matrix.scala }})
     needs: changes
     if: needs.changes.outputs.scala == 'true'
     strategy:
       fail-fast: false
       matrix:
-        scala: [ 2.12.20, 2.13.16, 3.6.4 ]
+        scala: [ "2.12", "2.13", "3.6" ]
+        include:
+          - scala: "2.12"
+            scala-version: "2.12.21"
+          - scala: "2.13"
+            scala-version: "2.13.18"
+          - scala: "3.6"
+            scala-version: "3.6.4"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -229,8 +237,8 @@ jobs:
             ~/.ivy2/cache
             ~/.sbt
             !~/.sbt/*.lock
-          key: mima-deps-${{ runner.os }}-${{ matrix.scala }}-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/**.scala', '**/project/**.sbt') }}
-          restore-keys: mima-deps-${{ runner.os }}-${{ matrix.scala }}-
+          key: mima-deps-${{ runner.os }}-${{ matrix.scala-version }}-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/**.scala', '**/project/**.sbt') }}
+          restore-keys: mima-deps-${{ runner.os }}-${{ matrix.scala-version }}-
       - uses: sbt/setup-sbt@v1
       # Maven Central answers HTTP 429 when runners fetch too much at once. A run is
       # tried again only when it failed on such a download error and reported no
@@ -238,7 +246,7 @@ jobs:
       - name: sbt mimaReportBinaryIssues
         shell: bash
         env:
-          SCALA_VERSION: ${{ matrix.scala }}
+          SCALA_VERSION: ${{ matrix.scala-version }}
           MIMA_ATTEMPTS: '3'
           MIMA_RETRY_DELAY: '60'
         run: |
@@ -265,6 +273,7 @@ jobs:
             sleep "$delay"
           done
   test:
+    name: test (${{ matrix.jdk }}, ${{ matrix.scala }})
     # Main PRs need every legacy check even when lint fails or Scala is out of scope.
     if: >-
       !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main' ||
@@ -274,7 +283,14 @@ jobs:
       fail-fast: false
       matrix:
         jdk: [ 11, 17, 19 ]
-        scala: [ 2.12.20, 2.13.16, 3.6.4 ]
+        scala: [ "2.12", "2.13", "3.6" ]
+        include:
+          - scala: "2.12"
+            scala-version: "2.12.21"
+          - scala: "2.13"
+            scala-version: "2.13.18"
+          - scala: "3.6"
+            scala-version: "3.6.4"
     runs-on: ubuntu-latest
     needs: [changes, lint]
     env:
@@ -346,10 +362,10 @@ jobs:
             ~/.ivy2/cache
             ~/.sbt
             !~/.sbt/*.lock
-          key: test-deps-${{ runner.os }}-${{ matrix.scala }}-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/**.scala', '**/project/**.sbt') }}
+          key: test-deps-${{ runner.os }}-${{ matrix.scala-version }}-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/**.scala', '**/project/**.sbt') }}
           restore-keys: |
-            test-deps-${{ runner.os }}-${{ matrix.scala }}-
-            mima-deps-${{ runner.os }}-${{ matrix.scala }}-
+            test-deps-${{ runner.os }}-${{ matrix.scala-version }}-
+            mima-deps-${{ runner.os }}-${{ matrix.scala-version }}-
       - uses: sbt/setup-sbt@v1
         if: env.RUN_SCALA == 'true'
       # Maven Central answers HTTP 429 when runners fetch too much at once, and sbt's
@@ -362,7 +378,7 @@ jobs:
         if: env.RUN_SCALA == 'true'
         shell: bash
         env:
-          SCALA_VERSION: ${{ matrix.scala }}
+          SCALA_VERSION: ${{ matrix.scala-version }}
           FETCH_ATTEMPTS: '3'
           FETCH_RETRY_DELAY: '60'
         run: |
@@ -399,7 +415,7 @@ jobs:
           done
       - name: sbt test
         if: env.RUN_SCALA == 'true'
-        run: sbt -v ++${{ matrix.scala }} test
+        run: sbt -v ++${{ matrix.scala-version }} test
   tools:
     needs: changes
     if: needs.changes.outputs.tools == 'true'
@@ -607,12 +623,12 @@ jobs:
               ($matches[0] | .status == "completed" and .conclusion == "success" and
                 ([.steps[] | select(.name == $step and .conclusion == "success")] | length) == 1);
             all(["11", "17", "19"][]; . as $jdk |
-              all(["2.12.20", "2.13.16", "3.6.4"][]; . as $version |
+              all(["2.12", "2.13", "3.6"][]; . as $version |
                 passed("test (\($jdk), \($version))";
                   if $scala == "true" then "sbt test" else "Validate CI selection" end))) and
             (if $scala == "true" then passed("lint"; "sbt lint") else true end) and
             (if $scala == "true" then
-              all(["2.12.20", "2.13.16", "3.6.4"][]; passed("mima (\(.))"; "sbt mimaReportBinaryIssues"))
+              all(["2.12", "2.13", "3.6"][]; passed("mima (\(.))"; "sbt mimaReportBinaryIssues"))
             else true end) and
             (if $tools == "true" then passed("tools / tools-tests"; "Check the test counts") else true end) and
             (if $quint == "true" then passed("quint"; "Check the Quint specs") else true end)'
