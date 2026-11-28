@@ -240,9 +240,8 @@ final class JournalWriteUnitSpec
     override def run(operation: Operation): Source[OperationResult, NotUsed] =
       Source.lazyFuture { () =>
         inFlight.incrementAndGet()
-        val result = answer(operation)
-        result.onComplete(_ => inFlight.decrementAndGet())(sameThread)
-        result
+        // Drops the count before the stream gets the answer, so a call that completes on it never counts it unanswered.
+        answer(operation).transform { result => inFlight.decrementAndGet(); result }(sameThread)
       }
 
     override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = direct.queryAll(query)
@@ -322,7 +321,10 @@ final class JournalWriteUnitSpec
 
   private def await[T](source: Source[T, NotUsed]): T = Await.result(source.runWith(Sink.last), timeout)
 
-  private def uniqueId(name: String): String = s"unit-$name-${idCounter.incrementAndGet()}"
+  /** An id whose body, the text after the first `-`, begins with the counter. The default sort key is built from the
+    * body and the sequence number, so two ids never share a key, even when their partition keys fall in one shard.
+    */
+  private def uniqueId(name: String): String = s"unit-${idCounter.incrementAndGet()}-$name"
 
   private def keyOf(persistenceId: String, sequenceNr: Long): RowKey =
     directStore.keyCodec.keyOf(
