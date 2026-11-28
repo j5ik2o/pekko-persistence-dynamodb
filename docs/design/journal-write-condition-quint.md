@@ -1,0 +1,220 @@
+# Quint の採る前の確かめ（#1026 の journal の書き込み条件）
+
+対象: [#1026](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1026) の設計（リポジトリの外の `design.md`。この節はその新しい節の写し）。仕様は `specs/journal-write-condition/` に置いた。行番号は `7e30ab5a` のもの。
+
+## 置いたものと結果
+
+| ファイル | 中身 |
+|---|---|
+| `journalWrite.qnt` | 模型。設計 4 章の状態・遷移・不変条件と、ノードの版 |
+| `journalWrite_test.qnt` | 設計 4.4 の決まった筋書き。72 本 |
+| `ci-runs.txt` | CI の `quint` ジョブが流す run。pass 2 本、violation 9 本 |
+
+`tools/quint-check-specs.sh` を、このディレクトリだけを写した `QUINT_SPECS_DIR` に流した結果（quint 0.32.0、seed 0x7）:
+
+- typecheck 2 本、`quint test` 72 本すべて通過（3.9 秒）、`ci-runs.txt` の 11 行すべて期待どおり。合計 25 秒。
+- 1 行目（全不変条件、1000 本 × 40 歩）は 4 秒で反例なし。最長の trace は 37 歩。
+- 手元だけで、同じ不変条件を 20000 本 × 60 歩（seed 0x1026）でも流し、反例は出なかった（81 秒）。
+
+ジョブの上限は 15 分で、今の key-migration の分が 4〜6 分なので、増えるのは 30 秒ほどになる。
+
+## 模型の形
+
+設計 4 章は `keyMigrationWriters.qnt` に足す形で書いていたが、依頼に合わせて別のディレクトリの独立したモジュールにした。キー移行は import せず、移行と索引の遅れは「復旧が読む最高番号が、索引が前に見せた値を返し得る」に置き換えた。
+
+- 状態: 表 `table`（キー = 番号。行は id・番号・印・`deleted`）、索引が前に見せた最高番号 `idxHist`、DAX の query cache の値 `stuck`、ノードごとの版 `nodeVer`、呼び出し `calls`（行ごとの結果 `out`、単位 `unitOf`、報告 `report`、故障を通ったか `faulty`）、遅れて届く PutItem `late`。
+- 印: 呼び出しごとに一意の番号（token）。W-T の `write-token` に当たる。最初からある行の印は 0。
+- ノード: A と B の 2 つ。A が p@1 と p@2 を書いた後から始める。#1026 の 2026-11-28 の調べ（v1.0.60 と main の TCK と再現の報告、3 章）では、ActorSystem 2 つで e1〜e10 を書き、最高番号の読みを 10 から 9 に古くして、e10 が置き換わることを再現した。模型はそれを縮めたもので、B が古い最高番号 1 を読むのが、その再現に当たる。
+- 版（設計 4.1）: `Old`（main）、`NewOff`（D-off で設定が無効）、`NewOn`（D-on。オーナーの答え）、変異版 `CondOnly`・`NoSettle`・`NoUnreadUndo`。ほかに、確かめのために 2 つ足した。`MarkBlind` は印を見ない版で、W-S を U* の行に当てた場合を表す。`RejectAll` は空のキーも拒む、わざと壊した条件。
+- 結果: `Pending | Lost | Written | Rejected | AlreadyWritten | Taken | Unread | Failed`。`Taken` は SameEvent・OtherId・SameIdOtherSeq・Vanished をまとめたもの。`Lost` は、届いた PutItem の応答が失われ、送り直しを待つ状態。
+
+不変条件（`safety` はこれらの論理積。CI では `--invariants` で 1 回の run にまとめた）:
+
+| 名前 | 設計の性質 | 内容 |
+|---|---|---|
+| `noOverwrite` | I1 | 新しいイベントの PutItem が、キーにあった行を変えていない |
+| `noLossAcked` | J1 (i)、`noLossW` の置き換え | 最初からある行と、成功を報告した呼び出しの行が、そのまま表にある。取り消しが他人の行を消さないこと（取り消しの範囲の上限）もここで見る |
+| `rejectOnlyOnTaken` | I2 と `rejectOnlyOnTaken` | 拒否は、キーに同じイベントか別の id の行があるときだけ |
+| `noLeftoverAfterFailedCall` | J1 (ii) | faulty でない呼び出しが失敗を報告した後、その印の行は表に無い（取り消しの範囲の下限） |
+| `noPendingAfterFinish` | J1 (iii) | 報告した呼び出しに、結果の無い PutItem が無い |
+| `noLaterNumberAfterReject` | F1 | faulty でない失敗の呼び出しで、最初に失敗した番号より上の行が残らない |
+| `noDoubleAck` | P9 | 同じ番号が 2 回確定しない（最初からある行と成功の報告、または 2 つの成功の報告） |
+
+## (a) 恒真でない
+
+版ごとに、不変条件を 1 つずつ `--invariant` で流した（3000 本 × 40 歩、seed 0x7）。X は反例が出たもの、. は出なかったもの。
+
+| 版 | noOverwrite | noLossAcked | rejectOnlyOnTaken | noLeftover… | noPending… | noLaterNumber… | noDoubleAck |
+|---|---|---|---|---|---|---|---|
+| NewOn | . | . | . | . | . | . | . |
+| Old | X | X | . | X | X | X | X |
+| NewOff | X | X | . | . | . | . | X |
+| CondOnly | . | . | . | X | X | X | . |
+| NoSettle | . | . | . | X | X | X | . |
+| NoUnreadUndo | . | . | . | X | . | X | . |
+| MarkBlind | . | X | . | . | . | . | X |
+| RejectAll | . | . | X | . | . | . | . |
+| Old と NewOn の混在（片方が必ず Old） | X | X | . | X | X | X | X |
+
+どの不変条件も、少なくとも 1 つの版で破れる。混在の行は、Old のノード 1 つで Old の行と同じものが破れることを示す。変異版は、外した部分に当たる不変条件だけを破り、ほかの不変条件は守る（たとえば `MarkBlind` は上書きも取り残しもせず、確定の二重と、確定した行の消失だけを起こす）。`rejectOnlyOnTaken` を破るのは、わざと壊した `RejectAll` だけだった。模型ではキーと番号が同じなので、「同じ id・別の番号の行で拒む」（SameIdOtherSeq）の側は起きない。その側は PBT の P7b と Q4 に任せる（(d)）。
+
+2 つの不変条件は、ほかの不変条件から導かれる。恒真ではないが、独立した守りでもない。
+
+- `noLaterNumberAfterReject` は、`noLeftoverAfterFailedCall` と前件が同じで、結論が弱い（失敗した呼び出しの行が 1 つも残らなければ、上の番号の行も残らない）。設計 4.4 の `partialCall` の名前に合わせて残した。
+- `noDoubleAck` は、`noLossAcked` が成り立てば破れない（成功した呼び出しの行はどれも、その印でキーにある）。表でも、この 2 つの列は全部の行で一致する。P9 の名前として残した。
+
+読み取れること:
+
+- `CondOnly` は `noPendingAfterFinish` も破る。AtomicWrite ごとの書き込みは `Future.traverse` でまとめられ、最初に失敗した書き込みの時点で呼び出しが完了するため、ほかの AtomicWrite の PutItem が飛んだまま残る。scala-library 2.13.18 だけを使う短い Java で確かめた。1 つ目の Promise を完了させずに 2 つ目を失敗させると、`zipWith` も `Future.sequence` も、その時点で失敗として完了した。(a-3) は F1 だけでなく J1 (iii) にも要る。
+- `NewOff` は `noLeftoverAfterFailedCall` を守るが、`noLossAcked` を破る。上書きした行が失敗の取り消しで消え、もとのイベントが失われる（設計 P15 (iv) のとおり）。
+
+破れる理由は、決まった筋書きで症状まで固定した（下の表の「期待」）。たとえば `rejectAndFailedNoSettleTest` は、`noLeftoverAfterFailedCall` が破れることに加え、残るのが呼び出し 1 の p@3 であることと、`noOverwrite`・`noLossAcked`・`rejectOnlyOnTaken`・`noDoubleAck` は成り立つことを確かめる。(a-3b) が無いこと以外の理由では破れていない。
+
+CI の violation の行（3〜11 行目）は、上の表から、版ごとに 1 つずつ選んだ。init が版ごとに違い、違反のある run は最初の違反で止まるので、1 行に 1 つの不変条件にした。
+
+## (b) 遷移に届く
+
+アクションごとに、実行されたことを記録する ghost の `fired` を置き、witness にした。不変条件の前件が実際に満たされたかも witness にした。1 行目の run（NewOn、1000 本 × 40 歩、seed 0x7）で、witness が見えた trace の数は次のとおり。
+
+| witness | 本数 | witness | 本数 |
+|---|---|---|---|
+| wBeginCall | 827 | wClassifyAlreadyWritten | 146 |
+| wBeginCallMany | 917 | wClassifyFails | 335 |
+| wWriteLanded | 783 | wFinishOk | 415 |
+| wWriteRejected | 687 | wFinishFail | 501 |
+| wWriteLandedButFailed | 383 | wFinishUndid | 704 |
+| wWriteFailed | 578 | wUndoFails | 592 |
+| wWriteTimedOut | 588 | wCrashBeforeUndo | 954 |
+| wLateLand | 588 | wCatchUp | 1000 |
+| wLateLandAfterFinish | 140 | wExpireStuck | 499 |
+| wResponseLost | 393 | wStaleRefused | 357 |
+| wRetryRejected | 210 | wUndidNonFaulty | 111 |
+| wLostGivesUp | 219 | wSucceededAfterResend | 54 |
+| wClassifyTaken | 532 | wUnreadUndone | 68 |
+| wConcurrentSameSeq | 171 | wSeenThenUndone | 309 |
+| wCallSucceeded | 415 | wRefusedBySoftDeleted | 32 |
+| wRefusedByOtherId | 279 | | |
+
+前件の witness の意味:
+
+- `wRefusedBySoftDeleted`、`wRefusedByOtherId`: 新しいイベントが、soft delete 済みの行（P1）と、別の id の行（I3、#1009）で拒まれた。
+- `wStaleRefused`: 古い最高番号で書いた行が、最初からある行で拒まれた（2026-11-28 の再現を NewOn で動かした形）。
+- `wUndidNonFaulty`: faulty でない呼び出しが、取り消しで行を消して失敗した。`noLeftoverAfterFailedCall` の前件。
+- `wSucceededAfterResend`: `AlreadyWritten` の行を含む呼び出しが成功した（P10a）。
+- `wUnreadUndone`: `Unread` の行を含む呼び出しが失敗した（RR1）。
+- `wConcurrentSameSeq`: 2 つのノードが同じ番号を同時に書き、一方が `Written`、他方が `Taken` になった（P9）。
+- `wSeenThenUndone`: 後で取り消される行を、別のノードの復旧が見た（F_window、P9w）。守りではなく、起き得ることの記録。
+
+`retryWrite` の成功（`Old` と `NewOff` で自分の行を上書きして通る）は NewOn では起きないので、1 行目の witness に入れていない。`lostResponseRetryOldTest` が通ることで確かめた。`NewOff` の 2 行目でも、取り消しの witness を 3 つ確かめる（`wUnreadUndone` は 1000 本中 22 本）。
+
+## (c) 本番のコードとの対応
+
+`Old` の行は main の実在の行に当てた。設計で足すもの（`RowOutcome`、`classifyRejected`、`settle`、`write-token`）はまだコードが無いので、行番号を書かず「未実装」とした。
+
+| 模型 | 本番（`7e30ab5a`） | 注 |
+|---|---|---|
+| `beginCallAt` の最高番号の読み（`views`） | `DynamoDBJournal.asyncReadHighestSequenceNr` 274〜296 → `JournalAggregateStore.highestSequenceNr` 35〜49 → `JournalRowStore.highestSequenceNr` 118〜144（GSI を `limit 1`、逆順） | `idxHist` は GSI の遅れ、`stuck` は DAX の query cache。どちらもコードの外 |
+| `active(n) == 0`（同じノードは前の呼び出しを待つ） | `DynamoDBJournal` の `writeInProgress` 100、206、286〜292、`WriteFinished` 320 | 別のノードは待たない（F_window） |
+| 呼び出しと単位（`unitOf`） | `asyncWriteMessages` 109〜120、`executeInParallel` 137〜160 の `Future.traverse` 153 | `Old` と `CondOnly` の `PerRow` は AtomicWrite ごとの `putMessages`。`OneAW` は AtomicWrite 1 つ |
+| 単位の中の書き込み | `WriteJournalDaoImpl.putMessages` 192 → `putJournalRows` 195 → `V2JournalRowWriteDriver.multiPutJournalRowsFlow` 373〜376（1 行なら `singlePutJournalRowFlow` 363〜366）→ `JournalRowStore.write` 160 → `writeRows` 206 | 1 単位 = 1 回の `writeRows` |
+| `passes`（`Old`、`NewOff`） | `writeRows` 223 の `Some(sameRowOrNone(...))`、`sameRowOrNone` 347〜348 | |
+| `passes`（`NewOn` と変異版） | 未実装。設計 (a-1) の `attribute_not_exists(pkey)` | |
+| `writeLanded`（`Written` / `Rejected`） | `writeRows` 219〜228。`ConditionRejected` は `Left`、それ以外は `expectWritten` 792〜796 | |
+| `writeLandedButFailed`、`writeFailed`、`lostGivesUp` | `run` 801〜808（`write-backoff` 無効なら adapter の失敗がそのまま、有効なら `RestartSource` が `maxRestarts` で失敗） | `Old`・`NoSettle` の即時の完了は、`flatMapMerge` 219 の失敗が `fold` 231 に届かないこと |
+| `responseLost`、`retryWrite` | `run` 801〜808 の `RestartSource` と SDK の再試行（同じ `Operation` を送り直す） | 設計 F_resend |
+| `writeTimedOut`、`lateLand` | SDK の client 側の時間切れ（`api-call-timeout` など）。対応するコードの行は無い | 設計 F_late |
+| `classify`、`classifyFails` | 未実装。設計 (a-2) の `classifyRejected` と、強い整合性の GetItem。今の `conflict` 358〜366 は相手の id を読むだけ | |
+| `finishUnit`（`Old`、`NoSettle`） | `writeRows` 231〜249（`fold` → `collectFirst` → `undoWrites` → `KeyConflict`）、`undoWrites` 259〜275 | `Old` の印は `message` のバイト列（条件 262〜270）。模型の token はこれと同じく呼び出しごとに一意 |
+| `finishUnit`（`NewOn` など） | 未実装。設計 (a-3b) の `settle` と、条件付きの DeleteItem（W-T は `write-token = :t`） | |
+| `afterFinish`（最初に失敗した単位で呼び出しが失敗） | `Future.traverse` 153 | 動きは Java で確かめた（(a)） |
+| `undoFails`、`crashBeforeUndo` | 取り消しの DeleteItem の最終的な失敗、ノードの停止 | 設計 F_undo、F_crash |
+| 行 `Row` | `JournalRow` と `JournalRowCodec.encode`。`token` は未実装の `write-token` | |
+| `MarkBlind` | W-S（(a-4-S')）で U* の行。採らない分岐 | 変異版 |
+| `CondOnly`、`NoSettle`、`NoUnreadUndo`、`RejectAll` | 実在しない | 証拠のための版 |
+
+## (d) 模型の範囲
+
+入れたもの:
+
+- 1 つの persistence id p と、p@4 のキーにある別の id q の行（#1009）。番号は 1〜5。
+- 最初の表は 3 通り: p@1 と p@2、p@2 が soft delete 済み、q の行を足したもの。索引は追いついているか、p@1 までしか見せない。DAX の cache はあるか無いか。
+- ノード 2 つ、呼び出しは全部で 3 回まで、1 回の呼び出しは 1〜3 行、`PerRow` と `OneAW`。
+- 故障: F_put（`writeFailed`、`writeLandedButFailed`、`lostGivesUp`）、F_resend（`responseLost` と `retryWrite`）、F_get（`classifyFails`）、F_undo、F_crash、F_late、F_window（2 つのノードの並行）。
+
+外したものと理由:
+
+- JournalHead が有効の経路（`executeSequentially`、`putJournalRowsWithHeadFlow`）。設計で変えない（P13）。
+- soft delete の呼び出し（`deleted = true` の書き直しと `softDeleteInPlace`）。条件を変えないので、PBT の P5b に任せた。模型が見るのは、soft delete 済みの行が最初からある場合に、同じ番号の新しいイベントが拒まれることだけ（`softDeleted…Test`、`wRefusedBySoftDeleted`）。
+- hard delete、古いキー（集合 L、P12）、キー移行のツール。`keyMigrationWriters.qnt` が扱う。`noDuplicateW` と `copiesBound` は古いキーが無いと起きないので置いていない。
+- resolver の単射。キー = 番号と置いた（P7b で確かめる）。そのため SameIdOtherSeq は起きない。
+- 直列化の失敗（Pekko の reject）、400 KB 超え、`queue-enable`、`batchWriteLimit` の並行度。成否と表の結果を変えない。
+- 例外の種類と優先順位（S3）。純粋な関数の PBT に任せた。
+- W-S の判定そのもの。印は呼び出しごとに一意とし、U* は `MarkBlind` で表した。
+- circuit breaker の `call-timeout`。別のノードの復旧の入口としては、2 つのノードの並行で表した。同じノードの待ちが時間を超える `ReplayMessagesFailure` は入れていない。
+- replay の読み落とし（設計 1.4 の範囲外）。
+
+設計 4.3 の性質で、名前を変えたものと置かなかったもの:
+
+- `noLossW` は `noLossAcked` にした。移行の模型から離したので、「最初からある行と成功を報告した行」で書き直した。
+- `leftoverIsOwn`（J1'）は別の不変条件にしなかった。印が呼び出しごとに一意なので、J1' は「faulty の呼び出しを除かずに `noOverwrite` と `noLossAcked` が成り立つ」ことで言える。残った行がその呼び出しの印を持つことは、`lateLandNewOnTest`、`undoFailsNewOnTest`、`crashNewOnTest` で確かめた。
+- 進行の `quint verify` は使わなかった。witness の `wCallSucceeded` と `nextNumberNewOnTest` で代えた。
+
+検査の大きさ: CI は 1000 本 × 40 歩。呼び出しが 3 回で尽きると動ける遷移が無くなるので、trace は最長でも 38 歩ほどで終わる。これは模型の終わりで、行き詰まりではない。`quint run` は標本の検査なので、反例が無いことは「見た標本の中に無かった」という意味にとどまる。
+
+quint の気になる動き: quint 0.32.0 の Rust の評価器で、`to()` で作った集合を要素に持つ集合が、同じ中身のリテラルの集合を `contains` しなかった（`==` も偽、`exists(x => x == u)` は真）。`to()` を通さずにリテラルを渡した比較は真だった。原因は調べていない。単位を集合ではなく番号で持つことで避けた。
+
+## quint-modeling の見直しの手順（review.md）の結果
+
+構造:
+
+- 動作は guard と代入だけか: warn。`writeLanded` と `retryWrite` は、条件の成否で 2 つに分かれる `if` を中に持つ。拒否も同じ PutItem の結果なので 1 つの動作にまとめた。分ける場合は、`passes` を guard にした 2 つの動作になる。
+- 文字列でなく列挙か: warn。版・結果・報告は sum type にした。ghost の `fired` は動作の名前を文字列で持つ（witness のためだけの記録）。
+- 状態をまとめているか: pass。呼び出しは `Call` の record、ノードごとの値は map にした。
+- 動作ごとの witness: pass。31 個すべて、1000 本中 32 本以上で見えた。`retryWrite` の成功だけは NewOn で起きないので、筋書きで確かめた。
+- 抽象の高さ: pass。キーは番号、印は呼び出しの番号にした。直列化や再試行の配管は入れていない。
+- 恒真でない不変条件: pass。(a) の表のとおり、どれも少なくとも 1 つの版で破れる。
+
+実行時:
+
+- init がすべての変数を決めるか: pass（`initWith` が 15 個すべてに値を入れる）。
+- 各動作がすべての変数を決めるか: pass（typecheck と run が通り、決め忘れは run の失敗になる）。
+- `step` があり、すべての動作を含むか: pass。
+- init で不変条件が成り立つか: pass。
+- 動作の後に反例が出ないか: NewOn では、1000 本 × 40 歩と 20000 本 × 60 歩で反例なし。
+
+## 筋書きと red の対応
+
+設計 4.4 の表に沿って置いた。列が最後まで動いたことを `…RunsVTest` で、性質を `…VTest` で確かめる。
+
+| 筋書き | 版 | 期待 | 示すこと |
+|---|---|---|---|
+| staleRead | NewOn | `safety`、表は最初のまま | 2026-11-28 の再現で、p@2 が拒まれ、A のイベントが残る |
+| staleRead | Old、NewOff | `noOverwrite` と `noLossAcked` が破れ、p@2 が B の行になる | (a-1) が要る |
+| partialCall | NewOn / Old / CondOnly | 表は最初のまま / 上書き / p@3 が残る | (a-1) と (a-3) が要る |
+| rejectAndFailed | NewOn / NoSettle | 表は最初のまま / p@3 が残る（ほかの不変条件は成り立つ） | (a-3b) が要る |
+| landedButFailed | NewOn、NewOff / NoSettle | 表は最初のまま / p@3 と p@4 が残る | (a-3b) が要る |
+| landedButFailedLate | NoSettle | 完了の時点で p@3 が `Pending`、後から届いて残る | J1 (iii) |
+| landedButFailedOneAW | Old | p@3 と p@4 が残る | main の 1 回の `writeRows` の中でも (a-3b) が要る |
+| lostResponseUnread | NewOn / NoUnreadUndo | 表は最初のまま / p@3 が残る | `Unread` の取り消しが要る |
+| markBlind、markBlindUndo | MarkBlind | 二重の確定 / 最初からある p@2 を取り消しで消す | W-T が要る |
+| concurrent | NewOn / Old | 一方だけが成功 / 両方が成功 | P9 |
+| mixedNodes | Old と NewOn | B（Old）が上書き | ローリングアップグレードの注意 |
+| stuckView | NewOn / Old | cache の間は 2 回とも失敗、期限の後に p@3 が成功 / 上書き | DAX |
+| rejectAll | RejectAll | `rejectOnlyOnTaken` が破れる | 不変条件が恒真でない |
+| softDeleted | NewOn、MarkBlind / Old | 拒まれ、soft delete 済みの行が残る / 生きたイベントで上書き | P1 |
+| window | NewOn | `safety` が成り立ち、p@3 が消えて B の p@4 が残る | F_window の記録 |
+| lostResponseRetry、failedOnly、lateLand、nextNumber、otherId、undoFails、crash | NewOn（lostResponseRetry は Old も） | `safety` と残る行 | 回帰 |
+
+テストの担当に渡す red の一覧（ブランチ `ppd-1026-red-tests` の `0efd97dd` にある分類と soft delete のテストは除く。あのコミットは settle と失敗した要求の取り消しを範囲外としている）:
+
+1. staleRead（ActorSystem 2 つ）: 最高番号の読みだけを古くする wrapper（`journal-row-driver-wrapper-class-name`）で、B が p@2 を書き直す。期待は `DuplicateJournalEventsException` で、行は A のまま。main は成功して上書きする（2026-11-28 の再現）。
+2. partialCall: 1 回の `WriteMessages` に AtomicWrite を 2 つ入れ、先が既存の番号、後が空いたキー。期待は呼び出しの失敗と、後の行が残らないこと。main は先を上書きして成功する。(a-1) だけを入れた段階でも、後の行が残るので赤のまま（`CondOnly`）。
+3. rejectAndFailed: `JournalRowStore.write` に、拒まれる行、書ける行、条件以外で失敗する行を 1 つずつ。期待は失敗と、表が呼び出しの前と同じこと。main は上書きし、書けた行も残す。(a-1) と (a-3) を入れても、(a-3b) が無ければ赤（`NoSettle`）。
+4. landedButFailed: 空いたキーに 2 行。2 行目は届いたのに失敗を返す。期待は失敗と、2 行とも消えること。main でも赤（`landedButFailedOneAWOldTest`）。D によらない。
+5. landedButFailedLate: 2 行目が先に失敗を返したとき、1 行目の PutItem の結果を待ってから Future が完了すること。偽の adapter で 1 行目の応答を止めて確かめる。main は先に完了し、後から届いた 1 行目が残る。
+6. lostResponseUnread: 1 行目の応答を失い、送り直しが自分の行で拒まれ、GetItem も失敗する。2 行目は書ける。期待は失敗と、2 行とも消えること。main は送り直しが上書きで通り、成功する。`Unread` を取り消さない実装なら赤（`NoUnreadUndo`）。
+7. concurrent: 2 つの writer が同じ番号を書く。期待は一方だけが成功し、他方の行が残らないこと。main は両方が成功する。
+8. markBlind（W-T）: writerUuid を含まない直列化と固定した `ordering` で、もとからある行と同じバイト列を書く。期待は `DuplicateJournalEventsException` で、もとの行が残ること。`0efd97dd` の 2 つ目の性質は W-S と W-T の両方で成り立つ部分だけを見ているので、W-T に決まった分をここで足す。
+9. stuckView（DAX、1 と合わせてもよい）: 古い最高番号を返し続ける wrapper で、復旧のたびに失敗し表が変わらないこと。main は上書きする。
+
+red に入れないもの: lostResponseRetry、failedOnly、lateLand、nextNumber、otherId、undoFails、crash（回帰）、window（記録）、mixedNodes（ローリングアップグレードは 1 つのビルドで試せないので、文書の注意だけ）。
