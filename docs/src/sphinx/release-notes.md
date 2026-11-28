@@ -16,12 +16,15 @@ Replace `v1.4.0` and `<SHA>` with the approved version and commit. If the lookup
 ```{admonition} Pekko 1.7.1 and Scala 2.13.18
 :class: warning
 
-pekko-persistence-dynamodb 1.5.0 pulls in Pekko 1.7.1. Align every other Pekko component on the class path,
-including the ones that other libraries pull in transitively, to 1.7.1: Pekko has long refused to start an
-ActorSystem when components of different versions are present (pekko.fail-mixed-versions = on, already the
-default in 1.1.1), and that failure appears when the ActorSystem starts, not at compile time. Users of Scala
-2.13 need Scala 2.13.18 or later, whatever build tool they use. No migration of stored data is needed, the data
-format does not change, Java stays at 8 or later, and Scala stays at 2.12, 2.13, and 3.
+pekko-persistence-dynamodb 1.5.0 pulls in Pekko 1.7.1. Align the other Pekko core modules on the class path
+(pekko-actor, pekko-stream, pekko-persistence, pekko-cluster and the rest that Pekko releases together),
+including the ones that other libraries pull in transitively, to 1.7.1. Projects with their own version
+numbers, such as Pekko HTTP and Pekko Connectors, need a release that is compatible with Pekko 1.7.1, not
+1.7.1 itself: Pekko has long refused to start an ActorSystem when components of different versions are
+present (pekko.fail-mixed-versions = on, already the default in 1.1.1), and that failure appears when the
+ActorSystem starts, not at compile time. Users of Scala 2.13 need Scala 2.13.18 or later, whatever build
+tool they use. No migration of stored data is needed, the data format does not change, Java stays at 8 or
+later, and Scala stays at 2.12, 2.13, and 3.
 ```
 
 - Pekko 1.7.1 and Scala 2.13.18 / 2.12.21: the library now builds and is tested against Pekko 1.7.1, with
