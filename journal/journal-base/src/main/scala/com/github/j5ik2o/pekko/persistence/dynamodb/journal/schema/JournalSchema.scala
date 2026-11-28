@@ -154,8 +154,9 @@ object JournalSchema {
     )
     others.collectFirst { case (key, name) if name == token => key }.foreach { key =>
       throw new IllegalArgumentException(
-        s"the column of $key and the column of ${JournalColumnsDefConfig.writeTokenColumnNameKey} " +
-        s"have the same name \"$token\"; set ${JournalColumnsDefConfig.writeTokenColumnNameKey} to another name"
+        s"the column of $key and the column of ${JournalColumnsDefConfig.writeTokenColumnNameKey} have the same name " +
+        "\"" + token + "\"; set " +
+        s"${JournalColumnsDefConfig.writeTokenColumnNameKey} to another name"
       )
     }
     schema
