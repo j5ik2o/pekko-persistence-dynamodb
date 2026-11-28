@@ -329,13 +329,24 @@ final class PersistenceIdKeyConflictSpec extends AnyWordSpec with Matchers with 
     * lower highest sequence number than the table holds would (#1026). A failure is the failure of the whole write
     * (`onPersistFailure`), and every event of it must fail and not be rejected (`onPersistRejected`).
     */
-  private def writeAtomically(mode: Mode, persistenceId: String, events: (Long, String)*): Either[Throwable, Unit] = {
+  private def writeAtomically(mode: Mode, persistenceId: String, events: (Long, String)*): Either[Throwable, Unit] =
+    writeMessages(mode, persistenceId, Seq(events))
+
+  /** Sends one `WriteMessages` with one `AtomicWrite` for each element of `atomicWrites`, as a `persistAll` and a
+    * `persist` that the actor sends together do. The result is read as in `writeAtomically`.
+    */
+  private def writeMessages(
+      mode: Mode,
+      persistenceId: String,
+      atomicWrites: Seq[Seq[(Long, String)]]
+  ): Either[Throwable, Unit] = {
     val sys = system(mode)
     recover(mode, persistenceId) // starts the journal plugin actor
     val journal = Await.result(sys.actorSelection("/system/j5ik2o.dynamo-db-journal").resolveOne(timeout), timeout)
     val probe   = TestProbe()(sys)
     val writer  = java.util.UUID.randomUUID().toString
-    journal.tell(JournalProtocolAccess.writeAtomically(persistenceId, events, writer, probe.ref), probe.ref)
+    journal.tell(JournalProtocolAccess.writeMessages(persistenceId, atomicWrites, writer, probe.ref), probe.ref)
+    val events   = atomicWrites.flatten
     val reply    = probe.receiveOne(timeout)
     val perEvent = events.map(_ => probe.receiveOne(timeout))
     if (reply == JournalProtocolAccess.writeSuccessful) {
@@ -497,6 +508,30 @@ final class PersistenceIdKeyConflictSpec extends AnyWordSpec with Matchers with 
         case Left(duplicate: DuplicateJournalEventsException) => duplicate.sequenceNrs shouldBe Seq(2L)
         case other => fail(s"expected DuplicateJournalEventsException, got $other")
       }
+      storedRows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(1L, 2L)
+      val recovered = recover(headDisabled, id)
+      recovered.events shouldBe Vector(1L -> "e1", 2L -> "e2")
+      recovered.lastSequenceNr shouldBe 2L
+    }
+
+    /** One `WriteMessages` with two `AtomicWrite`s: the first repeats the stored sequence number 2, and the second goes
+      * to the empty key of sequence number 3. The design writes all the AtomicWrites of one call in one `writeRows`
+      * (a-3), so the call fails as a whole, every event of it fails, and the row of 3 is undone. main replaces 2 and
+      * succeeds; with the new condition alone, the AtomicWrites still go to separate writes, the first fails, and the
+      * row of 3 stays.
+      *
+      * Quint: `partialCallNewOnTest` (and `partialCallOldTest`, `partialCallCondOnlyTest`), invariants
+      * `noLeftoverAfterFailedCall`, `noLaterNumberAfterReject`, and `noOverwrite`.
+      */
+    "fail as a whole and leave no event of a later AtomicWrite of the same call" in {
+      val id = s"${uniquePrefix("RepeatPartial")}-1"
+      persistOk(headDisabled, id, "e1", "e2")
+
+      writeMessages(headDisabled, id, Seq(Seq(2L -> "x2"), Seq(3L -> "x3"))) match {
+        case Left(duplicate: DuplicateJournalEventsException) => duplicate.sequenceNrs shouldBe Seq(2L)
+        case other => fail(s"expected DuplicateJournalEventsException, got $other")
+      }
+      Thread.sleep(1000) // a PutItem of 3 that the call did not wait for would land by now
       storedRows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(1L, 2L)
       val recovered = recover(headDisabled, id)
       recovered.events shouldBe Vector(1L -> "e1", 2L -> "e2")

@@ -76,8 +76,8 @@ object RejectedJournalRowSpec extends DockerAssignedPort {
     final case class OtherWrite(deleted: Boolean, sameBytes: Boolean) extends KeyState
 
     /** The event of the same persistence id and sequence number with the message bytes and the `ordering` of this
-      * write, written by another write before it: the set U* of the #1026 design. W-S takes it for this write and W-T
-      * for another, so only the properties that hold under both are checked for it.
+      * write, written by another write before it: the set U* of the #1026 design. W-S would take it for this write; the
+      * owner chose W-T, whose `write-token` tells it from this write, so it is an event of another write.
       */
     case object SameBytesAndOrdering extends KeyState
   }
@@ -98,6 +98,11 @@ object RejectedJournalRowSpec extends DockerAssignedPort {
       * `write-backoff` says), and the plugin sees only the result of the second one.
       */
     case object SdkRetry extends PutFault
+
+    /** DynamoDB applies the first PutItem, and the response to it and to every resend is lost: the resends do not
+      * return (P10b).
+      */
+    case object LoseEvery extends PutFault
   }
 
   /** One row of the write: what its key holds, and what happens to its PutItem. */
@@ -133,7 +138,9 @@ object RejectedJournalRowSpec extends DockerAssignedPort {
       lostDeleteResponses: Int = 0
   )
 
-  final class ResponseLost(detail: String) extends RuntimeException(s"the response was lost: $detail")
+  /** The response to a request of the row `sequenceNr` (none for a DeleteItem) was lost after DynamoDB applied it. */
+  final class ResponseLost(val sequenceNr: Option[Long], detail: String)
+      extends RuntimeException(s"the response was lost: $detail")
 
   final class ReadFailed(detail: String) extends RuntimeException(s"the read failed: $detail")
 }
@@ -219,13 +226,15 @@ final class RejectedJournalRowSpec
     * number) in `lose` with a failure after DynamoDB applied it. The PutItem may be sent as a one-item transaction too.
     * The first PutItem of each one in `sdkRetried` is sent twice, and only the second result comes back. Every GetItem
     * of a key in `unreadable` fails without reaching DynamoDB. With `loseDeletes`, the response to the first DeleteItem
-    * of each key is lost after DynamoDB applied it.
+    * of each key is lost after DynamoDB applied it. The response to every PutItem of each one in `loseEvery` is lost
+    * after DynamoDB applied it.
     */
   private final class LosingResponses(
       lose: Set[(String, Long)],
       unreadable: Set[RowKey] = Set.empty,
       sdkRetried: Set[(String, Long)] = Set.empty,
-      loseDeletes: Boolean = false
+      loseDeletes: Boolean = false,
+      loseEvery: Set[(String, Long)] = Set.empty
   ) extends DdbClientAdapter {
     private val lost        = ConcurrentHashMap.newKeySet[(String, Long)]()
     private val sentTwice   = ConcurrentHashMap.newKeySet[(String, Long)]()
@@ -252,11 +261,16 @@ final class RejectedJournalRowSpec
         case Operation.Get(_, key, _) if unreadable(key) =>
           Source.failed(new ReadFailed(key.toString))
         case Operation.Delete(_, key, _) if loseDeletes && lostDeletes.add(key) =>
-          direct.run(operation).flatMapConcat(result => Source.failed(new ResponseLost(s"delete $key $result")))
+          direct.run(operation).flatMapConcat(result => Source.failed(new ResponseLost(None, s"delete $key $result")))
         case _ =>
-          twice match {
-            case Some(event) if sentTwice.add(event) => direct.run(operation).flatMapConcat(_ => direct.run(operation))
-            case _                                   => runPut(operation, target)
+          (twice, putItemOf(operation).flatMap(eventOf).filter(loseEvery.contains)) match {
+            case (Some(event), _) if sentTwice.add(event) =>
+              direct.run(operation).flatMapConcat(_ => direct.run(operation))
+            case (_, Some(event)) =>
+              direct
+                .run(operation)
+                .flatMapConcat(result => Source.failed(new ResponseLost(Some(event._2), s"every $event $result")))
+            case _ => runPut(operation, target)
           }
       }
     }
@@ -264,7 +278,8 @@ final class RejectedJournalRowSpec
     private def runPut(operation: Operation, target: Option[(String, Long)]): Source[OperationResult, NotUsed] = {
       target match {
         case Some(event) if lost.add(event) =>
-          direct.run(operation).flatMapConcat(result => Source.failed(new ResponseLost(s"$event $result")))
+          direct
+            .run(operation).flatMapConcat(result => Source.failed(new ResponseLost(Some(event._2), s"$event $result")))
         case _ =>
           direct.run(operation)
       }
@@ -287,7 +302,7 @@ final class RejectedJournalRowSpec
       } yield pid -> seq
   }
 
-  private def storeOver(adapter: DdbClientAdapter): JournalRowStore =
+  private def storeOver(adapter: DdbClientAdapter, writeBackoff: BackoffConfig = writeBackoff): JournalRowStore =
     new JournalRowStore(
       schema = schema,
       partitionKeyResolver = pluginContext.partitionKeyResolver,
@@ -370,7 +385,8 @@ final class RejectedJournalRowSpec
       writeCase: WriteCase,
       unreadable: Set[Long] = Set.empty,
       softDeletes: Set[Long] = Set.empty,
-      loseDeletes: Boolean = false
+      loseDeletes: Boolean = false,
+      writeBackoffEnabled: Boolean = true
   ): Played = {
     val pid       = uniqueId("pbt")
     val ordering  = System.currentTimeMillis()
@@ -401,9 +417,10 @@ final class RejectedJournalRowSpec
       eventsWith(PutFault.LoseFirst),
       unreadable.map(seq => keyOf(pid, seq)),
       eventsWith(PutFault.SdkRetry),
-      loseDeletes
+      loseDeletes,
+      eventsWith(PutFault.LoseEvery)
     )
-    val result = write(storeOver(adapter), sequences.map(written))
+    val result = write(storeOver(adapter, writeBackoff.copy(enabled = writeBackoffEnabled)), sequences.map(written))
     Played(
       persistenceId = pid,
       otherIdOf = otherIdOf,
@@ -417,33 +434,37 @@ final class RejectedJournalRowSpec
     )
   }
 
-  private def isOtherId(state: KeyState): Boolean    = state.isInstanceOf[KeyState.OtherId]
-  private def isOtherWrite(state: KeyState): Boolean = state.isInstanceOf[KeyState.OtherWrite]
+  private def isOtherId(state: KeyState): Boolean = state.isInstanceOf[KeyState.OtherId]
+
+  /** An event of the same persistence id and sequence number from another write. Under W-T a row of U* is one too: its
+    * `write-token` is not the one of this write.
+    */
+  private def isOtherWrite(state: KeyState): Boolean =
+    state.isInstanceOf[KeyState.OtherWrite] || state == KeyState.SameBytesAndOrdering
 
   /** The failure that the design gives when rows were refused: `DuplicateJournalEventsException` with the sequence
     * numbers of every event of another write when there is one, otherwise the `KeyConflict` of the row of another id
-    * with the lowest sequence number. `mayBeDuplicate` names the rows of U*, which only W-T counts as another write.
+    * with the lowest sequence number.
     */
-  private def expectRejected(writeCase: WriteCase, played: Played, mayBeDuplicate: Set[Long] = Set.empty): Unit = {
-    val conflicts  = writeCase.at(isOtherId)
-    val duplicates = writeCase.at(isOtherWrite).toSet
+  private def expectRejected(writeCase: WriteCase, played: Played): Unit =
+    expectRefusal(played, writeCase.at(isOtherWrite).toSet, writeCase.at(isOtherId))
+
+  private def expectRefusal(played: Played, duplicates: Set[Long], conflicts: Seq[Long]): Unit =
     played.result match {
-      case Failure(duplicate: DuplicateJournalEventsException) if duplicates.nonEmpty || mayBeDuplicate.nonEmpty =>
+      case Failure(duplicate: DuplicateJournalEventsException) if duplicates.nonEmpty =>
         duplicate.persistenceId shouldBe played.persistenceId
         duplicate.sequenceNrs.distinct.size shouldBe duplicate.sequenceNrs.size
-        duplicates.subsetOf(duplicate.sequenceNrs.toSet) shouldBe true
-        duplicate.sequenceNrs.toSet.subsetOf(duplicates ++ mayBeDuplicate) shouldBe true
+        duplicate.sequenceNrs.toSet shouldBe duplicates
       case Failure(conflict: JournalRowStoreException.KeyConflict) if duplicates.isEmpty && conflicts.nonEmpty =>
         conflict.persistenceId shouldBe played.persistenceId
         conflict.sequenceNr shouldBe conflicts.min
         conflict.conflictingPersistenceId shouldBe Some(played.otherIdOf(conflicts.min))
       case other =>
         fail(
-          s"expected DuplicateJournalEventsException at $duplicates (or of $mayBeDuplicate), else KeyConflict at " +
-          s"${conflicts.headOption}, got $other"
+          s"expected DuplicateJournalEventsException at $duplicates, else KeyConflict at ${conflicts.headOption}, " +
+          s"got $other"
         )
     }
-  }
 
   /** Every row that another write put there is unchanged: the write replaces no row, of its own id or another. */
   private def expectSeededRowsUnchanged(played: Played, except: Set[Long] = Set.empty): Unit =
@@ -633,6 +654,29 @@ final class RejectedJournalRowSpec
       }
     }
 
+    /** The response to the first PutItem is lost, the resend is refused by the row that it put there, and the read of
+      * the key fails, so the row is `Unread` though the key holds it. The second row is written. The write fails with
+      * the `KeyConflict` of 1 and undoes both rows: an `Unread` row is undone with the condition on its `write-token`.
+      * main lets the resend rewrite the row and succeeds; a fix that does not undo `Unread` rows leaves row 1.
+      *
+      * Quint: `lostResponseUnreadNewOnTest` (and `lostResponseUnreadNoUnreadUndoTest`), invariant
+      * `noLeftoverAfterFailedCall`; witness `wUnreadUndone`.
+      */
+    "undo its own row too when the resend after a lost response is refused and the read fails" in {
+      val writeCase = scenario(retriedKey, emptyKey)
+      val played    = play(writeCase, unreadable = Set(1L))
+      expectLostAsPlanned(writeCase, played)
+      failureOf(played) match {
+        case conflict: JournalRowStoreException.KeyConflict =>
+          conflict.sequenceNr shouldBe 1L
+          conflict.conflictingPersistenceId shouldBe None
+          suppressed(conflict).exists(_.isInstanceOf[ReadFailed]) shouldBe true
+        case other => fail(s"expected KeyConflict, got $other")
+      }
+      played.after(1L) shouldBe None
+      played.after(2L) shouldBe None
+    }
+
     "fail with DuplicateJournalEventsException when another row of the call is an event of another write" in {
       val writeCase = scenario(otherIdKey, otherWriteKey)
       val played    = play(writeCase, unreadable = Set(1L))
@@ -641,6 +685,35 @@ final class RejectedJournalRowSpec
         case duplicate: DuplicateJournalEventsException => duplicate.sequenceNrs shouldBe Seq(2L)
         case other                                      => fail(s"expected DuplicateJournalEventsException, got $other")
       }
+    }
+  }
+
+  "a new event whose key holds a row of another write with its bytes and its ordering (U*)" should {
+
+    /** W-T: the row has the message bytes and the `ordering` of this write, as a `PersistentRepr` serializer without
+      * the writerUuid and the same millisecond give, but not its `write-token`. The write fails and keeps it. Under W-S
+      * both writes would report the event as written. main rewrites it and succeeds.
+      *
+      * Quint: `markBlindTest` (the version `MarkBlind`), invariant `noDoubleAck`.
+      */
+    "fail with DuplicateJournalEventsException and keep the row" in {
+      val writeCase = scenario(RowCase(KeyState.SameBytesAndOrdering, PutFault.NoFault))
+      val played    = play(writeCase)
+      expectClassified(writeCase, played)
+      failureOf(played) shouldBe a[DuplicateJournalEventsException]
+    }
+
+    /** W-T: another row of the call is refused by a row of another id, so the write fails and undoes what it put. The
+      * row of U* was not put by this write, and stays. Under W-S the undo would delete it; main rewrites it and then
+      * deletes it in the undo of the `KeyConflict`, because its message bytes match.
+      *
+      * Quint: `markBlindUndoTest` (the version `MarkBlind`), invariant `noLossAcked`.
+      */
+    "keep the row when another row of the call fails the write" in {
+      val writeCase = scenario(RowCase(KeyState.SameBytesAndOrdering, PutFault.NoFault), otherIdKey)
+      val played    = play(writeCase)
+      expectClassified(writeCase, played)
+      failureOf(played) shouldBe a[DuplicateJournalEventsException]
     }
   }
 
@@ -729,40 +802,70 @@ final class RejectedJournalRowSpec
       }
     }
 
-    /** U*: the key holds the event of another write with the message bytes and the `ordering` of this write. W-S takes
-      * it for this write: the write counts it as written, and undoes it when the write fails. W-T takes it for another
-      * write: the write fails with `DuplicateJournalEventsException` and keeps it. Under both, the write changes no
-      * other row, puts nothing else under that key, fails with the failure of the design when another row refuses it,
-      * leaves no row in a key that was empty when it fails, and leaves every row of the write when it succeeds.
+    /** U* under W-T (the owner's choice): a row of another write with the message bytes and the `ordering` of this
+      * write is still an event of another write, because its `write-token` differs. Every key state, U* among them, and
+      * every lost response give the result and the table of `expectClassified`; W-S would count a row of U* as written
+      * and undo it (the version `MarkBlind` of the Quint model), so this property fails under W-S.
+      *
+      * Quint: `markBlindTest` and `markBlindUndoTest` (the version `MarkBlind`), invariants `noDoubleAck` and
+      * `noLossAcked`. main fails it where it replaces a row.
       */
-    "keep what both W-S and W-T keep when a key holds a row of U*" in {
+    "refuse a row of U* as an event of another write, as W-T tells it by its write-token" in {
       val withUStar = Gen.frequency(5 -> keyStates, 2 -> Gen.const(KeyState.SameBytesAndOrdering))
       forAll(writeCases(withUStar), minSuccessful(40)) { writeCase =>
         val played = play(writeCase)
         withClue(s"$writeCase -> ${played.result}: ") {
-          val uStar = writeCase.at(_ == KeyState.SameBytesAndOrdering).toSet
-          expectLostAsPlanned(writeCase, played)
-          expectSeededRowsUnchanged(played, except = uStar)
-          uStar.foreach { seq =>
-            withClue(s"the key of U* at sequence number $seq: ") {
-              played.after(seq) should (be(None) or be(Some(played.written(seq))))
-            }
-          }
-          if (writeCase.at(state => isOtherId(state) || isOtherWrite(state)).nonEmpty) {
-            expectRejected(writeCase, played, mayBeDuplicate = uStar)
-            expectNoRowOfAFailedWrite(writeCase, played)
-          } else {
-            played.result match {
-              case Success(count) =>
-                count shouldBe writeCase.rows.size.toLong
-                writeCase.sequenceNrs.foreach(seq => played.after(seq) shouldBe Some(played.written(seq)))
-              case Failure(_) =>
-                expectRejected(writeCase, played, mayBeDuplicate = uStar)
-                uStar.foreach(seq => played.after(seq) shouldBe Some(played.written(seq)))
-                expectNoRowOfAFailedWrite(writeCase, played)
-            }
-          }
+          expectClassified(writeCase, played)
         }
+      }
+    }
+
+    /** P10 of the #1026 design, without exclusions: any PutItem may lose its response once (`LoseFirst`), be sent twice
+      * by the SDK (`SdkRetry`), or lose the response to every resend (`LoseEvery`); the first DeleteItem of an undo may
+      * lose its response; `write-backoff` is on or off. The inputs split by name:
+      *
+      *   - P10a, every resend returns: the result and the table of `expectClassified`, as without the lost responses;
+      *   - P10b, some resend does not return (`LoseEvery`, or `LoseFirst` without `write-backoff`): that row is
+      *     `Failed`, so the write fails and leaves the table as before it, though the PutItem was applied; the failure
+      *     is the `DuplicateJournalEventsException` or `KeyConflict` of the rows refused with an answer, else the lost
+      *     response of the lowest such row.
+      *
+      * Quint: `landedButFailedNewOnTest` (a response lost for good) and `lostResponseRetryNewOnTest`, invariants
+      * `noLeftoverAfterFailedCall`, `noOverwrite`, and `noLossAcked`. main fails it in P10b, where it leaves the rows
+      * of the failed write, and where it replaces a row.
+      */
+    "give the result of P10a when every resend returns, and fail with the table as before in P10b" in {
+      val faults = Gen.frequency(
+        3 -> PutFault.NoFault,
+        2 -> PutFault.LoseFirst,
+        1 -> PutFault.SdkRetry,
+        2 -> PutFault.LoseEvery
+      )
+      forAll(writeCases(keyStates, faults), Gen.oneOf(true, false), Gen.oneOf(true, false), minSuccessful(60)) {
+        (writeCase, writeBackoffEnabled, loseDeletes) =>
+          val played  = play(writeCase, loseDeletes = loseDeletes, writeBackoffEnabled = writeBackoffEnabled)
+          val faultOf = writeCase.sequenceNrs.zip(writeCase.rows).toMap
+          val unanswered = writeCase.sequenceNrs.filter { seq =>
+            val fault = faultOf(seq).fault
+            fault == PutFault.LoseEvery || (fault == PutFault.LoseFirst && !writeBackoffEnabled)
+          }
+          withClue(s"$writeCase, write-backoff $writeBackoffEnabled, lose deletes $loseDeletes -> ${played.result}: ") {
+            if (unanswered.isEmpty) {
+              expectClassified(writeCase, played)
+            } else {
+              expectSeededRowsUnchanged(played)
+              expectNoRowOfAFailedWrite(writeCase, played)
+              val answered   = writeCase.sequenceNrs.filterNot(unanswered.contains)
+              val duplicates = answered.filter(seq => isOtherWrite(faultOf(seq).state))
+              val conflicts  = answered.filter(seq => isOtherId(faultOf(seq).state))
+              if (duplicates.nonEmpty || conflicts.nonEmpty) expectRefusal(played, duplicates.toSet, conflicts)
+              else
+                played.result match {
+                  case Failure(lost: ResponseLost) => lost.sequenceNr shouldBe Some(unanswered.min)
+                  case other => fail(s"expected the lost response of ${unanswered.min}, got $other")
+                }
+            }
+          }
       }
     }
   }

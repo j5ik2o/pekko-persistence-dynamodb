@@ -43,6 +43,23 @@ object JournalProtocolAccess {
       1
     )
 
+  /** One `WriteMessages` with one `AtomicWrite` for each element of `atomicWrites`, all of one writer. */
+  def writeMessages(
+      persistenceId: String,
+      atomicWrites: Seq[Seq[(Long, Any)]],
+      writerUuid: String,
+      replyTo: ActorRef
+  ): Any =
+    JournalProtocol.WriteMessages(
+      atomicWrites.map { events =>
+        AtomicWrite(events.map { case (sequenceNr, payload) =>
+          PersistentRepr(payload, sequenceNr, persistenceId, writerUuid = writerUuid)
+        }.toVector)
+      }.toVector,
+      replyTo,
+      1
+    )
+
   /** The cause of a `WriteMessagesFailed`, the failure of the whole write. */
   def writeFailure(message: Any): Option[Throwable] = message match {
     case JournalProtocol.WriteMessagesFailed(cause, _) => Some(cause)
