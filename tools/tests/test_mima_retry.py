@@ -149,8 +149,8 @@ class MimaRetryTests(unittest.TestCase):
         caches = [step for step in self.job["steps"] if str(step.get("uses", "")).startswith("actions/cache@")]
         self.assertEqual(len(caches), 1)
         cache = caches[0]["with"]
-        self.assertIn("${{ matrix.scala }}", cache["key"])
-        self.assertIn("${{ matrix.scala }}", cache["restore-keys"])
+        self.assertIn("${{ matrix.scala-version }}", cache["key"])
+        self.assertIn("${{ matrix.scala-version }}", cache["restore-keys"])
         self.assertIn("~/.cache/coursier", cache["path"].split())
         # A second cache over the same paths would restore the shared one instead.
         setup_java = next(step for step in self.job["steps"] if str(step.get("uses", "")).startswith("actions/setup-java@"))

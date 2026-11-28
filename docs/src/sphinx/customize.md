@@ -1080,3 +1080,19 @@ j5ik2o.dynamo-db-????? {
   }
 }
 ```
+
+## Towards Pekko 2.0
+
+### `queue-overflow-strategy = "dropnew"`
+
+`dropnew` keeps the same meaning in 1.5.x and in 2.0.0, and you do not need to change this setting. Pekko
+deprecates `OverflowStrategy.dropNew`, which this value uses in 1.x, so the journal logs a notice that says so;
+2.0.0 will use `Source.queue(n)`, which Pekko documents as having the same semantics.
+
+### `replay-batch-size`
+
+`replay-batch-size` is the upper bound of the number of events that one replay reads. In Pekko 2.0 the same
+value is also the width of the replay window that Pekko gives the journal, and one window is returned by one
+read. A value of 0 or less does not start the journal in 1.5.0: reading the config fails with an
+`IllegalArgumentException`. In 1.4.x, 0 made a replay never finish and a negative value could replay no events
+although events existed. Use a positive value (the default is 512).
