@@ -15,7 +15,12 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal.config
 
-// Placeholder so that the red tests of 1.5.0 (U3) compile; the implementation replaces it.
 private[config] object ReplayBatchSizeSetting {
-  def parse(value: Int): Either[String, Int] = ???
+
+  def parse(value: Int): Either[String, Int] =
+    if (value > 0) Right(value)
+    else
+      Left(
+        s"replay-batch-size must be greater than 0, but was $value. With 0 a replay never finishes, and with a negative value a replay can end without the events that exist. Pekko 2.0 also refuses this value. Set a positive value such as 512."
+      )
 }

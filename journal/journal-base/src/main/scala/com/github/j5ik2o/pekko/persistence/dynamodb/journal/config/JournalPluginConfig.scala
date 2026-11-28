@@ -179,7 +179,10 @@ object JournalPluginConfig extends LoggingSupport {
       writeBackoffConfig = backoffs.write,
       // ---
       queryBatchSize = config.as[Int](queryBatchSizeKey),
-      replayBatchSize = config.as[Int](replayBatchSizeKey),
+      replayBatchSize = ReplayBatchSizeSetting.parse(config.as[Int](replayBatchSizeKey)) match {
+        case Right(value)  => value
+        case Left(message) => throw new IllegalArgumentException(message)
+      },
       replayBatchRefreshInterval = config.getAs[FiniteDuration](replayBatchRefreshIntervalKey),
       readBackoffConfig = backoffs.read,
       // ---
