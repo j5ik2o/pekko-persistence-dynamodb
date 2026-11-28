@@ -481,7 +481,7 @@ final class JournalRowStore(
             Some(new IllegalStateException(s"unexpected result for a read of a refused row: $other"))
           )
       }
-      .recover { case failure => RejectedClass.KeyConflict(None, Some(failure)) }
+      .recover { case NonFatal(failure) => RejectedClass.KeyConflict(None, Some(failure)) }
 
   private def keyDescription(key: RowKey): String =
     key.values.entries.map { case (name, value) => s"${name.value}=$value" }.mkString(", ")
