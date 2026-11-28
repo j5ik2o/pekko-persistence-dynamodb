@@ -55,6 +55,26 @@ object DynamoDBItemSizeCalculator {
       columnsDefConfig: JournalColumnsDefConfig,
       partitionKey: String,
       sortKey: String
+  ): Int =
+    itemSize(row, columnsDefConfig, partitionKey, sortKey, countWriteToken = true)
+
+  /** The size of the journal row that the transaction of the JournalHead path puts. That put writes the row without the
+    * mark of a write, so the size counts no write-token, whatever the row.
+    */
+  def journalItemSizeWithoutWriteToken(
+      row: JournalRow,
+      columnsDefConfig: JournalColumnsDefConfig,
+      partitionKey: String,
+      sortKey: String
+  ): Int =
+    itemSize(row, columnsDefConfig, partitionKey, sortKey, countWriteToken = false)
+
+  private def itemSize(
+      row: JournalRow,
+      columnsDefConfig: JournalColumnsDefConfig,
+      partitionKey: String,
+      sortKey: String,
+      countWriteToken: Boolean
   ): Int = {
     val fixed =
       attributeSize(columnsDefConfig.partitionKeyColumnName, stringSize(partitionKey)) +
@@ -65,8 +85,9 @@ object DynamoDBItemSizeCalculator {
       attributeSize(columnsDefConfig.deletedColumnName, BooleanSizeBytes) +
       attributeSize(columnsDefConfig.messageColumnName, binarySize(row.message))
     val writeToken =
-      if (row.deleted) 0
-      else attributeSize(columnsDefConfig.writeTokenColumnName, WriteTokenValueSizeBytes)
+      if (countWriteToken && !row.deleted)
+        attributeSize(columnsDefConfig.writeTokenColumnName, WriteTokenValueSizeBytes)
+      else 0
     fixed + writeToken + row.tags.fold(0)(tags => attributeSize(columnsDefConfig.tagsColumnName, stringSize(tags)))
   }
 
