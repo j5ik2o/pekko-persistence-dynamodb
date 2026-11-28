@@ -82,11 +82,28 @@ object RejectedJournalRowSpec extends DockerAssignedPort {
     case object SameBytesAndOrdering extends KeyState
   }
 
-  /** One row of the write: what its key holds, and whether the response to the first PutItem is lost. A lost response
-    * means DynamoDB applied the request but the plugin sees a failure, and the write backoff sends the same request
-    * again.
-    */
-  final case class RowCase(state: KeyState, loseFirstResponse: Boolean)
+  /** What happens to the PutItem of one row on its way (the sets F_resend and F_put of the #1026 design). */
+  sealed trait PutFault
+  object PutFault {
+
+    /** The PutItem reaches DynamoDB and its response comes back. */
+    case object NoFault extends PutFault
+
+    /** DynamoDB applies the first PutItem but its response is lost: the plugin sees a failure, and the write backoff
+      * (`RestartSource`) sends the same request again.
+      */
+    case object LoseFirst extends PutFault
+
+    /** The SDK sends the same request twice, as its own retry does after a lost response (it retries whatever
+      * `write-backoff` says), and the plugin sees only the result of the second one.
+      */
+    case object SdkRetry extends PutFault
+  }
+
+  /** One row of the write: what its key holds, and what happens to its PutItem. */
+  final case class RowCase(state: KeyState, fault: PutFault) {
+    def loseFirstResponse: Boolean = fault == PutFault.LoseFirst
+  }
 
   final case class WriteCase(firstSequenceNr: Long, rows: Vector[RowCase]) {
     def sequenceNrs: Vector[Long] = rows.indices.map(firstSequenceNr + _).toVector
@@ -111,7 +128,9 @@ object RejectedJournalRowSpec extends DockerAssignedPort {
       written: Map[Long, Stored],
       result: Try[Long],
       lostResponses: Set[Long],
-      after: Map[Long, Option[Stored]]
+      after: Map[Long, Option[Stored]],
+      retriedBySdk: Set[Long] = Set.empty,
+      lostDeleteResponses: Int = 0
   )
 
   final class ResponseLost(detail: String) extends RuntimeException(s"the response was lost: $detail")
@@ -197,27 +216,48 @@ final class RejectedJournalRowSpec
   private val readBackoff: BackoffConfig = writeBackoff.copy(enabled = false)
 
   /** Applies every request, and replaces the response to the first PutItem of each listed (persistence id, sequence
-    * number) with a failure after DynamoDB applied it. The PutItem may be sent as a one-item transaction too. Every
-    * GetItem of a key in `unreadable` fails without reaching DynamoDB.
+    * number) in `lose` with a failure after DynamoDB applied it. The PutItem may be sent as a one-item transaction too.
+    * The first PutItem of each one in `sdkRetried` is sent twice, and only the second result comes back. Every GetItem
+    * of a key in `unreadable` fails without reaching DynamoDB. With `loseDeletes`, the response to the first DeleteItem
+    * of each key is lost after DynamoDB applied it.
     */
-  private final class LosingResponses(lose: Set[(String, Long)], unreadable: Set[RowKey] = Set.empty)
-      extends DdbClientAdapter {
-    private val lost = ConcurrentHashMap.newKeySet[(String, Long)]()
+  private final class LosingResponses(
+      lose: Set[(String, Long)],
+      unreadable: Set[RowKey] = Set.empty,
+      sdkRetried: Set[(String, Long)] = Set.empty,
+      loseDeletes: Boolean = false
+  ) extends DdbClientAdapter {
+    private val lost        = ConcurrentHashMap.newKeySet[(String, Long)]()
+    private val sentTwice   = ConcurrentHashMap.newKeySet[(String, Long)]()
+    private val lostDeletes = ConcurrentHashMap.newKeySet[RowKey]()
 
-    def lostResponses: Set[(String, Long)] = {
-      val builder = Set.newBuilder[(String, Long)]
-      lost.forEach(entry => builder += entry)
+    private def setOf[A](values: java.util.Set[A]): Set[A] = {
+      val builder = Set.newBuilder[A]
+      values.forEach(entry => builder += entry)
       builder.result()
     }
+
+    def lostResponses: Set[(String, Long)] = setOf(lost)
+
+    def retriedBySdk: Set[(String, Long)] = setOf(sentTwice)
+
+    def lostDeleteResponses: Set[RowKey] = setOf(lostDeletes)
 
     override val capabilities: CapabilityProfile = direct.capabilities
 
     override def run(operation: Operation): Source[OperationResult, NotUsed] = {
       val target = putItemOf(operation).flatMap(eventOf).filter(lose.contains)
+      val twice  = putItemOf(operation).flatMap(eventOf).filter(sdkRetried.contains)
       operation match {
         case Operation.Get(_, key, _) if unreadable(key) =>
           Source.failed(new ReadFailed(key.toString))
-        case _ => runPut(operation, target)
+        case Operation.Delete(_, key, _) if loseDeletes && lostDeletes.add(key) =>
+          direct.run(operation).flatMapConcat(result => Source.failed(new ResponseLost(s"delete $key $result")))
+        case _ =>
+          twice match {
+            case Some(event) if sentTwice.add(event) => direct.run(operation).flatMapConcat(_ => direct.run(operation))
+            case _                                   => runPut(operation, target)
+          }
       }
     }
 
@@ -329,7 +369,8 @@ final class RejectedJournalRowSpec
   private def play(
       writeCase: WriteCase,
       unreadable: Set[Long] = Set.empty,
-      softDeletes: Set[Long] = Set.empty
+      softDeletes: Set[Long] = Set.empty,
+      loseDeletes: Boolean = false
   ): Played = {
     val pid       = uniqueId("pbt")
     val ordering  = System.currentTimeMillis()
@@ -354,10 +395,15 @@ final class RejectedJournalRowSpec
     }
     seededRows.foreach { case (seq, seeded) => seed(pid, seq, seeded) }
 
-    val lose =
-      writeCase.rows.zip(sequences).collect { case (rowCase, seq) if rowCase.loseFirstResponse => pid -> seq }.toSet
-    val adapter = new LosingResponses(lose, unreadable.map(seq => keyOf(pid, seq)))
-    val result  = write(storeOver(adapter), sequences.map(written))
+    def eventsWith(fault: PutFault): Set[(String, Long)] =
+      writeCase.rows.zip(sequences).collect { case (rowCase, seq) if rowCase.fault == fault => pid -> seq }.toSet
+    val adapter = new LosingResponses(
+      eventsWith(PutFault.LoseFirst),
+      unreadable.map(seq => keyOf(pid, seq)),
+      eventsWith(PutFault.SdkRetry),
+      loseDeletes
+    )
+    val result = write(storeOver(adapter), sequences.map(written))
     Played(
       persistenceId = pid,
       otherIdOf = otherIdOf,
@@ -365,7 +411,9 @@ final class RejectedJournalRowSpec
       written = written.map { case (seq, w) => seq -> storedOf(w) },
       result = result,
       lostResponses = adapter.lostResponses.map(_._2),
-      after = sequences.map(seq => seq -> readKey(pid, seq)).toMap
+      after = sequences.map(seq => seq -> readKey(pid, seq)).toMap,
+      retriedBySdk = adapter.retriedBySdk.map(_._2),
+      lostDeleteResponses = adapter.lostDeleteResponses.size
     )
   }
 
@@ -432,15 +480,15 @@ final class RejectedJournalRowSpec
     }
   }
 
-  private def emptyKey: RowCase   = RowCase(KeyState.Empty, loseFirstResponse = false)
-  private def retriedKey: RowCase = RowCase(KeyState.Empty, loseFirstResponse = true)
-  private def otherIdKey: RowCase = RowCase(KeyState.OtherId(deleted = false), loseFirstResponse = false)
+  private def emptyKey: RowCase   = RowCase(KeyState.Empty, PutFault.NoFault)
+  private def retriedKey: RowCase = RowCase(KeyState.Empty, PutFault.LoseFirst)
+  private def otherIdKey: RowCase = RowCase(KeyState.OtherId(deleted = false), PutFault.NoFault)
   private def otherWriteKey: RowCase =
-    RowCase(KeyState.OtherWrite(deleted = false, sameBytes = false), loseFirstResponse = false)
+    RowCase(KeyState.OtherWrite(deleted = false, sameBytes = false), PutFault.NoFault)
   private def softDeletedOtherWrite: RowCase =
-    RowCase(KeyState.OtherWrite(deleted = true, sameBytes = false), loseFirstResponse = false)
+    RowCase(KeyState.OtherWrite(deleted = true, sameBytes = false), PutFault.NoFault)
   private def sameBytesOtherWrite: RowCase =
-    RowCase(KeyState.OtherWrite(deleted = false, sameBytes = true), loseFirstResponse = false)
+    RowCase(KeyState.OtherWrite(deleted = false, sameBytes = true), PutFault.NoFault)
 
   private def scenario(rows: RowCase*): WriteCase = WriteCase(firstSequenceNr = 1L, rows.toVector)
 
@@ -472,6 +520,21 @@ final class RejectedJournalRowSpec
     "count as written in a persistAll whose other rows go to empty keys" in {
       val writeCase = scenario(emptyKey, retriedKey, emptyKey, retriedKey)
       expectClassified(writeCase, play(writeCase))
+    }
+
+    /** The SDK retries a request whose response was lost whatever `write-backoff` says, and the retry of a PutItem that
+      * DynamoDB applied is refused by the row that it put there. The plugin sees only that refusal, and must count the
+      * row as written (F_resend, P10a). main passes this test: its condition lets the retry rewrite the row.
+      *
+      * Quint: `lostResponseRetryNewOnTest` (and `lostResponseRetryOldTest`), invariants `noLossAcked` and
+      * `rejectOnlyOnTaken`.
+      */
+    "count as written when the SDK sends it again and sees the refusal of the retry" in {
+      val writeCase = scenario(emptyKey, RowCase(KeyState.Empty, PutFault.SdkRetry))
+      val played    = play(writeCase)
+      played.retriedBySdk shouldBe Set(2L)
+      expectClassified(writeCase, played)
+      played.result shouldBe Success(2L)
     }
   }
 
@@ -541,7 +604,7 @@ final class RejectedJournalRowSpec
     }
 
     "fail and keep the event of another write when its rejection loses the response and is sent again" in {
-      val writeCase = scenario(emptyKey, otherWriteKey.copy(loseFirstResponse = true))
+      val writeCase = scenario(emptyKey, otherWriteKey.copy(fault = PutFault.LoseFirst))
       val played    = play(writeCase)
       expectClassified(writeCase, played)
       failureOf(played) shouldBe a[DuplicateJournalEventsException]
@@ -549,7 +612,8 @@ final class RejectedJournalRowSpec
   }
 
   /** The design attaches the failed GetItem to the `KeyConflict` with `addSuppressed`: `KeyConflict` passes a null
-    * cause to `RuntimeException`, so `initCause` would throw, and a constructor with a cause would widen the public API.
+    * cause to `RuntimeException`, so `initCause` would throw, and a constructor with a cause would widen the public
+    * API.
     */
   private def suppressed(failure: Throwable): Vector[Throwable] = failure.getSuppressed.toVector
 
@@ -610,18 +674,20 @@ final class RejectedJournalRowSpec
     } yield KeyState.OtherWrite(deleted, sameBytes))
   )
 
-  private def rowCases(states: Gen[KeyState]): Gen[RowCase] =
+  private val loseFirstOrNot: Gen[PutFault] = Gen.frequency(3 -> PutFault.NoFault, 1 -> PutFault.LoseFirst)
+
+  private def rowCases(states: Gen[KeyState], faults: Gen[PutFault]): Gen[RowCase] =
     for {
       state <- states
-      lose <- Gen.frequency(3 -> false, 1 -> true)
-    } yield RowCase(state, lose)
+      fault <- faults
+    } yield RowCase(state, fault)
 
-  private def writeCases(states: Gen[KeyState]): Gen[WriteCase] =
+  private def writeCases(states: Gen[KeyState], faults: Gen[PutFault] = loseFirstOrNot): Gen[WriteCase] =
     for {
       first <- Gen.choose(1L, 1000L)
       size <- Gen.frequency(4 -> Gen.choose(1, 4), 2 -> Gen.choose(5, 24), 1 -> Gen.choose(25, 30))
       allFree <- Gen.frequency(1 -> true, 3 -> false)
-      rows <- Gen.listOfN(size, rowCases(if (allFree) Gen.const(KeyState.Empty) else states))
+      rows <- Gen.listOfN(size, rowCases(if (allFree) Gen.const(KeyState.Empty) else states, faults))
     } yield WriteCase(first, rows.toVector)
 
   "the classification of rejected rows" should {
@@ -631,6 +697,34 @@ final class RejectedJournalRowSpec
         val played = play(writeCase)
         withClue(s"$writeCase -> ${played.result}: ") {
           expectClassified(writeCase, played)
+        }
+      }
+    }
+
+    /** P10a (I4) of the #1026 design, the set of writes whose every resend returns: a lost response is sent again by
+      * the write backoff (`LoseFirst`) or by the SDK (`SdkRetry`), and the first DeleteItem of an undo may lose its
+      * response too, which the write backoff sends again. The result and the table are those of the same write without
+      * the lost responses. The other set, P10b, where a resend does not return, is checked by the property of P10b.
+      *
+      * Quint: `lostResponseRetryNewOnTest`, invariants `noOverwrite`, `noLossAcked`, `rejectOnlyOnTaken`, and
+      * `noLeftoverAfterFailedCall`; witness `wSucceededAfterResend`. main fails it where a key holds an event of
+      * another write, which it replaces.
+      */
+    "give the result and the table of the write without the lost responses when every resend returns (P10a)" in {
+      val faults = Gen.frequency(4 -> PutFault.NoFault, 2 -> PutFault.LoseFirst, 2 -> PutFault.SdkRetry)
+      forAll(writeCases(keyStates, faults), Gen.oneOf(true, false), minSuccessful(60)) { (writeCase, loseDeletes) =>
+        val played = play(writeCase, loseDeletes = loseDeletes)
+        withClue(s"$writeCase, lose deletes $loseDeletes -> ${played.result}: ") {
+          expectClassified(writeCase, played)
+          played.retriedBySdk shouldBe writeCase.sequenceNrs
+            .zip(writeCase.rows)
+            .collect { case (seq, rowCase) if rowCase.fault == PutFault.SdkRetry => seq }
+            .toSet
+          if (loseDeletes && played.result.isFailure && writeCase.at(_ == KeyState.Empty).nonEmpty) {
+            withClue("the undo lost the response to a DeleteItem: ") {
+              played.lostDeleteResponses should be > 0
+            }
+          }
         }
       }
     }
