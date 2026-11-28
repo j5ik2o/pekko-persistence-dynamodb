@@ -24,7 +24,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.state.scaladsl.ScalaDurableS
 
 import java.util.Optional
 import java.util.concurrent.CompletionStage
-import scala.annotation.unused
+import scala.annotation.{ nowarn, unused }
 import scala.compat.java8.FutureConverters._
 import scala.concurrent.ExecutionContext
 
@@ -56,7 +56,10 @@ final class JavaDynamoDBDurableStateStore[A](
     underlying.deleteObject(persistenceId, revision)
   )
 
-  override def deleteObject(persistenceId: String): CompletionStage[Done] = toJava(
-    underlying.deleteObject(persistenceId)
-  )
+  override def deleteObject(persistenceId: String): CompletionStage[Done] = {
+    // The deprecated form that Pekko's javadsl.DurableStateUpdateStore requires; it forwards to the Scala
+    // form of the same name.
+    @nowarn("cat=deprecation") val deleted = underlying.deleteObject(persistenceId)
+    toJava(deleted)
+  }
 }
