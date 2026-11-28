@@ -494,30 +494,32 @@ final class JournalRowStore(
     * never hides the reason the write failed.
     */
   private def undoWrites(written: Vector[WriteEntry]): Source[Vector[Throwable], NotUsed] =
-    Source(written.filterNot(_.row.deleted))
+    Source(
+      written
+        .filterNot(_.row.deleted)
+        .flatMap(entry => entry.writeToken.map(token => entry -> token))
+    )
       .flatMapMerge(
         batchWriteLimit,
-        entry =>
-          run(Operation.Delete(schema.table, entry.key, Some(undoCondition(entry))), writeBackoffConfig)
+        { case (entry, token) =>
+          run(Operation.Delete(schema.table, entry.key, Some(undoCondition(token))), writeBackoffConfig)
             .map(_ => Option.empty[Throwable])
             .recover { case NonFatal(cause) => Some(cause) }
+        }
       )
       .fold(Vector.empty[Throwable]) { case (failures, failure) => failures ++ failure.toVector }
 
-  private def undoCondition(entry: WriteEntry): Condition =
-    entry.writeToken match {
-      case Some(token) =>
-        Condition.Compare(Operand.Column(schema.writeToken), CompareOp.Eq, Operand.Literal(DdbValue.Bin(token)))
-      case None =>
-        Condition.And(
-          Condition.And(samePersistenceId(entry.row.persistenceId), sameSequenceNr(entry.row.sequenceNumber)),
-          Condition.Compare(
-            Operand.Column(schema.message),
-            CompareOp.Eq,
-            Operand.Literal(DdbValue.Bin(entry.row.message.toVector))
-          )
-        )
-    }
+  /** The condition of one DeleteItem of the undo: the row still carries the mark of this write and is still the new
+    * event of this write (`deleted = false`). A soft delete that rewrote the row in place keeps the mark but sets
+    * `deleted = true`; that row is the deleted event, not the new event of this write, and the condition keeps it.
+    * Every row that reaches the undo carries a mark: `writeRows` marks every new event, and a rewrite by a soft delete,
+    * which carries no mark, is never undone.
+    */
+  private def undoCondition(token: Vector[Byte]): Condition =
+    Condition.And(
+      Condition.Compare(Operand.Column(schema.writeToken), CompareOp.Eq, Operand.Literal(DdbValue.Bin(token))),
+      Condition.Compare(Operand.Column(schema.deleted), CompareOp.Eq, Operand.Literal(DdbValue.Bool(false)))
+    )
 
   private def sameSequenceNr(sequenceNumber: SequenceNumber): Condition =
     Condition.Compare(
