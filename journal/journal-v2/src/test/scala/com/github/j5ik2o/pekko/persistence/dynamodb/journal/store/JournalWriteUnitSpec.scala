@@ -72,9 +72,17 @@ object JournalWriteUnitSpec extends DockerAssignedPort {
   /** The client timed the PutItem out before DynamoDB applied it; the request reaches DynamoDB later (F_late). */
   final class PutTimedOut(sequenceNr: Long) extends InjectedPutFailure(sequenceNr, "timed out on the client")
 
-  /** A DeleteItem of the undo that did not reach DynamoDB (F_undo). */
-  final class UndoNotApplied(val sequenceNr: Long)
-      extends RuntimeException(s"injected for the DeleteItem of sequence number $sequenceNr: not applied")
+  /** A failure of a DeleteItem of the undo of the row `sequenceNr` (F_undo). */
+  sealed abstract class InjectedUndoFailure(val sequenceNr: Long, detail: String)
+      extends RuntimeException(s"injected for the DeleteItem of sequence number $sequenceNr: $detail")
+
+  /** A DeleteItem of the undo that did not reach DynamoDB, returned as a failed `Source`. */
+  final class UndoNotApplied(sequenceNr: Long) extends InjectedUndoFailure(sequenceNr, "not applied")
+
+  /** A DeleteItem of the undo that the adapter threw from `run` itself, before it returned a `Source`, as an SDK client
+    * can before it returns its future (review of #1055).
+    */
+  final class UndoThrownByAdapter(sequenceNr: Long) extends InjectedUndoFailure(sequenceNr, "thrown from run")
 
   /** What the key of one row holds before the write. */
   sealed trait KeyState
@@ -97,8 +105,20 @@ object JournalWriteUnitSpec extends DockerAssignedPort {
     case object TimedOut extends PutFault
   }
 
-  /** One row: what its key holds, what happens to its PutItem, and whether every DeleteItem of it fails (F_undo). */
-  final case class RowCase(state: KeyState, put: PutFault, undoFails: Boolean)
+  /** What happens to every DeleteItem of the undo of one row (the set F_undo of the #1026 design). */
+  sealed trait UndoFault
+  object UndoFault {
+    case object NoFault extends UndoFault
+
+    /** The DeleteItem fails without reaching DynamoDB. */
+    case object Fails extends UndoFault
+
+    /** The adapter throws from `run` for the DeleteItem, before it returns a `Source`. */
+    case object Throws extends UndoFault
+  }
+
+  /** One row: what its key holds, what happens to its PutItem, and what happens to every DeleteItem of it (F_undo). */
+  final case class RowCase(state: KeyState, put: PutFault, undo: UndoFault)
 
   /** What a key holds, as the fields that a write must not change. */
   final case class Stored(persistenceId: String, sequenceNr: Long, deleted: Boolean, message: Vector[Byte])
@@ -194,7 +214,8 @@ final class JournalWriteUnitSpec
     *   - `appliedFailed`: every PutItem is applied, and its response is a failure, after `failAfter`;
     *   - `timedOut`: the PutItem fails at once and is applied when the test calls `landLate`;
     *   - `held`: the PutItem is applied and answered only when the test calls `release`;
-    *   - `undoFails`: every DeleteItem fails without reaching DynamoDB.
+    *   - `undoFails`: every DeleteItem fails without reaching DynamoDB;
+    *   - `undoThrows`: the adapter throws from `run` for every DeleteItem, before it returns a `Source`.
     */
   private final class FaultyAdapter(
       keyOfSeq: Long => RowKey,
@@ -203,6 +224,7 @@ final class JournalWriteUnitSpec
       timedOut: Set[Long] = Set.empty,
       held: Set[Long] = Set.empty,
       undoFails: Set[Long] = Set.empty,
+      undoThrows: Set[Long] = Set.empty,
       failAfter: FiniteDuration = 200.millis
   ) extends DdbClientAdapter {
     private implicit val ec: ExecutionContext = system.dispatcher
@@ -214,6 +236,7 @@ final class JournalWriteUnitSpec
     private val puts         = new ConcurrentLinkedQueue[AttributeMap]()
     private val releaseHeld  = Promise[Unit]()
     private val undoFailsOf  = undoFails.map(seq => keyOfSeq(seq) -> seq).toMap
+    private val undoThrowsOf = undoThrows.map(seq => keyOfSeq(seq) -> seq).toMap
 
     /** The requests that the adapter received and has not answered yet. */
     def pending: Int = inFlight.get()
@@ -242,7 +265,12 @@ final class JournalWriteUnitSpec
 
     override val capabilities: CapabilityProfile = direct.capabilities
 
-    override def run(operation: Operation): Source[OperationResult, NotUsed] =
+    override def run(operation: Operation): Source[OperationResult, NotUsed] = {
+      operation match {
+        case Operation.Delete(_, key, _) if undoThrowsOf.contains(key) =>
+          throw new UndoThrownByAdapter(undoThrowsOf(key))
+        case _ => ()
+      }
       Source
         .lazyFuture { () =>
           inFlight.incrementAndGet()
@@ -252,6 +280,7 @@ final class JournalWriteUnitSpec
           deliveredPut.incrementAndGet()
           failure
         }
+    }
 
     override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = direct.queryAll(query)
 
@@ -572,6 +601,40 @@ final class JournalWriteUnitSpec
       )
       readKey(id, 5L) shouldBe Some(storedOf(seeded))
     }
+
+    /** P8c with synchronous throws (review of #1055): the same call, but the adapter throws from `run` for the
+      * DeleteItem of 4 instead of returning a failed `Source`, and the DeleteItem of 2 fails as before. The throw is
+      * the failure of that one DeleteItem: the other DeleteItems are still sent and applied, only the rows of 2 and 4
+      * are left, and both failures of the undo are suppressed after the failures of the other rows (here none).
+      */
+    "leave only the rows whose DeleteItem failed or threw, and suppress both failures" in {
+      val id     = uniqueId("undo-partly-thrown")
+      val seeded = row(id, 5L, "another-write-5")
+      seed(id, 5L, seeded)
+      val rows      = (1L to 5L).map(seq => row(id, seq, s"this-write-$seq"))
+      val adapter   = new FaultyAdapter(keyOf(id, _), undoFails = Set(2L), undoThrows = Set(4L))
+      val completed = complete(adapter, rows)
+
+      expectAllAnswered(completed)
+      val failure = failureOf(completed)
+      failure match {
+        case duplicate: DuplicateJournalEventsException => duplicate.sequenceNrs shouldBe Seq(5L)
+        case other                                      => fail(s"expected DuplicateJournalEventsException, got $other")
+      }
+      failure.getSuppressed.toVector.map {
+        case undo: UndoNotApplied      => "failed" -> undo.sequenceNr
+        case undo: UndoThrownByAdapter => "thrown" -> undo.sequenceNr
+        case other                     => fail(s"unexpected suppressed failure $other")
+      }.toSet shouldBe Set("failed" -> 2L, "thrown" -> 4L)
+      failure.getSuppressed should have length 2
+      (1L to 4L).map(seq => seq -> readKey(id, seq)) shouldBe Vector(
+        1L -> None,
+        2L -> Some(storedOf(rows(1))),
+        3L -> None,
+        4L -> Some(storedOf(rows(3)))
+      )
+      readKey(id, 5L) shouldBe Some(storedOf(seeded))
+    }
   }
 
   "the write-token of a new event" should {
@@ -626,8 +689,12 @@ final class JournalWriteUnitSpec
     for {
       state <- keyStates
       put <- putFaults
-      undoFails <- Gen.frequency(2 -> false, 1 -> true)
-    } yield RowCase(state, put, undoFails)
+      undo <- Gen.frequency(
+        4 -> Gen.const(UndoFault.NoFault),
+        1 -> Gen.const(UndoFault.Fails),
+        1 -> Gen.const(UndoFault.Throws)
+      )
+    } yield RowCase(state, put, undo)
 
   private val callCases: Gen[(Long, Vector[RowCase])] =
     for {
@@ -650,7 +717,8 @@ final class JournalWriteUnitSpec
       *   - (ii) the call succeeds exactly when every row is `Written`, and then every row is in the table;
       *   - (iii) otherwise the failure is that of `settle` (S3): `DuplicateJournalEventsException` with the sequence
       *     numbers of the `SameEvent` rows, else the `KeyConflict` of the lowest refused row, else the failure of the
-      *     lowest `Failed` row with the others suppressed; each DeleteItem that failed is suppressed too;
+      *     lowest `Failed` row; in every case the suppressed failures are exactly the causes of the `Failed` rows less
+      *     the failure returned, and after them the failure of each DeleteItem that failed or threw from `run`;
       *   - (iv) after a failure, an empty key holds a row of the call only when its DeleteItem failed after the PutItem
       *     was applied (F_undo), or when its PutItem timed out and landed later (F_late); in P8 no row is left;
       *   - (v) J1 (iii): no request of the call is unanswered when it completes.
@@ -682,7 +750,8 @@ final class JournalWriteUnitSpec
           notApplied = withFault(PutFault.NotApplied),
           appliedFailed = withFault(PutFault.AppliedFailed),
           timedOut = withFault(PutFault.TimedOut),
-          undoFails = sequences.filter(seq => cases(seq).undoFails).toSet,
+          undoFails = sequences.filter(seq => cases(seq).undo == UndoFault.Fails).toSet,
+          undoThrows = sequences.filter(seq => cases(seq).undo == UndoFault.Throws).toSet,
           failAfter = 50.millis
         )
         val completed    = complete(adapter, rows)
@@ -710,27 +779,46 @@ final class JournalWriteUnitSpec
             sequences.foreach(seq => atEnd(seq) shouldBe Some(storedOf(written(seq))))
           } else {
             val failure = failureOf(completed)
-            if (sameEvent.nonEmpty) {
-              failure shouldBe a[DuplicateJournalEventsException]
-              failure.asInstanceOf[DuplicateJournalEventsException].sequenceNrs.toSet shouldBe sameEvent.toSet
-            } else if (otherIds.nonEmpty) {
-              failure shouldBe a[JournalRowStoreException.KeyConflict]
-              val conflict = failure.asInstanceOf[JournalRowStoreException.KeyConflict]
-              conflict.sequenceNr shouldBe otherIds.min
-              conflict.conflictingPersistenceId shouldBe Some(otherIdOf(otherIds.min))
-            } else {
-              failure shouldBe a[InjectedPutFailure]
-              failure.asInstanceOf[InjectedPutFailure].sequenceNr shouldBe failed.min
-              failure.getSuppressed.toSeq.collect { case put: InjectedPutFailure => put.sequenceNr }.toSet shouldBe
-              failed.filterNot(_ == failed.min).toSet
-            }
-            val undoFailed = sequences.filter(seq => cases(seq).undoFails && undoTried(seq)).toSet
-            withClue("(iii) the DeleteItems that failed, suppressed in the failure: ") {
-              failure.getSuppressed.toSeq.collect { case undo: UndoNotApplied => undo.sequenceNr }.toSet shouldBe
-              undoFailed
+            // The causes of the other rows that S3 suppresses: every `Failed` row (no row is `Unread` here, as no
+            // GetItem fails), less the failure returned.
+            val otherCauses: Set[Long] =
+              if (sameEvent.nonEmpty) {
+                failure shouldBe a[DuplicateJournalEventsException]
+                failure.asInstanceOf[DuplicateJournalEventsException].sequenceNrs.toSet shouldBe sameEvent.toSet
+                failed.toSet
+              } else if (otherIds.nonEmpty) {
+                failure shouldBe a[JournalRowStoreException.KeyConflict]
+                val conflict = failure.asInstanceOf[JournalRowStoreException.KeyConflict]
+                conflict.sequenceNr shouldBe otherIds.min
+                conflict.conflictingPersistenceId shouldBe Some(otherIdOf(otherIds.min))
+                failed.toSet
+              } else {
+                failure shouldBe a[InjectedPutFailure]
+                failure.asInstanceOf[InjectedPutFailure].sequenceNr shouldBe failed.min
+                failed.filterNot(_ == failed.min).toSet
+              }
+            val undoFailed =
+              sequences.filter(seq => cases(seq).undo != UndoFault.NoFault && undoTried(seq)).toSet
+            val suppressed = failure.getSuppressed.toVector
+            withClue(s"(iii) the suppressed failures $suppressed, exactly: ") {
+              suppressed.size shouldBe otherCauses.size + undoFailed.size
+              withClue("first the causes of the other rows: ") {
+                suppressed
+                  .take(otherCauses.size).map {
+                    case put: InjectedPutFailure => put.sequenceNr
+                    case other                   => fail(s"expected the failure of a PutItem, got $other")
+                  }.toSet shouldBe otherCauses
+              }
+              withClue("then the DeleteItems that failed or threw: ") {
+                suppressed
+                  .drop(otherCauses.size).map {
+                    case undo: InjectedUndoFailure => undo.sequenceNr
+                    case other                     => fail(s"expected the failure of a DeleteItem, got $other")
+                  }.toSet shouldBe undoFailed
+              }
             }
             sequences.filter(seq => cases(seq).state == KeyState.Empty).foreach { seq =>
-              val leftByUndo = cases(seq).undoFails && landed(seq)
+              val leftByUndo = cases(seq).undo != UndoFault.NoFault && landed(seq)
               val leftByLate = cases(seq).put == PutFault.TimedOut
               withClue(s"(iv) the key of $seq, empty before the call, when the call completed: ") {
                 atCompletion(seq) shouldBe (if (leftByUndo) Some(storedOf(written(seq))) else None)

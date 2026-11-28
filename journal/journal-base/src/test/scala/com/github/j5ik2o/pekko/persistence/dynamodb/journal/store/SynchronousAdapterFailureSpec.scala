@@ -114,6 +114,13 @@ final class SynchronousAdapterFailureSpec extends AnyFreeSpec with Matchers with
     new InMemoryDdbAdapter(Map(schema.table -> Vector(schema.partitionKey, schema.sortKey)))
 
   private def storeOver(adapter: DdbClientAdapter, backoff: BackoffConfig): JournalRowStore =
+    storeOver(adapter, readBackoff = backoff, writeBackoff = backoff)
+
+  private def storeOver(
+      adapter: DdbClientAdapter,
+      readBackoff: BackoffConfig,
+      writeBackoff: BackoffConfig
+  ): JournalRowStore =
     new JournalRowStore(
       schema = schema,
       partitionKeyResolver = sharedPartitionKey,
@@ -122,8 +129,8 @@ final class SynchronousAdapterFailureSpec extends AnyFreeSpec with Matchers with
       queryBatchSize = 2,
       consistentRead = false,
       batchWriteLimit = 25,
-      readBackoffConfig = backoff,
-      writeBackoffConfig = backoff,
+      readBackoffConfig = readBackoff,
+      writeBackoffConfig = writeBackoff,
       headConfig = None
     )
 
@@ -251,6 +258,59 @@ final class SynchronousAdapterFailureSpec extends AnyFreeSpec with Matchers with
           deletedSequenceNrs(adapter) shouldBe Set(1L, 2L, 3L)
         }
         withClue("the row whose DeleteItem did not throw is undone: ")(stored(table, 2L) shouldBe None)
+      }
+    }
+  }
+
+  /** The GetItem that classifies a refused row is a read, so `read-backoff` decides whether it is sent again, whatever
+    * `write-backoff` is. The adapter throws from `run` on every attempt; with `read-backoff` enabled the read is sent
+    * `1 + max-restarts` times and then counts as a key that could not be read, and with it disabled it is sent once.
+    */
+  for {
+    (readName, readBackoff) <- backoffs
+    (writeName, writeBackoff) <- backoffs
+  } {
+    s"with the read backoff $readName and the write backoff $writeName" - {
+
+      "a GetItem of a refused row that throws from run is sent as the read backoff allows, and the write is undone" in {
+        val table = newTable()
+        Await.result(
+          storeOver(table, disabledBackoff).write(Seq(row(idB, 2L, "b2"))).runWith(Sink.ignore),
+          10.seconds
+        )
+        val adapter = new ThrowingAdapter(
+          table,
+          throwOn = {
+            case get: Operation.Get if get.key == keyOf(2L) => Some(new ThrownByAdapter("GetItem", 2L))
+            case _                                          => None
+          }
+        )
+
+        val failure = failureOf(storeOver(adapter, readBackoff, writeBackoff), Seq(1L, 2L, 3L))
+
+        failure match {
+          case conflict: JournalRowStoreException.KeyConflict =>
+            conflict.sequenceNr shouldBe 2L
+            conflict.conflictingPersistenceId shouldBe None
+          case other => fail(s"expected the KeyConflict of 2, got $other")
+        }
+        withClue("the throw of the GetItem is the only suppressed failure: ") {
+          failure.getSuppressed.toSeq.map {
+            case thrown: ThrownByAdapter => thrown.request -> thrown.sequenceNr
+            case other                   => fail(s"unexpected suppressed failure $other")
+          } shouldBe Seq("GetItem" -> 2L)
+        }
+        val reads = adapter.operations.count {
+          case get: Operation.Get => get.key == keyOf(2L)
+          case _                  => false
+        }
+        withClue("the GetItems of the refused key, as many as the read backoff allows: ") {
+          reads shouldBe (if (readBackoff.enabled) 1 + readBackoff.maxRestarts else 1)
+        }
+        withClue("the write undid the rows it put: ")(deletedSequenceNrs(adapter) should contain allOf (1L, 3L))
+        stored(table, 1L) shouldBe None
+        stored(table, 3L) shouldBe None
+        withClue("the row of the other id is kept: ")(idAt(table, 2L) shouldBe Some(idB.asString))
       }
     }
   }

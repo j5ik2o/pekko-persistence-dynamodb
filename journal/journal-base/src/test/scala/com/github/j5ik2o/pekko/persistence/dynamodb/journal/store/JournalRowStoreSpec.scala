@@ -1328,6 +1328,153 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
     withClue("the soft deleted event is kept: ") {
       storedAt(table, "k-account-1", 1L).flatMap(_.get(schema.deleted)) shouldBe Some(DdbValue.Bool(true))
     }
+    withClue("the replay does not return the soft deleted event: ") {
+      run(store.read(accountX, None, SequenceNumber(10), None, Some(false))) shouldBe empty
+    }
+    withClue("the highest sequence number counts it, so the next write starts above it: ") {
+      run(store.highestSequenceNr(accountX, None, None)) shouldBe Vector(Some(1L))
+    }
+  }
+
+  /** What happened in a call A that put rows 1 and 2 of `id` while another call acted on row 1 between the PutItem of 1
+    * and the failure of the PutItem of 2: the failure of A, the item of every PutItem that A sent, the row under the
+    * key of 1 just after the other call, and the keys of the DeleteItems of the undo of A.
+    */
+  private final case class Interleaved(
+      failure: Throwable,
+      puts: Vector[AttributeMap],
+      afterOther: Option[AttributeMap],
+      deleteKeys: Vector[AttributeMap]
+  ) {
+    def tokenOf(sequenceNr: Long): Option[DdbValue] =
+      puts
+        .find(_.get(schema.sequenceNr).contains(DdbValue.Num(BigDecimal(sequenceNr)))).flatMap(_.get(schema.writeToken))
+
+    def undidKey(partitionKey: String, sequenceNr: Long): Boolean =
+      deleteKeys.exists(key =>
+        key.get(schema.partitionKey).contains(DdbValue.Str(partitionKey)) &&
+        key.get(schema.sortKey).contains(DdbValue.Str("%019d".format(sequenceNr)))
+      )
+  }
+
+  /** Runs call A over `table` for rows 1 and 2 of `id` under the current key `partitionKey`. The PutItem of 1 is
+    * applied at once; when the PutItem of 2 is sent, `other` runs to its end on `table`, and then the PutItem of 2
+    * fails without reaching the table, so A undoes what it put.
+    */
+  private def interleaved(
+      table: InMemoryDdbAdapter,
+      id: PersistenceId,
+      partitionKey: String,
+      other: () => Source[Any, NotUsed]
+  ): Interleaved = {
+    val afterOther = new java.util.concurrent.atomic.AtomicReference[Option[AttributeMap]](None)
+    val putItems   = new java.util.concurrent.ConcurrentLinkedQueue[AttributeMap]()
+    val deleteKeys = new java.util.concurrent.ConcurrentLinkedQueue[AttributeMap]()
+    val adapter = new DdbClientAdapter {
+      override val capabilities: CapabilityProfile = table.capabilities
+      override def run(operation: Operation): Source[OperationResult, NotUsed] = operation match {
+        case put: Operation.Put if put.item.get(schema.sequenceNr).contains(DdbValue.Num(BigDecimal(2L))) =>
+          putItems.add(put.item)
+          other()
+            .fold(())((_, _) => ())
+            .flatMapConcat { _ =>
+              afterOther.set(storedAt(table, partitionKey, 1L))
+              Source.failed[OperationResult](new IllegalStateException("injected: the PutItem of 2 was not applied"))
+            }
+        case put: Operation.Put =>
+          putItems.add(put.item)
+          table.run(put)
+        case delete: Operation.Delete =>
+          deleteKeys.add(delete.key.values)
+          table.run(delete)
+        case op => table.run(op)
+      }
+      override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = table.queryAll(query)
+      override def close(): Unit                                                   = ()
+    }
+    val (_, store) = legacyStores(adapter)
+    val failure = Await.result(
+      store
+        .write(
+          Seq(JournalTestSupport.row(id, 1L, s"${id.asString}-1"), JournalTestSupport.row(id, 2L, s"${id.asString}-2"))
+        )
+        .runWith(Sink.ignore)
+        .failed,
+      30.seconds
+    )
+    Interleaved(
+      failure,
+      putItems.toArray(Array.empty[AttributeMap]).toVector,
+      afterOther.get,
+      deleteKeys.toArray(Array.empty[AttributeMap]).toVector
+    )
+  }
+
+  /** P9s of the #1026 design (review of #1055), the PutItem path: `member-1` has no 1.3.0 key, so a soft delete of its
+    * event at 1 between the PutItem of 1 and the failure of call A rewrites the row with a PutItem, which carries no
+    * write-token. The undo of A must not delete the soft deleted event: it is kept, the replay does not return it, and
+    * the highest sequence number counts it.
+    */
+  "the undo of a failed write keeps its new event that a soft delete through the PutItem path rewrote" in {
+    val table           = new InMemoryDdbAdapter(Map(schema.table -> Vector(schema.partitionKey, schema.sortKey)))
+    val (_, softDelete) = legacyStores(table)
+    val member          = PersistenceId("member-1")
+    val call = interleaved(
+      table,
+      member,
+      "k-member-1",
+      () => softDelete.write(Seq(JournalTestSupport.row(member, 1L, "member-1-1", deleted = true)))
+    )
+
+    call.failure.getMessage should include("the PutItem of 2")
+    withClue("the premise: call A put 1 with its write-token: ")(call.tokenOf(1L) should not be empty)
+    withClue("the premise: the soft delete rewrote the row with a PutItem, without the write-token of A: ") {
+      call.afterOther.flatMap(_.get(schema.deleted)) shouldBe Some(DdbValue.Bool(true))
+      call.afterOther.flatMap(_.get(schema.writeToken)) shouldBe None
+    }
+    withClue("the premise: the undo of A sent a DeleteItem for the key of 1: ")(
+      call.undidKey("k-member-1", 1L) shouldBe true
+    )
+    withClue("the soft deleted event is kept: ") {
+      storedAt(table, "k-member-1", 1L).flatMap(_.get(schema.deleted)) shouldBe Some(DdbValue.Bool(true))
+    }
+    withClue("the replay does not return the soft deleted event: ") {
+      run(softDelete.read(member, None, SequenceNumber(10), None, Some(false))) shouldBe empty
+    }
+    withClue("the highest sequence number counts it, so the next write starts above it: ") {
+      run(softDelete.highestSequenceNr(member, None, None)) shouldBe Vector(Some(1L))
+    }
+  }
+
+  /** P9u of the #1026 design (review of #1055), a record and not a guard: an `update` of the event at 1 between the
+    * PutItem of 1 and the failure of call A rewrites the row in place, keeping the write-token of A and `deleted =
+    * false`. The undo of A therefore deletes the updated row. The design accepts this as the same case as F_window: A
+    * reports a failure, so its event was never stored, and the update was an update of an event that is not kept.
+    */
+  "the undo of a failed write deletes its new event that an update rewrote before the undo (recorded, accepted)" in {
+    val table      = new InMemoryDdbAdapter(Map(schema.table -> Vector(schema.partitionKey, schema.sortKey)))
+    val (_, other) = legacyStores(table)
+    val member     = PersistenceId("member-2")
+    val call = interleaved(
+      table,
+      member,
+      "k-member-2",
+      () => other.update(JournalTestSupport.row(member, 1L, "member-2-1-updated"))
+    )
+
+    call.failure.getMessage should include("the PutItem of 2")
+    withClue("the premise: call A put 1 with its write-token: ")(call.tokenOf(1L) should not be empty)
+    withClue("the premise: the update rewrote the row in place, keeping the write-token of A and deleted = false: ") {
+      call.afterOther.flatMap(_.get(schema.message)) shouldBe Some(
+        DdbValue.Bin(JournalTestSupport.row(member, 1L, "member-2-1-updated").message.toVector)
+      )
+      call.afterOther.flatMap(_.get(schema.writeToken)) shouldBe call.tokenOf(1L)
+      call.afterOther.flatMap(_.get(schema.deleted)) shouldBe Some(DdbValue.Bool(false))
+    }
+    withClue("the premise: the undo of A sent a DeleteItem for the key of 1: ")(
+      call.undidKey("k-member-2", 1L) shouldBe true
+    )
+    withClue("the undo of A deleted the updated row: ")(storedAt(table, "k-member-2", 1L) shouldBe None)
   }
 
   "an update with head mode checks the size of the row with the key that the row is stored under" in {

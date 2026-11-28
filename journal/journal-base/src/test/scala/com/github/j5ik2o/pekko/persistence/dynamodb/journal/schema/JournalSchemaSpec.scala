@@ -130,4 +130,50 @@ final class JournalSchemaSpec extends AnyFreeSpec with Matchers {
     AttributeName(configuredName)
     schemaOf("").writeToken shouldBe JournalSchema.defaultWriteToken
   }
+
+  "a columns config that keeps an existing column named as the default write-token column builds the schema" - {
+    for (key <- otherColumnKeys) {
+      s"when the write-token column is set to another name, with $key named as the default" in {
+        val name = JournalColumnsDefConfig.defaultWriteTokenColumnName
+        val schema = schemaOf(s"""$key = "$name"
+                                 |${JournalColumnsDefConfig.writeTokenColumnNameKey} = "$configuredName"""".stripMargin)
+        schema.writeToken shouldBe AttributeName(configuredName)
+        withClue(s"the column of $key keeps the name it was set to: ") {
+          columnOf(schema, key) shouldBe AttributeName(name)
+        }
+      }
+    }
+  }
+
+  "the names of the columns are compared with the case distinguished, as DynamoDB compares attribute names" - {
+    for (key <- otherColumnKeys) {
+      s"so $key named as the default write-token column in other case shares no name with it" in {
+        val name   = JournalColumnsDefConfig.defaultWriteTokenColumnName.split('-').map(_.capitalize).mkString("-")
+        val schema = schemaOf(s"""$key = "$name"""")
+        schema.writeToken shouldBe JournalSchema.defaultWriteToken
+        columnOf(schema, key) shouldBe AttributeName(name)
+      }
+    }
+  }
+
+  "a columns config whose write-token column has an empty name is refused when the schema is built" in {
+    val failure = refusal(JournalColumnsDefConfig.writeTokenColumnNameKey + " = \"\"")
+    val message = Option(failure.getMessage).getOrElse("")
+    withClue(s"the message <$message> names the key of the write-token column: ") {
+      message should include(JournalColumnsDefConfig.writeTokenColumnNameKey)
+    }
+  }
+
+  /** The column of the schema that the config key `key` names. */
+  private def columnOf(schema: JournalSchema, key: String): AttributeName = key match {
+    case JournalColumnsDefConfig.partitionKeyColumnNameKey  => schema.partitionKey
+    case JournalColumnsDefConfig.sortKeyColumnNameKey       => schema.sortKey
+    case JournalColumnsDefConfig.persistenceIdColumnNameKey => schema.persistenceId
+    case JournalColumnsDefConfig.sequenceNrColumnNameKey    => schema.sequenceNr
+    case JournalColumnsDefConfig.deletedColumnNameKey       => schema.deleted
+    case JournalColumnsDefConfig.messageColumnNameKey       => schema.message
+    case JournalColumnsDefConfig.orderingColumnNameKey      => schema.ordering
+    case JournalColumnsDefConfig.tagsColumnNameKey          => schema.tags
+    case other                                              => fail(s"no column for the key $other")
+  }
 }

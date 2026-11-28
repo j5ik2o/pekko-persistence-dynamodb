@@ -47,6 +47,10 @@ object SuppressedWriteCausesSpec {
   /** The GetItem that classifies the refused row `sequenceNr` failed. */
   final class ReadNotAnswered(val sequenceNr: Long)
       extends RuntimeException(s"injected: the GetItem of sequence number $sequenceNr failed")
+
+  /** The DeleteItem of the undo of the row `sequenceNr` failed without reaching the table. */
+  final class UndoNotApplied(val sequenceNr: Long)
+      extends RuntimeException(s"injected: the DeleteItem of sequence number $sequenceNr was not applied")
 }
 
 /** Review of #1055: when a write fails with `DuplicateJournalEventsException` or with a `KeyConflict`, which rank above
@@ -75,9 +79,15 @@ final class SuppressedWriteCausesSpec extends AnyFreeSpec with Matchers with Bef
       PartitionKey("shared")
   }
 
-  /** Fails the PutItem of each sequence number in `putFails` and the GetItem of each one in `readFails`. */
-  private final class FailingAdapter(delegate: InMemoryDdbAdapter, putFails: Set[Long], readFails: Set[Long])
-      extends DdbClientAdapter {
+  /** Fails the PutItem of each sequence number in `putFails`, the GetItem of each one in `readFails`, and the
+    * DeleteItem of each one in `deleteFails`.
+    */
+  private final class FailingAdapter(
+      delegate: InMemoryDdbAdapter,
+      putFails: Set[Long],
+      readFails: Set[Long],
+      deleteFails: Set[Long] = Set.empty
+  ) extends DdbClientAdapter {
     override val capabilities: CapabilityProfile = delegate.capabilities
 
     override def run(operation: Operation): Source[OperationResult, NotUsed] = operation match {
@@ -90,6 +100,11 @@ final class SuppressedWriteCausesSpec extends AnyFreeSpec with Matchers with Bef
         readFails.find(seq => keyOf(seq) == get.key) match {
           case Some(seq) => Source.failed(new ReadNotAnswered(seq))
           case None      => delegate.run(get)
+        }
+      case delete: Operation.Delete =>
+        deleteFails.find(seq => keyOf(seq) == delete.key) match {
+          case Some(seq) => Source.failed(new UndoNotApplied(seq))
+          case None      => delegate.run(delete)
         }
       case other => delegate.run(other)
     }
@@ -119,15 +134,23 @@ final class SuppressedWriteCausesSpec extends AnyFreeSpec with Matchers with Bef
       .toOption
       .get
 
-  /** Seeds the rows, then writes rows 1 and 2 of `account-a` through an adapter that fails as told. */
-  private def failureOf(seeded: Seq[(PersistenceId, Long)], putFails: Set[Long], readFails: Set[Long]): Throwable = {
+  /** Seeds the rows, then writes the rows `sequenceNrs` (1 and 2 unless told) of `account-a` through an adapter that
+    * fails as told.
+    */
+  private def failureOf(
+      seeded: Seq[(PersistenceId, Long)],
+      putFails: Set[Long],
+      readFails: Set[Long],
+      deleteFails: Set[Long] = Set.empty,
+      sequenceNrs: Seq[Long] = Seq(1L, 2L)
+  ): Throwable = {
     val table = new InMemoryDdbAdapter(Map(schema.table -> Vector(schema.partitionKey, schema.sortKey)))
     seeded.foreach { case (id, seq) =>
       Await.result(storeOver(table).write(Seq(row(id, seq, s"another-write-$seq"))).runWith(Sink.ignore), 10.seconds)
     }
     Await.result(
-      storeOver(new FailingAdapter(table, putFails, readFails))
-        .write(Seq(row(idA, 1L, "a1"), row(idA, 2L, "a2")))
+      storeOver(new FailingAdapter(table, putFails, readFails, deleteFails))
+        .write(sequenceNrs.map(seq => row(idA, seq, s"a$seq")))
         .runWith(Sink.ignore)
         .failed,
       10.seconds
@@ -183,6 +206,138 @@ final class SuppressedWriteCausesSpec extends AnyFreeSpec with Matchers with Bef
         case other => fail(s"expected the KeyConflict of 1, got $other")
       }
       suppressedReadFailures(failure) shouldBe Set(2L)
+    }
+  }
+
+  // --- exactly the failures of the other rows (S3 of the design, review of #1055) ----------------------------------
+
+  /** One suppressed failure, by what failed and for which row. */
+  private def described(failure: Throwable): (String, Long) = failure match {
+    case put: PutNotApplied    => "PutItem"    -> put.sequenceNr
+    case read: ReadNotAnswered => "GetItem"    -> read.sequenceNr
+    case undo: UndoNotApplied  => "DeleteItem" -> undo.sequenceNr
+    case other                 => fail(s"unexpected suppressed failure $other")
+  }
+
+  /** The suppressed failures are exactly `causes`, in any order, each once, and then exactly `undoFailures`: the set E
+    * of S3 (the cause of every `Failed` row and the failed read of every `Unread` row, less the failure returned), and
+    * after it the failures of the undo.
+    */
+  private def expectSuppressedExactly(
+      failure: Throwable,
+      causes: Set[(String, Long)],
+      undoFailures: Set[(String, Long)] = Set.empty
+  ): Unit = {
+    val suppressed = failure.getSuppressed.toVector.map(described)
+    withClue(s"the suppressed failures $suppressed: ") {
+      suppressed.size shouldBe causes.size + undoFailures.size
+      suppressed.take(causes.size).toSet shouldBe causes
+      suppressed.drop(causes.size).toSet shouldBe undoFailures
+    }
+  }
+
+  "a write that fails with DuplicateJournalEventsException suppresses exactly" - {
+
+    "the cause of every Failed row and the failed read of every Unread row, and nothing else" in {
+      val failure = failureOf(
+        seeded = Seq(idA -> 1L, idB -> 2L, idB -> 3L),
+        putFails = Set(4L, 5L),
+        readFails = Set(2L),
+        sequenceNrs = 1L to 6L
+      )
+      failure match {
+        case duplicate: DuplicateJournalEventsException => duplicate.sequenceNrs shouldBe Seq(1L)
+        case other                                      => fail(s"expected DuplicateJournalEventsException, got $other")
+      }
+      // The row of another id under 3 is a KeyConflict that ranks below the duplicate; it adds no failure of its own.
+      expectSuppressedExactly(failure, Set("GetItem" -> 2L, "PutItem" -> 4L, "PutItem" -> 5L))
+    }
+
+    "the failures of the other rows first, and then the failures of the undo" in {
+      val failure = failureOf(
+        seeded = Seq(idA -> 1L),
+        putFails = Set(2L),
+        readFails = Set.empty,
+        deleteFails = Set(3L, 4L),
+        sequenceNrs = 1L to 4L
+      )
+      failure shouldBe a[DuplicateJournalEventsException]
+      expectSuppressedExactly(failure, Set("PutItem" -> 2L), undoFailures = Set("DeleteItem" -> 3L, "DeleteItem" -> 4L))
+    }
+  }
+
+  "a write that fails with the KeyConflict of its lowest refused row suppresses exactly" - {
+
+    "the cause of every Failed row and the failed read of every Unread row, and nothing else" in {
+      val failure = failureOf(
+        seeded = Seq(idB -> 1L, idB -> 2L, idB -> 3L),
+        putFails = Set(4L),
+        readFails = Set(3L),
+        sequenceNrs = 1L to 5L
+      )
+      failure match {
+        case conflict: JournalRowStoreException.KeyConflict =>
+          conflict.sequenceNr shouldBe 1L
+          conflict.conflictingPersistenceId shouldBe Some(idB.asString)
+        case other => fail(s"expected the KeyConflict of 1, got $other")
+      }
+      // The row of another id under 2 is a KeyConflict too; it adds no failure of its own.
+      expectSuppressedExactly(failure, Set("GetItem" -> 3L, "PutItem" -> 4L))
+    }
+
+    "the failed read of the returned row itself when that row is Unread" in {
+      val failure = failureOf(
+        seeded = Seq(idB -> 1L, idB -> 2L),
+        putFails = Set(3L),
+        readFails = Set(1L, 2L),
+        sequenceNrs = 1L to 4L
+      )
+      failure match {
+        case conflict: JournalRowStoreException.KeyConflict =>
+          conflict.sequenceNr shouldBe 1L
+          conflict.conflictingPersistenceId shouldBe None
+        case other => fail(s"expected the KeyConflict of 1, got $other")
+      }
+      expectSuppressedExactly(failure, Set("GetItem" -> 1L, "GetItem" -> 2L, "PutItem" -> 3L))
+    }
+
+    "nothing when every other refused row is a row of another id and no row failed" in {
+      val failure = failureOf(seeded = Seq(idB -> 1L, idB -> 2L), putFails = Set.empty, readFails = Set.empty)
+      failure match {
+        case conflict: JournalRowStoreException.KeyConflict => conflict.sequenceNr shouldBe 1L
+        case other                                          => fail(s"expected the KeyConflict of 1, got $other")
+      }
+      expectSuppressedExactly(failure, Set.empty)
+    }
+
+    "the failures of the other rows first, and then the failures of the undo" in {
+      val failure = failureOf(
+        seeded = Seq(idB -> 1L),
+        putFails = Set.empty,
+        readFails = Set.empty,
+        deleteFails = Set(3L),
+        sequenceNrs = 1L to 3L
+      )
+      failure shouldBe a[JournalRowStoreException.KeyConflict]
+      expectSuppressedExactly(failure, Set.empty, undoFailures = Set("DeleteItem" -> 3L))
+    }
+  }
+
+  "a write that fails with the cause of its lowest Failed row suppresses exactly" - {
+
+    "the causes of the other Failed rows, and then the failures of the undo" in {
+      val failure = failureOf(
+        seeded = Seq.empty,
+        putFails = Set(2L, 3L, 5L),
+        readFails = Set.empty,
+        deleteFails = Set(4L),
+        sequenceNrs = 1L to 5L
+      )
+      failure match {
+        case put: PutNotApplied => put.sequenceNr shouldBe 2L
+        case other              => fail(s"expected the failure of the PutItem of 2, got $other")
+      }
+      expectSuppressedExactly(failure, Set("PutItem" -> 3L, "PutItem" -> 5L), undoFailures = Set("DeleteItem" -> 4L))
     }
   }
 }
