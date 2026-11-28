@@ -47,6 +47,7 @@ import org.scalatestplus.scalacheck.ScalaCheckDrivenPropertyChecks
 import software.amazon.awssdk.auth.credentials.{ AwsBasicCredentials, StaticCredentialsProvider }
 import software.amazon.awssdk.regions.Region
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient
+import software.amazon.awssdk.services.dynamodb.model.{ AttributeValue, DeleteItemRequest, ScanRequest }
 
 import java.net.URI
 import java.nio.charset.StandardCharsets
@@ -381,6 +382,23 @@ final class RejectedJournalRowSpec
   private def write(store: JournalRowStore, rows: Seq[JournalRow]): Try[Long] =
     Try(Await.result(store.write(rows).runWith(Sink.last), timeout))
 
+  /** Empties the journal table. With the default keys every `rejected-pbt-N` id has the sort key `pbt-<sequence
+    * number>` and one of the 1,024 partition keys, so a row that an earlier case of a property seeded or wrote can sit
+    * under a key that a later case expects empty, and the later write is refused by it as by a row of another id.
+    */
+  private def clearJournal(): Unit = {
+    val table    = schema.table.value
+    val keyNames = Seq(schema.partitionKey.value, schema.sortKey.value)
+    val keys     = Vector.newBuilder[java.util.Map[String, AttributeValue]]
+    v2Client.scanPaginator(ScanRequest.builder().tableName(table).consistentRead(true).build()).items().forEach {
+      item =>
+        val key = new java.util.HashMap[String, AttributeValue]()
+        keyNames.foreach(name => key.put(name, item.get(name)))
+        keys += key
+    }
+    keys.result().foreach(key => v2Client.deleteItem(DeleteItemRequest.builder().tableName(table).key(key).build()))
+  }
+
   private def play(
       writeCase: WriteCase,
       unreadable: Set[Long] = Set.empty,
@@ -388,6 +406,7 @@ final class RejectedJournalRowSpec
       loseDeletes: Boolean = false,
       writeBackoffEnabled: Boolean = true
   ): Played = {
+    clearJournal()
     val pid       = uniqueId("pbt")
     val ordering  = System.currentTimeMillis()
     val sequences = writeCase.sequenceNrs
