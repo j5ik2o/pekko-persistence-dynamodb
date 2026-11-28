@@ -99,7 +99,7 @@ final case class JournalSchema(
       tags,
       writeToken
     )
-    names.foldLeft(1) { (result, name) => 31 * result + (if (name == null) 0 else name.hashCode) }
+    names.foldLeft(1) { (result, name) => 31 * result + name.## }
   }
 }
 
