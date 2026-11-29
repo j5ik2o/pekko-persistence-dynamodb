@@ -866,9 +866,52 @@ jobs:
             esac
           fi
           exit 0
+  aislop:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.changes.outputs.checkout_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: needs.changes.outputs.bundle != ''
+        with:
+          name: ${{ needs.changes.outputs.bundle }}
+          path: ${{ runner.temp }}/pr-test-merge
+      # Every job checks the commit and parents that the changes job verified.
+      - name: Check out the verified test merge
+        if: github.event_name == 'pull_request'
+        env:
+          TEST_MERGE: ${{ needs.changes.outputs.test_merge }}
+          BUNDLE: ${{ needs.changes.outputs.bundle }}
+        run: |
+          if [[ -n "$BUNDLE" ]]; then
+            git fetch --quiet --no-tags "$RUNNER_TEMP/pr-test-merge/pr-test-merge.bundle" refs/pr-ci/merge
+            git checkout --quiet --detach FETCH_HEAD
+          fi
+          # A shallow checkout hides parents from %P; the commit object keeps them.
+          actual="$(git rev-parse HEAD)$(git cat-file commit HEAD | awk '!NF { exit } $1 == "parent" { printf " %s", $2 }')"
+          echo "Checked out test merge (SHA, base, head): $actual"
+          if [[ -z "$TEST_MERGE" || "$actual" != "$TEST_MERGE" ]]; then
+            echo "::error::Expected test merge ${TEST_MERGE:-missing}"
+            exit 1
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: npm ci
+        run: npm ci --no-audit --no-fund --fetch-retries=3 --fetch-retry-mintimeout=10000 --fetch-retry-maxtimeout=60000
+      - name: Check aislop
+        run: npm run check:aislop
   required:
     name: ${{ github.base_ref == 'main' && 'PR CI Required' || 'CI Summary (other refs)' }}
-    needs: [changes, lint, mima, test, tools, quint]
+    needs: [changes, lint, mima, test, tools, quint, aislop]
     if: always() && github.base_ref == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -884,6 +927,7 @@ jobs:
       TOOLS_RESULT: ${{ needs.tools.result }}
       RUN_QUINT: ${{ needs.changes.outputs.quint }}
       QUINT_RESULT: ${{ needs.quint.result }}
+      AISLOP_RESULT: ${{ needs.aislop.result }}
     steps:
       - name: Verify required results
         shell: bash
@@ -899,6 +943,11 @@ jobs:
             true:success|false:skipped) ;;
             *) echo '::error::The quint job did not complete as expected.'; exit 1 ;;
           esac
+
+          if [[ "$AISLOP_RESULT" != success ]]; then
+            echo '::error::The aislop job did not complete as expected.'
+            exit 1
+          fi
 
           # A matrix has one needs.result. Verify each named job in this run,
           # including results retained from earlier attempts when rerunning failed jobs.
@@ -919,7 +968,8 @@ jobs:
               all(["2.12", "2.13", "3.6"][]; passed("mima (\(.))"; "sbt mimaReportBinaryIssues"))
             else true end) and
             (if $tools == "true" then passed("tools / tools-tests"; "Check the test counts") else true end) and
-            (if $quint == "true" then passed("quint"; "Check the Quint specs") else true end)'
+            (if $quint == "true" then passed("quint"; "Check the Quint specs") else true end) and
+            passed("aislop"; "Check aislop")'
           # needs.* already reported every job as passed, but the jobs API can show
           # a job that has just finished as still running, so read it a few times.
           # A read counts only when gh succeeds and jq prints true: jq 1.6 exits 0
