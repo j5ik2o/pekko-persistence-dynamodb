@@ -43,6 +43,7 @@ jobs:
       scala: ${{ steps.select.outputs.scala }}
       tools: ${{ steps.select.outputs.tools }}
       quint: ${{ steps.select.outputs.quint }}
+      quint_seed: ${{ steps.select.outputs.quint_seed }}
       quint_code_files: ${{ steps.select.outputs.quint_code_files }}
     steps:
       - name: Checkout the event merge commit
@@ -88,12 +89,14 @@ jobs:
           scala=true
           tools=false
           quint=true
+          quint_seed=true
           # The code that specs/ describes (docs/design/key-migration.md, section 8.3).
           quint_code=()
           specs_changed=false
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             scala=false
             quint=false
+            quint_seed=false
             paths=$(mktemp)
             git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" -- > "$paths"
             while IFS= read -r -d '' path; do
@@ -103,7 +106,10 @@ jobs:
                   scala=true ;;
               esac
               case "$path" in
-                tools/*|.github/workflows/tools-tests.yml|.github/scripts/*) tools=true ;;
+                tools/*|.github/workflows/tools-tests.yml|.github/workflows/ci.yml|.github/workflows/quint-scheduled.yml|.github/scripts/*) tools=true ;;
+              esac
+              case "$path" in
+                specs/*|tools/quint-check-specs.sh|tools/quint-scheduled-steps.sh|package.json|package-lock.json|.github/workflows/ci.yml) quint_seed=true ;;
               esac
               case "$path" in
                 specs/*) quint=true; specs_changed=true ;;
@@ -125,7 +131,7 @@ jobs:
               esac
             done < "$paths"
           fi
-          printf 'scala=%s\ntools=%s\nquint=%s\n' "$scala" "$tools" "$quint" | tee -a "$GITHUB_OUTPUT"
+          printf 'scala=%s\ntools=%s\nquint=%s\nquint_seed=%s\n' "$scala" "$tools" "$quint" "$quint_seed" | tee -a "$GITHUB_OUTPUT"
           # The quint job points out code that the specs describe when specs/ did not change.
           if [[ ${#quint_code[@]} -gt 0 && "$specs_changed" == false ]]; then
             delimiter="QUINT_CODE_FILES_$(openssl rand -hex 16)"
@@ -506,7 +512,9 @@ jobs:
       # evaluator/<version> with gh release download, and add the sha256 of the
       # archive and of the extracted quint_evaluator below; then run
       # tools/quint-check-specs.sh and update the counts in ci-runs.txt, because a
-      # new evaluator can draw other random choices from the same seed.
+      # new evaluator can draw other random choices from the same seed. When a
+      # digest below changes, change the copies in the quint_seed job and in
+      # quint-scheduled.yml as well.
       - name: Rust evaluator version
         id: evaluator
         run: |
@@ -578,6 +586,286 @@ jobs:
           echo "$EXECUTABLE_SHA256  $DIR/quint_evaluator" | sha256sum -c -
       - name: Check the Quint specs
         run: bash tools/quint-check-specs.sh
+  quint_seed:
+    name: quint-seed
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      QUINT_SEED: '0x1038'
+      QUINT_SAMPLES_FACTOR: '1'
+      QUINT_SEED_ENFORCE: 'false'
+    steps:
+      - name: Validate the quint-seed selection
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          QUINT_SEED_SELECTED: ${{ needs.changes.outputs.quint_seed }}
+          CHECKOUT_REF: ${{ needs.changes.outputs.checkout_ref }}
+          TEST_MERGE: ${{ needs.changes.outputs.test_merge }}
+        run: |
+          sha='[0-9a-f]{40}'
+          if [[ "$CHANGES_RESULT" != success ]]; then
+            echo '::error::The changes job did not succeed.'
+            exit 1
+          fi
+          if [[ "$QUINT_SEED_SELECTED" != true && "$QUINT_SEED_SELECTED" != false ]]; then
+            echo '::error::The quint_seed output of the changes job is neither true nor false.'
+            exit 1
+          fi
+          if [[ ! "$CHECKOUT_REF" =~ ^$sha$ ]]; then
+            echo '::error::Verified checkout ref is missing or invalid.'
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            echo 'RUN_QUINT_SEED=false' >> "$GITHUB_ENV"
+            echo 'Not a pull request; the scheduled check covers this.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$QUINT_SEED_SELECTED" == false ]]; then
+            echo 'RUN_QUINT_SEED=false' >> "$GITHUB_ENV"
+            echo 'This pull request does not change specs/, the check tools or ci.yml. Code-only changes are covered by the weekly scheduled check and by main.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ ! "$TEST_MERGE" =~ ^$sha\ $sha\ $sha$ ]]; then
+            echo '::error::Verified test merge is missing or invalid.'
+            exit 1
+          fi
+          echo 'RUN_QUINT_SEED=true' >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+        id: checkout
+        if: env.RUN_QUINT_SEED == 'true'
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        timeout-minutes: 2
+        with:
+          ref: ${{ needs.changes.outputs.checkout_ref }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        id: bundle
+        if: needs.changes.outputs.bundle != '' && env.RUN_QUINT_SEED == 'true'
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        timeout-minutes: 2
+        with:
+          name: ${{ needs.changes.outputs.bundle }}
+          path: ${{ runner.temp }}/pr-test-merge
+      # Every job checks the commit and parents that the changes job verified.
+      - name: Check out the verified test merge
+        id: test_merge
+        if: github.event_name == 'pull_request' && env.RUN_QUINT_SEED == 'true'
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        timeout-minutes: 1
+        env:
+          TEST_MERGE: ${{ needs.changes.outputs.test_merge }}
+          BUNDLE: ${{ needs.changes.outputs.bundle }}
+        run: |
+          if [[ -n "$BUNDLE" ]]; then
+            git fetch --quiet --no-tags "$RUNNER_TEMP/pr-test-merge/pr-test-merge.bundle" refs/pr-ci/merge
+            git checkout --quiet --detach FETCH_HEAD
+          fi
+          # A shallow checkout hides parents from %P; the commit object keeps them.
+          actual="$(git rev-parse HEAD)$(git cat-file commit HEAD | awk '!NF { exit } $1 == "parent" { printf " %s", $2 }')"
+          echo "Checked out test merge (SHA, base, head): $actual"
+          if [[ -z "$TEST_MERGE" || "$actual" != "$TEST_MERGE" ]]; then
+            echo "::error::Expected test merge ${TEST_MERGE:-missing}"
+            exit 1
+          fi
+      # A pull request that changes the code that specs/ describes, and not specs/,
+      # gets a warning: the specs may no longer describe the code. It does not fail.
+      - uses: actions/setup-node@v4
+        id: setup_node
+        if: env.RUN_QUINT_SEED == 'true'
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        timeout-minutes: 2
+        with:
+          node-version: '22'
+          cache: npm
+      # Worst case of the waits between retries: 10 + 60 + 60 seconds.
+      - name: npm ci
+        id: npm_ci
+        if: env.RUN_QUINT_SEED == 'true'
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        timeout-minutes: 4
+        run: npm ci --no-audit --no-fund --fetch-retries=3 --fetch-retry-mintimeout=10000 --fetch-retry-maxtimeout=60000
+      # quint's default backend is a Rust evaluator that quint downloads on first
+      # use through the unauthenticated GitHub releases API, and only from the
+      # first page of that listing. The evaluator is cached here, and fetched with
+      # the job token on a cache miss, so quint finds it and never calls the API.
+      # quint looks in $QUINT_HOME, else ~/.quint; this job does not set QUINT_HOME.
+      # The release assets are mutable, so the archive and the executable are
+      # checked against sha256 digests pinned per evaluator version.
+      #
+      # To upgrade quint: change package.json and run npm install; read
+      # QUINT_EVALUATOR_VERSION from node_modules/@informalsystems/quint/dist/src/rust/binaryManager.js;
+      # if it changed, download quint_evaluator-x86_64-unknown-linux-gnu.tar.gz of
+      # evaluator/<version> with gh release download, and add the sha256 of the
+      # archive and of the extracted quint_evaluator below; then run
+      # tools/quint-check-specs.sh and update the counts in ci-runs.txt, because a
+      # new evaluator can draw other random choices from the same seed. When a
+      # digest below changes, change the copies in the quint_seed job and in
+      # quint-scheduled.yml as well.
+      - name: Rust evaluator version
+        if: env.RUN_QUINT_SEED == 'true'
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        timeout-minutes: 1
+        id: evaluator
+        run: |
+          if [ "$RUNNER_OS" != Linux ] || [ "$RUNNER_ARCH" != X64 ]; then
+            echo "::error::the evaluator digests below are for x86_64 Linux, not $RUNNER_OS $RUNNER_ARCH"
+            exit 1
+          fi
+          version=$(node -p "require('@informalsystems/quint/dist/src/rust/binaryManager.js').QUINT_EVALUATOR_VERSION")
+          case $version in
+            v0.6.0)
+              archive_sha256=61755a09d5052d93a4e75e840059edfd0d3674aeda164b9d2464be3d6e21b1c2
+              executable_sha256=b2efdeac5713d153e41bf2143b94ed75d888fdd5637f4a5d61a04c695313510a
+              ;;
+            *)
+              echo "::error::no pinned digests for Rust evaluator $version; add them to ci.yml"
+              exit 1
+              ;;
+          esac
+          {
+            echo "version=$version"
+            echo "dir=$HOME/.quint/rust-evaluator-$version"
+            echo "archive_sha256=$archive_sha256"
+            echo "executable_sha256=$executable_sha256"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        if: env.RUN_QUINT_SEED == 'true'
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        timeout-minutes: 2
+        id: evaluator_cache
+        with:
+          path: ${{ steps.evaluator.outputs.dir }}
+          key: quint-evaluator-${{ runner.os }}-${{ runner.arch }}-${{ steps.evaluator.outputs.version }}-${{ steps.evaluator.outputs.executable_sha256 }}
+      # A failed download is tried again; a digest that does not match is not,
+      # because the asset changed.
+      - name: Fetch the Rust evaluator
+        id: fetch_evaluator
+        if: steps.evaluator_cache.outputs.cache-hit != 'true' && env.RUN_QUINT_SEED == 'true'
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        timeout-minutes: 4
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.evaluator.outputs.version }}
+          DIR: ${{ steps.evaluator.outputs.dir }}
+          ARCHIVE_SHA256: ${{ steps.evaluator.outputs.archive_sha256 }}
+          FETCH_ATTEMPTS: '3'
+          FETCH_RETRY_DELAY: '30'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/quint_evaluator.tar.gz"
+          for (( attempt = 1; ; attempt++ )); do
+            # A failed attempt can leave part of the archive.
+            rm -f "$archive"
+            if gh release download "evaluator/$VERSION" --repo informalsystems/quint \
+                 --pattern quint_evaluator-x86_64-unknown-linux-gnu.tar.gz --output "$archive" --clobber; then
+              break
+            fi
+            if (( attempt >= FETCH_ATTEMPTS )); then
+              echo "::error::Could not download the Rust evaluator $VERSION after $attempt attempts."
+              exit 1
+            fi
+            delay=$(( attempt * FETCH_RETRY_DELAY ))
+            echo "::warning::Attempt $attempt to download the Rust evaluator failed; retrying in ${delay}s."
+            sleep "$delay"
+          done
+          echo "$ARCHIVE_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$DIR"
+          tar -xzf "$archive" -C "$DIR"
+      - name: Check the Rust evaluator
+        id: check_evaluator
+        if: env.RUN_QUINT_SEED == 'true'
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        timeout-minutes: 1
+        env:
+          DIR: ${{ steps.evaluator.outputs.dir }}
+          EXECUTABLE_SHA256: ${{ steps.evaluator.outputs.executable_sha256 }}
+        run: |
+          set -euo pipefail
+          test -x "$DIR/quint_evaluator"
+          echo "$EXECUTABLE_SHA256  $DIR/quint_evaluator" | sha256sum -c -
+      - name: Check the Quint specs with the second seed
+        id: specs
+        if: >-
+          env.RUN_QUINT_SEED == 'true' &&
+          steps.checkout.outcome == 'success' &&
+          contains(fromJSON('["success", "skipped"]'), steps.bundle.outcome) &&
+          steps.test_merge.outcome == 'success' &&
+          steps.setup_node.outcome == 'success' &&
+          steps.npm_ci.outcome == 'success' &&
+          steps.evaluator.outcome == 'success' &&
+          steps.evaluator_cache.outcome == 'success' &&
+          contains(fromJSON('["success", "skipped"]'), steps.fetch_evaluator.outcome) &&
+          steps.check_evaluator.outcome == 'success'
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        timeout-minutes: 15
+        env:
+          QUINT_FINDINGS: ${{ runner.temp }}/quint-findings
+        run: |
+          set +e
+          bash tools/quint-check-specs.sh
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Classify
+        id: classify
+        if: ${{ !cancelled() && env.RUN_QUINT_SEED == 'true' }}
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        env:
+          STATUS: ${{ steps.specs.outputs.status }}
+          SPECS_OUTCOME: ${{ steps.specs.outcome }}
+          FINDINGS_DIR: ${{ runner.temp }}/quint-findings
+        run: bash tools/quint-scheduled-steps.sh classify
+      - name: Summarize for the pull request
+        if: ${{ !cancelled() && env.RUN_QUINT_SEED == 'true' }}
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        env:
+          FINDINGS_DIR: ${{ runner.temp }}/quint-findings
+          FINDINGS: ${{ steps.classify.outputs.findings }}
+          WARNINGS: ${{ steps.classify.outputs.warnings }}
+          BROKEN: ${{ steps.classify.outputs.broken }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash tools/quint-scheduled-steps.sh pr-summary
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && env.RUN_QUINT_SEED == 'true' }}
+        continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
+        with:
+          name: quint-seed-findings
+          path: ${{ runner.temp }}/quint-findings
+          retention-days: 7
+      - name: Verdict of the second seed
+        if: ${{ !cancelled() && env.RUN_QUINT_SEED == 'true' }}
+        env:
+          SPECS_OUTCOME: ${{ steps.specs.outcome }}
+          FINDINGS: ${{ steps.classify.outputs.findings }}
+          WARNINGS: ${{ steps.classify.outputs.warnings }}
+          BROKEN: ${{ steps.classify.outputs.broken }}
+        run: |
+          if [[ "$SPECS_OUTCOME" == skipped ]]; then
+            result=not-checked
+          elif [[ -z "$FINDINGS" || -z "$WARNINGS" || -z "$BROKEN" ]]; then
+            result=broken
+          elif [[ "$FINDINGS" == true && "$BROKEN" == true ]]; then
+            result=finding,broken
+          elif [[ "$FINDINGS" == true ]]; then
+            result=finding
+          elif [[ "$BROKEN" == true ]]; then
+            result=broken
+          elif [[ "$WARNINGS" == true ]]; then
+            result=warning
+          else
+            result=ok
+          fi
+          echo "::notice title=quint-seed verdict::$result"
+          echo "quint-seed verdict: $result" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$QUINT_SEED_ENFORCE" == true ]]; then
+            case "$result" in
+              not-checked|broken|finding|finding,broken) exit 1 ;;
+            esac
+          fi
+          exit 0
   required:
     name: ${{ github.base_ref == 'main' && 'PR CI Required' || 'CI Summary (other refs)' }}
     needs: [changes, lint, mima, test, tools, quint]

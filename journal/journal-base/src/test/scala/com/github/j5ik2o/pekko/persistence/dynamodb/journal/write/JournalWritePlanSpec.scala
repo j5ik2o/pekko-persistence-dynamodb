@@ -101,13 +101,25 @@ final class JournalWritePlanSpec extends AnyWordSpec with Matchers {
       headConfig.columnsDefConfig
     )
 
-  private def journalRowSize(persistenceId: PersistenceId, row: JournalRow): Int =
-    DynamoDBItemSizeCalculator.journalItemSize(
-      row,
-      journalColumns,
-      partitionKeyResolver.resolve(persistenceId, row.sequenceNumber).asString,
-      sortKeyResolver.resolve(persistenceId, row.sequenceNumber).asString
-    )
+  /** The size of the journal row that the JournalHead transaction puts, summed by hand from the DynamoDB size rule.
+    * That transaction puts no write-token, so the size counts none (review of #1055).
+    */
+  private def journalRowSize(persistenceId: PersistenceId, row: JournalRow): Int = {
+    val partitionKey = partitionKeyResolver.resolve(persistenceId, row.sequenceNumber).asString
+    val sortKey      = sortKeyResolver.resolve(persistenceId, row.sequenceNumber).asString
+    def attribute(name: String, valueSize: Int): Int = DynamoDBItemSizeCalculator.stringSize(name) + valueSize
+    attribute(journalColumns.partitionKeyColumnName, DynamoDBItemSizeCalculator.stringSize(partitionKey)) +
+    attribute(journalColumns.sortKeyColumnName, DynamoDBItemSizeCalculator.stringSize(sortKey)) +
+    attribute(
+      journalColumns.persistenceIdColumnName,
+      DynamoDBItemSizeCalculator.stringSize(row.persistenceId.asString)
+    ) +
+    attribute(journalColumns.sequenceNrColumnName, DynamoDBItemSizeCalculator.numberSize(row.sequenceNumber.value)) +
+    attribute(journalColumns.orderingColumnName, DynamoDBItemSizeCalculator.numberSize(row.ordering)) +
+    attribute(journalColumns.deletedColumnName, 1) +
+    attribute(journalColumns.messageColumnName, row.message.length) +
+    row.tags.fold(0)(tags => attribute(journalColumns.tagsColumnName, DynamoDBItemSizeCalculator.stringSize(tags)))
+  }
 
   private def plan(
       rows: Seq[JournalRow],

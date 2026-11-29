@@ -73,9 +73,40 @@ j5ik2o.dynamo-db-journal {
     message-column-name = "message"
     ordering-column-name = "ordering"
     tags-column-name = "tags"
+    write-token-column-name = "write-token"
   }
 }
 ```
+
+`write-token-column-name` names the attribute that marks the row of one write (issue #1026). From 1.5.0, the
+journal writes it into each new event: a 16-byte Binary value, chosen at random for each row before its first request,
+so that the request that the AWS SDK or `write-backoff` sends again carries the same value. A row grows by the length of
+the name and the 16 bytes, about 27 bytes with the default name. The plugin uses it only while the write is running: a
+refused row that carries the mark of this write counts as written, and a failed write deletes only the rows that carry
+its marks (see {ref}`journal writes <journal-write-condition>`). The plugin never reads it in a replay, so the rows
+that releases up to 1.4.0 wrote, which do not have it, read as before, and a release up to 1.4.0 reads the new rows and
+ignores it. A soft delete rewrites the row without it. It is not a key and changes no table or index definition. It
+appears in the records of DynamoDB Streams and Kinesis Data Streams, and in the `persistence-id` index when the index
+projects all attributes, as the table definitions of this repository do. Do not depend on it outside the plugin.
+
+`write-token-column-name` must not be empty and must differ from the eight other names in `columns-def`, compared
+case-sensitively. Otherwise the journal fails with an `IllegalArgumentException` when its journal actor is created, as
+it reads its config, before anything is written or read. Pekko creates the journal actor when a persistent actor first
+uses the journal, or when the `ActorSystem` starts if `pekko.persistence.journal.auto-start-journals` lists it; a
+service that only replays events fails in the same way. `JournalKeyMigration`, `JournalHeadMigration`, and
+`JournalHeadPreflight` stop when they read the config. A `JournalSchema` or a `JournalColumnsDefConfig` that you build
+yourself, also with the constructor or the `apply` of ten arguments of `JournalSchema`, is refused when it is built.
+An empty name is refused first. Otherwise the message names the first of the eight columns, in the order of the block
+above, that shares the name. The messages name the keys under `j5ik2o.dynamo-db-journal`:
+
+```
+the column of columns-def.message-column-name and the column of columns-def.write-token-column-name have the same name "write-token"; set columns-def.write-token-column-name to another name
+the columns-def.write-token-column-name is empty; set columns-def.write-token-column-name to the name of a column of its own
+```
+
+The defaults are not refused. A configuration that already names one of its journal columns `"write-token"` is: set
+`write-token-column-name` to a name that no other column uses. A name that differs only in case, such as
+`"Write-Token"`, is accepted.
 
 ### Snapshot
 
@@ -129,6 +160,206 @@ j5ik2o.dynamo-db-journal {
     table-name = "JournalHead"
   }
 }
+```
+
+(journal-write-condition)=
+
+## Journal writes
+
+```{admonition} A journal write never replaces a stored event (issue #1026)
+:class: warning
+
+From 1.5.0, with the JournalHead disabled (the default), the journal writes a new event only into a key that holds no
+row (`attribute_not_exists` on the partition key), the condition that the journal rows of the JournalHead path already
+had. Up to 1.4.0, the write was accepted when the key held a row of the same `persistenceId`, and it replaced that row.
+
+A recovery reads the highest sequence number through the `persistence-id` index, which is eventually consistent, and
+with DAX possibly from the query cache. When that read misses the latest events, for example right after a write on
+another node, during or after a key migration, or while DAX returns a cached result, the actor writes a sequence number
+that is already stored. Up to 1.4.0, that write replaced the stored event, and the event was lost without a trace. From
+1.5.0, it fails instead:
+
+- When the key holds an event of the same `persistenceId` and sequence number, with
+  `DuplicateJournalEventsException`, as with the JournalHead enabled.
+- When the key holds a row of another `persistenceId`, with `JournalRowStoreException.KeyConflict`, as from 1.3.0.
+- When the key holds a row of the same `persistenceId` at another sequence number, which only a sort key resolver of
+  your own that ignores the sequence number gives, with `KeyConflict`. Up to 1.4.0, this row was replaced.
+
+Pekko calls `onPersistFailure`, and the actor stops. Nothing is lost: the stored event stays as it is, and the actor
+recovers again when it is restarted, by a `BackoffSupervisor`, by the typed `onPersistFailure`, or by the next message
+through Cluster Sharding. A recovery that reads the index after it caught up writes the next sequence number; a
+recovery that still misses the events fails again. Replays and snapshot loads still read the index, so this change does
+not make a replay complete: an actor can still recover without an event that the index misses.
+
+The guard is per key. A row of the same `persistenceId` and sequence number under an old key (the rows of 1.3.0 that the
+PlainText resolvers have not migrated, and the rows of issue #831) is not seen, and a replay then returns that sequence
+number twice, as before.
+```
+
+The plugin reads the row under the key of each refused row with one strongly consistent `GetItem` to tell these cases
+apart. A refused row that carries the `write-token` of this write is the row of a request that was sent again after its
+response was lost, by the AWS SDK, whose retries work whether `write-backoff` is enabled or not, or by `write-backoff`.
+It counts as written, and when every other row is written too, the write succeeds. When that `GetItem` fails, the row
+is never counted as written: it counts as a `KeyConflict`, which holds the failure of the `GetItem` as suppressed, and
+the write fails.
+
+### One call of the journal is one write
+
+A call of `asyncWriteMessages` holds the `AtomicWrite`s of one or more `persist` and `persistAll`. From 1.5.0, with the
+JournalHead disabled, the rows of all of them go in one write, and a failed write deletes every new event that it may
+have written, so a restarted actor does not replay part of the call. A serialization failure stays the failure of its
+own `AtomicWrite`, which reaches `onPersistRejected`. Up to 1.4.0, each `AtomicWrite` was a write of its own, and only a
+write refused by a row of another `persistenceId` deleted its rows again.
+
+A `PutItem` that fails for another reason (throttling after the retries, a `ValidationException`, a timeout) also
+fails the write this way: the write waits for the result of every row, deletes again the rows that may have been
+written (a request that DynamoDB applied can still report a failure), and then fails. When no row was refused, the
+failure is that of the row with the lowest sequence number, with the failures of the other rows suppressed in it. Up
+to 1.4.0, the write failed at the first failure and left the rows that were written. The failure is
+now reported later, by up to the time of the longest `PutItem` of the write.
+
+The undo deletes a row only while it carries the `write-token` of this write, so it never deletes a row that another
+write put there. A rewrite by a soft delete is never undone. The undo cannot reach these rows:
+
+- When a `DeleteItem` of the undo fails, or the node stops, rows of the call can stay. The failure of the `DeleteItem`
+  is attached to the failure of the write as suppressed.
+- A `PutItem` that the client stopped waiting for after a timeout can still reach DynamoDB after the undo, and then its
+  row stays. This was reasoned from how DynamoDB and the AWS SDK behave, and was not measured (see
+  {ref}`what the condition does not close <journal-write-windows>`).
+
+In both cases, the rows that were stored before the write do not change. A row that stays is replayed as an event,
+although its write was reported as failed.
+
+A failed write reaches DynamoDB Streams and Kinesis Data Streams as an insert and then a remove of each row that it
+deleted again. After the undo, the key is empty, so the restarted actor can write the same `persistenceId` and sequence
+number again with another event: a consumer can receive an insert, a remove, and then a new insert of the same sequence
+number. A consumer that treats an insert as a new event receives the events of a failed write too, so it has to take
+an event back when it receives the remove of its row, and must not drop the later insert as a duplicate.
+
+A write that succeeds sends the same requests as in 1.4.0. Each refused row costs one strongly consistent `GetItem`
+(one read capacity unit per 4 KB), and each row of a failed write that is deleted again costs one conditional
+`DeleteItem`. The IAM policy needs `dynamodb:PutItem`, `dynamodb:DeleteItem`, and `dynamodb:GetItem` on the journal
+table, as from 1.3.0.
+
+(journal-write-call-timeout)=
+
+### Keep one write shorter than `call-timeout`
+
+Pekko runs each call of the journal through a circuit breaker with `call-timeout`
+(`j5ik2o.dynamo-db-journal.circuit-breaker.call-timeout`, 10 seconds by default). When a write takes longer, Pekko
+reports the failure while the write and its undo are still running. The actor stops. When it then recovers on another
+node, for example after a rebalance of Cluster Sharding or when its node is downed, that node does not wait for the
+write: it can read and replay rows that the undo deletes later, and the events that it writes next stay above the gap
+that the undo leaves. When it recovers on the same node, the recovery waits for the write, but Pekko runs the read of the
+highest sequence number through the same breaker, so the recovery fails with `ReplayMessagesFailure`; after
+`max-failures` (10) failures in a row, the breaker opens, and every call of the journal fails at once for
+`reset-timeout` (30 seconds).
+
+A failed write runs three steps one after another: the `PutItem`s, the `GetItem`s of the refused rows, and the
+`DeleteItem`s of the undo. Each step sends up to `dynamo-db-client.batch-write-item-limit` (25) requests at a time. With
+the default settings, the AWS SDK v2 client sets no `api-call-timeout` and the Netty `read-timeout` is 30 seconds, so
+one step alone can take longer than `call-timeout`. Set the timeout of the client explicitly, so that the longest
+`PutItem`, the longest `GetItem`, and the longest `DeleteItem` add up to less than `call-timeout`:
+
+| `client-version` | The setting that bounds one request, retries included |
+| :-- | :-- |
+| `v2` | `dynamo-db-client.v2.api-call-timeout` (not set by default) |
+| `v1` | `dynamo-db-client.v1.client-configuration.client-execution-timeout` (`0s`, off, by default) |
+| `v1-dax`, `v2-dax` | `dynamo-db-client.v1-dax.request-timeout` or `dynamo-db-client.v2-dax.request-timeout` (60 seconds by default), with `write-retries` and `read-retries` (2). How the DAX client adds them up was not measured. |
+
+Count in the waits of `write-backoff` (for the `PutItem`s and the `DeleteItem`s) and of `read-backoff` (for the
+`GetItem`s) when you enable them, and a step for each further 25 rows when one write holds more events than
+`batch-write-item-limit`. For example, with `v2`, backoff disabled, and writes of up to 25 events, 3 seconds for each
+request keeps the three steps within 9 seconds:
+
+```
+j5ik2o.dynamo-db-journal {
+  dynamo-db-client {
+    v2 {
+      api-call-timeout = 3s
+    }
+  }
+}
+```
+
+With `write-backoff` or `read-backoff` enabled, their waits alone (up to `max-restarts` times `max-backoff`) are
+longer than 10 seconds at their defaults, so raise `circuit-breaker.call-timeout` as well.
+
+With Cluster Sharding, stop a persistent actor with a stop message of your own (`handOffStopMessage`, or
+`Entity.withStopMessage` in the typed API) instead of the default, as Pekko recommends for persistent actors. The
+actor handles that message only after the write that it is waiting for completes, so a handoff does not start the actor
+on the new node during a write. A node that is downed is not covered by this.
+
+(journal-write-windows)=
+
+### What the condition does not close
+
+Two cases stay open with the condition and the undo. In both, the rows that were stored before the write do not change,
+and no row of another write is replaced or deleted: a `PutItem` writes only into a key that holds no row, and the undo
+deletes only the rows that carry the `write-token` of its own write.
+
+- A `PutItem` that the client stopped waiting for after a timeout can still reach DynamoDB after the undo. Its row then
+  stays. It carries the `write-token` of the failed write, so it is a row of that write and of no other. The actor
+  replays it as an event, although its write was reported as failed. When the write held several events, such a row can
+  stay without the events of the same write before it. This was reasoned from how DynamoDB and the AWS SDK behave, and
+  was not measured.
+- The actor stops while its write is still running and recovers on another node: after the write outlasts
+  `call-timeout` ({ref}`above <journal-write-call-timeout>`), after a handoff of Cluster Sharding with the default stop
+  message, or when its node is downed. The undo still deletes the rows of the failed write, but the other node can
+  replay them before that, and the events that it writes next stay above the gap that the undo leaves.
+
+Neither case is prevented. The second narrows when one write stays shorter than `call-timeout`: set the timeout of
+the client explicitly, as the table above shows (for `v2`, `dynamo-db-client.v2.api-call-timeout`), so that the
+longest `PutItem`, the longest `GetItem`, and the longest `DeleteItem` add up to less than
+`circuit-breaker.call-timeout`, and use a stop message of your own with Cluster Sharding. A shorter timeout of the
+client does not stop the first: a request that the client gave up on can still reach DynamoDB.
+
+### Mixed versions and rollback
+
+Nodes of 1.4.0 or earlier keep the old condition, so while they run, their writes can still replace stored events.
+Upgrade every node to 1.5.0 before you move rows with the {ref}`key migration tools <key-migration>`. After a rollback,
+a release up to 1.4.0 reads every row, ignores `write-token`, and no longer has this guard.
+
+(journal-write-dax)=
+
+### DAX
+
+```{admonition} DAX: a write can keep failing until the query cache expires
+:class: warning
+
+DAX does not update or drop the results in its query cache when a write goes through DAX or reaches the table, and it
+caches empty results too. A recovery through `v1-dax` or `v2-dax` reads the highest sequence number and the events with
+queries, so within the TTL of the query cache (`query-ttl-millis` of the parameter group, 5 minutes by default) it can
+get the result that an earlier recovery read. We infer that the queries of the `persistence-id` index enter the query
+cache: the DAX documentation describes queries in general and does not name the queries of an index. DAX was not
+measured with this change.
+
+From 1.5.0, a write that follows such a stale highest sequence number fails instead of replacing the stored event. An
+actor that recovers, writes, and recovers again within the TTL, for example after a passivation or a rebalance of
+Cluster Sharding, therefore fails on every recovery until the cached result expires: fail, stop, restart, the same
+cached result, fail again. A cached empty result does this to a new `persistenceId` too: its second recovery writes
+sequence number 1 again. This happens without a key migration. Up to 1.4.0, the same reads replaced the stored events
+without a trace (inferred, not measured).
+
+The strongly consistent `GetItem` that classifies a refused row is passed to DynamoDB by DAX, so the failure tells
+`DuplicateJournalEventsException` and `KeyConflict` apart correctly with DAX too.
+
+What to do:
+
+- Set `query-ttl-millis` to 0 in the parameter group of the DAX cluster that the journal uses, so that DAX does not
+  cache query results. The parameter group applies to the whole cluster, so the queries of the other tables on that
+  cluster are not cached either. Do not set `record-ttl-millis` instead: for the item cache, 0 means that items do not
+  expire by time.
+- Or restart the actor after a persist failure with a backoff (`BackoffSupervisor`, or `onPersistFailure` with
+  `SupervisorStrategy.restartWithBackoff` in the typed API) whose longest wait is longer than `query-ttl-millis`. We
+  infer that the TTL counts from when the result entered the cache, and that a hit does not extend it. While the
+  classic `BackoffSupervisor` waits, the messages to the actor go to the dead letters; the typed backoff stashes them up
+  to its stash capacity (`pekko.actor.typed.restart-stash-capacity`, 1000 by default) and drops the rest.
+- After a key migration, restart the DAX cluster, or wait for both the item cache TTL and the query cache TTL to pass,
+  before you start the application ({ref}`before you start the application <key-migration-restart>`).
+
+Sending the queries of the highest sequence number and of the replay around DAX is tracked in
+[#1050](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1050).
 ```
 
 ## Index names
@@ -315,7 +546,8 @@ number read, is updated asynchronously. While a row moves, the index can show it
 application runs meanwhile:
 
 - an actor that recovers can miss its latest event, take a lower highest sequence number, and then write that sequence
-  number again, which replaces the moved event (with the JournalHead disabled);
+  number again: from 1.5.0, the write fails and the actor stops, and a node of 1.4.0 or earlier replaces the moved
+  event with it (with the JournalHead disabled, see {ref}`journal writes <journal-write-condition>`);
 - a replay can return an event twice or miss it;
 - a snapshot load can miss the latest snapshot and return an older one, or none; an actor then recovers from the older
   state, and when the events after it were deleted on the snapshot, it does not notice;
@@ -351,7 +583,7 @@ The tool cannot prevent these, so the migration is offline. `--execute` looks fo
 that left its key without reaching the target key, a row that changed after the tool read it, or a target key that
 holds a row the scan did not see (a sequence number above the highest one of its `persistenceId`). It prints a warning
 for each and exits with 1. A run without a warning does not show that the writers were stopped: most of the paths above
-leave no sign, and an overwrite after a recovery leaves a table that `--verify` matches. These paths were reasoned from how DynamoDB updates an
+leave no sign, and a node of 1.4.0 or earlier that replaces a moved event after a recovery leaves a table that `--verify` matches. These paths were reasoned from how DynamoDB updates an
 index; DynamoDB Local updates its index at once, so they were not reproduced.
 
 Each tool prints a warning at the start, after the line of the locale, for what it cannot check:
@@ -360,8 +592,9 @@ Each tool prints a warning at the start, after the line of the locale, for what 
 - `the tool reads and writes without DAX`, when the `client-version` of the plugin is `v1-dax` or `v2-dax`, also when
   it comes from `j5ik2o.dynamo-db-defaults`;
 - `the JournalHead is disabled` (the journal tool, when `head.enabled` is false, the default): an actor that recovers
-  while the index lags can replace a moved event, so keep the application stopped until `--verify` matches twice, some
-  minutes apart (see {ref}`before you start the application <key-migration-restart>`).
+  while the index lags can take a lower highest sequence number and miss events in its replay; from 1.5.0 its next
+  write fails, and a node of 1.4.0 or earlier replaces a moved event with it, so keep the application stopped until
+  `--verify` matches twice, some minutes apart (see {ref}`before you start the application <key-migration-restart>`).
 ```
 
 Each tool reads its plugin configuration (`j5ik2o.dynamo-db-journal` or `j5ik2o.dynamo-db-snapshot`): the table, the
@@ -550,18 +783,25 @@ the application sends after the check is not proven to see the same rows, and th
 What they leave open, and what to do:
 
 - An actor that recovers reads its highest sequence number and its events through the index. With the JournalHead
-  disabled, a read that misses a moved event takes a lower highest sequence number, and the next write replaces the
-  moved event under the same key. With the JournalHead enabled, the highest sequence number is the larger of the one
+  disabled, a read that misses a moved event takes a lower highest sequence number. From 1.5.0, the next write then
+  fails with `DuplicateJournalEventsException`, and the actor stops and recovers again when it is restarted
+  (see {ref}`journal writes <journal-write-condition>`); a node of 1.4.0 or earlier replaces the moved event under the
+  same key instead, so upgrade every node before the migration. With the JournalHead enabled, the highest sequence number is the larger of the one
   that the index gives and the one of the JournalHead item, which is read with strong consistency
   (`JournalAggregateStore`), and the write of the head is refused for a sequence
-  number that it already holds (`sequence-nr < :first`), so this replacement does not happen; replays and snapshot loads
-  still read the index. Enabling the JournalHead needs its own table and migration ({doc}`journal-head`), so it is not a
-  step of this migration. A guard on the write side for the disabled JournalHead is tracked in [#1026](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1026).
+  number that it already holds (`sequence-nr < :first`), so this replacement does not happen either. In both cases,
+  replays and snapshot loads still read the index, so an actor can recover without an event that the index misses.
+  Enabling the JournalHead needs its own table and migration ({doc}`journal-head`), so it is not a step of this
+  migration.
 - Leave time between the end of the moves and the start, and run `--verify` of both tools a second time, some minutes
   after the first, before you start. Two checks that match, apart in time, make an index that still lags less likely;
   they do not prove the absence of a lag. How long DynamoDB takes to update the index was not measured.
 - With DAX, a query or an item read through DAX can return what was cached before the migration. Drop both caches
-  before you start: restart the DAX cluster, or wait for both the item cache TTL and the query cache TTL to pass.
+  before you start: restart the DAX cluster, or wait for both the item cache TTL and the query cache TTL to pass. From
+  1.5.0, a recovery that reads a cached highest sequence number fails its next write, and keeps failing until the
+  cached result expires, also long after the migration. Setting `query-ttl-millis` to 0 in the parameter group of the
+  cluster stops DAX from caching query results (see {ref}`DAX and journal writes <journal-write-dax>`; the plugin
+  sending these queries around DAX is tracked in [#1050](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1050)).
 
 
 The rows of issue #831 (`skey` is the sequence number alone in 19 digits, `"%019d"`, written by releases up to 1.0.59
@@ -596,6 +836,10 @@ DAX was not measured with this change. A delete or an update under an old key go
 but a read through the item cache or the query cache can return a row or a result that was cached before another client
 changed the table, until the cache entry expires. The migration tools do not go through DAX; before you start the
 application after a migration, drop both caches (see {ref}`before you start the application <key-migration-restart>`).
+From 1.5.0, a recovery that reads a cached highest sequence number makes the next write fail, and the actor can fail
+on every recovery until the cached result expires, with or without a migration. {ref}`DAX and journal writes
+<journal-write-dax>` gives what to set, such as `query-ttl-millis` = 0 for the cluster of the journal; the plugin
+sending these queries around DAX is tracked in [#1050](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1050).
 ```
 
 ```{admonition} Writes never replace a row of another persistence id (issue #1009)
@@ -607,11 +851,15 @@ disabled, and the replaced events were lost. Snapshots were replaced whether the
 
 - A journal write fails with `JournalRowStoreException.KeyConflict`, which names both `persistenceId`s. Pekko calls
   `onPersistFailure`, and the actor stops. The events of the other `persistenceId` stay as they are. The other new
-  events of the same `persistAll` are deleted again, so a restarted actor does not replay part of the write.
+  events of the same `persistAll` (from 1.5.0, of the same call of the journal) are deleted again, so a restarted
+  actor does not replay part of the write.
 - A snapshot save fails with `SnapshotStoreException.KeyConflict`, and the actor receives `SaveSnapshotFailure`.
 - An in-place update is refused with `JournalHeadRowUpdateRejectedException`, and a delete leaves the row of the other
   `persistenceId`.
 - With the JournalHead enabled, the journal write keeps failing with `DuplicateJournalEventsException`, as before.
+
+From 1.5.0, a journal write also never replaces an event of the same `persistenceId` (see {ref}`journal writes
+<journal-write-condition>`).
 
 With the default resolvers, which keep the keys of 1.3.0, a `persistenceId` that fails this way cannot write the
 sequence numbers whose keys the other `persistenceId` holds, and retrying does not help. With the experimental
@@ -1085,14 +1333,16 @@ j5ik2o.dynamo-db-????? {
 
 ### `queue-overflow-strategy = "dropnew"`
 
-`dropnew` keeps the same meaning in 1.5.x and in 2.0.0, and you do not need to change this setting. Pekko
-deprecates `OverflowStrategy.dropNew`, which this value uses in 1.x, so the journal logs a notice that says so;
-2.0.0 will use `Source.queue(n)`, which Pekko documents as having the same semantics.
+`dropnew` keeps the same meaning in pekko-persistence-dynamodb 1.5.x and 2.0.0, and you do not need to change this
+setting. Pekko deprecates `OverflowStrategy.dropNew`, which this value uses in 1.x, so the journal logs a notice that
+says so; 2.0.0 will use `Source.queue(n)`, which Pekko documents as having the same semantics.
 
 ### `replay-batch-size`
 
-`replay-batch-size` is the upper bound of the number of events that one replay reads. In Pekko 2.0 the same
-value is also the width of the replay window that Pekko gives the journal, and one window is returned by one
-read. A value of 0 or less does not start the journal in 1.5.0: reading the config fails with an
-`IllegalArgumentException`. In 1.4.x, 0 made a replay never finish and a negative value could replay no events
-although events existed. Use a positive value (the default is 512).
+`replay-batch-size` is the largest number of events that the journal reads in one batch during a replay; a replay
+of more events reads several batches. In Pekko 2.0 the same value is also the width of the replay window that Pekko
+gives the journal, so the journal reads one window with one batch. A value of 0 or less does not start the journal in
+1.5.0: the journal actor fails with an `IllegalArgumentException` when it is created, as it reads its config.
+Persistent actors that use the journal then do not finish their recovery, and the log shows the exception. In 1.4.x, 0
+made a replay never finish and a negative value could replay no events although events existed. Use a positive value
+(the default is 512).

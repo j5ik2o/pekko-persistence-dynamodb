@@ -15,11 +15,14 @@
  */
 package org.apache.pekko.persistence.dynamodbtest
 
-import org.apache.pekko.actor.ActorRef
-import org.apache.pekko.persistence.{ AtomicWrite, DeleteMessagesSuccess, JournalProtocol, PersistentRepr }
+import org.apache.pekko.actor.{ ActorRef, ActorSystem }
+import org.apache.pekko.persistence.{ AtomicWrite, DeleteMessagesSuccess, JournalProtocol, Persistence, PersistentRepr }
 
 /** `JournalProtocol` is private to `org.apache.pekko.persistence`, so a test of the journal plugin reaches it here. */
 object JournalProtocolAccess {
+
+  /** The journal plugin actor of the default journal of `system`, started if it is not running yet. */
+  def journalOf(system: ActorSystem): ActorRef = Persistence(system).journalFor(null)
 
   def write(persistenceId: String, sequenceNr: Long, payload: Any, replyTo: ActorRef): Any =
     JournalProtocol.WriteMessages(
@@ -29,6 +32,44 @@ object JournalProtocolAccess {
     )
 
   def writeSuccessful: Any = JournalProtocol.WriteMessagesSuccessful
+
+  /** One `WriteMessages` with one `AtomicWrite` of `events`, all of one writer. */
+  def writeAtomically(persistenceId: String, events: Seq[(Long, Any)], writerUuid: String, replyTo: ActorRef): Any =
+    JournalProtocol.WriteMessages(
+      Vector(AtomicWrite(events.map { case (sequenceNr, payload) =>
+        PersistentRepr(payload, sequenceNr, persistenceId, writerUuid = writerUuid)
+      }.toVector)),
+      replyTo,
+      1
+    )
+
+  /** One `WriteMessages` with one `AtomicWrite` for each element of `atomicWrites`, all of one writer. */
+  def writeMessages(
+      persistenceId: String,
+      atomicWrites: Seq[Seq[(Long, Any)]],
+      writerUuid: String,
+      replyTo: ActorRef
+  ): Any =
+    JournalProtocol.WriteMessages(
+      atomicWrites.map { events =>
+        AtomicWrite(events.map { case (sequenceNr, payload) =>
+          PersistentRepr(payload, sequenceNr, persistenceId, writerUuid = writerUuid)
+        }.toVector)
+      }.toVector,
+      replyTo,
+      1
+    )
+
+  /** The cause of a `WriteMessagesFailed`, the failure of the whole write. */
+  def writeFailure(message: Any): Option[Throwable] = message match {
+    case JournalProtocol.WriteMessagesFailed(cause, _) => Some(cause)
+    case _                                             => None
+  }
+
+  /** Whether `message` is the reply of one event that failed to be stored, not of one that was rejected. */
+  def isWriteMessageFailure(message: Any): Boolean = message.isInstanceOf[JournalProtocol.WriteMessageFailure]
+
+  def isWriteMessageSuccess(message: Any): Boolean = message.isInstanceOf[JournalProtocol.WriteMessageSuccess]
 
   def replay(persistenceId: String, to: ActorRef): Any =
     JournalProtocol.ReplayMessages(1L, Long.MaxValue, Long.MaxValue, persistenceId, to)

@@ -1,0 +1,48 @@
+# The quint runs of this directory that CI runs (tools/quint-check-specs.sh).
+# One run per line: <pass|violation> <file> <arguments of quint run>.
+# Every line needs --seed, --max-samples (2 or more), --max-steps, and
+# --invariant or --invariants; the check adds --verbosity=2.
+#
+# --witnesses lists the witnesses that the run must see at least once. List
+# only witnesses that the fixed seed sees 4 times or more, so that a change of
+# the spec that only shifts the random choices does not drop one to 0. When a
+# witness drops to 0, find out whether the spec lost the path or the run has
+# too few samples, before you remove the witness or raise --max-samples.
+#
+# The design, the counts and the times: docs/design/journal-write-condition-quint.md.
+
+# 1. The design of #1026 (D-on, W-T) on both nodes: every invariant in one run, with a witness for every
+#    action and for the premise of each invariant. The fewest: wUnreadUndone, 4 traces of 1000 (it needs the undo
+#    of the Unread row since the third review of #1055; seeds 0x1, 0x2, 0x3 and 0x1026 see it 5 to 10 times), then
+#    wUndoKeptSoftDeleted, 8. wLeftoverLate (9 of 1000) is listed too: it meets the rule of 4 or more since #1055.
+pass journalWrite.qnt --invariants noOverwrite noLossAcked rejectOnlyOnTaken noLeftoverAfterFailedCall noPendingAfterFinish noLaterNumberAfterReject noDoubleAck noLeftoverButLate softDeletedStays --max-samples 1000 --max-steps 40 --seed 0x7 --witnesses wBeginCall wBeginCallMany wWriteLanded wWriteRejected wWriteLandedButFailed wWriteFailed wWriteTimedOut wLateLand wLateLandAfterFinish wResponseLost wRetryRejected wLostGivesUp wClassifyTaken wClassifyAlreadyWritten wClassifyFails wFinishOk wFinishFail wFinishUndid wUndoFails wCrashBeforeUndo wCatchUp wExpireStuck wStaleRefused wUndidNonFaulty wSucceededAfterResend wUnreadUndone wConcurrentSameSeq wSeenThenUndone wCallSucceeded wRefusedBySoftDeleted wRefusedByOtherId wTimedOutCallUndid wSoftDeleteInPlace wUndoKeptSoftDeleted wLeftoverLate
+# 2. D-off with the setting off (NewOff): (a-3) and (a-3b) still hold; the overwrite stays (P15 (iv)), see 5.
+#    No wUnreadUndone: under sameRowOrNone only the row of q refuses a PutItem, and the undo never deletes it.
+pass journalWrite.qnt --init initNewOff --invariants rejectOnlyOnTaken noLeftoverAfterFailedCall noPendingAfterFinish noLaterNumberAfterReject noLeftoverButLate --max-samples 1000 --max-steps 40 --seed 0x7 --witnesses wFinishUndid wUndidNonFaulty wTimedOutCallUndid
+# 3 to 14. Negative controls: each part of the design is needed. One invariant per line, because each needs its own
+#    --init and a violating run stops at the first violation.
+# 3. main replaces the event that a stale recovery did not see (the report of 2026-11-28, 3).
+violation journalWrite.qnt --init initOld --invariant noOverwrite --max-samples 3000 --max-steps 40 --seed 0x7
+# 4. main completes a call at its first failed AtomicWrite while other PutItems are in flight (J1 (iii)).
+violation journalWrite.qnt --init initOld --invariant noPendingAfterFinish --max-samples 3000 --max-steps 40 --seed 0x7
+# 5. D-off with the setting off: the overwrite loses the stored event.
+violation journalWrite.qnt --init initNewOff --invariant noLossAcked --max-samples 3000 --max-steps 40 --seed 0x7
+# 6. (a-3): without one write per call, a later AtomicWrite stays after an earlier one was refused (F1).
+violation journalWrite.qnt --init initCondOnly --invariant noLaterNumberAfterReject --max-samples 3000 --max-steps 40 --seed 0x7
+# 7. (a-3b): without the settle, a call that failed leaves its rows.
+violation journalWrite.qnt --init initNoSettle --invariant noLeftoverAfterFailedCall --max-samples 3000 --max-steps 40 --seed 0x7
+# 8. RR1: an Unread row must be undone.
+violation journalWrite.qnt --init initNoUnreadUndo --invariant noLeftoverAfterFailedCall --max-samples 3000 --max-steps 40 --seed 0x7
+# 9. W-T: without the mark (W-S on a row of U*), a stored event looks like a resend and is settled twice.
+violation journalWrite.qnt --init initMarkBlind --invariant noDoubleAck --max-samples 3000 --max-steps 40 --seed 0x7
+# 10. rejectOnlyOnTaken (with I2) is not vacuous: a condition that rejects an empty key breaks it.
+violation journalWrite.qnt --init initRejectAll --invariant rejectOnlyOnTaken --max-samples 3000 --max-steps 40 --seed 0x7
+# 11. A rolling upgrade: a node of main among the fixed ones still replaces the event.
+violation journalWrite.qnt --init initMixed --invariant noOverwrite --max-samples 3000 --max-steps 40 --seed 0x7
+# 12. J1 (ii) per row: an implementation that skips the undo once a PutItem timed out leaves the other rows (review e).
+violation journalWrite.qnt --init initSkipUndoOnLate --invariant noLeftoverButLate --max-samples 3000 --max-steps 40 --seed 0x7
+# 13. Late arrival before the finish (the review of #1055, 1): an undo that leaves out the rows that timed out leaves a
+#     row that landed before it.
+violation journalWrite.qnt --init initNoUndoTimedOut --invariant noLeftoverButLate --max-samples 3000 --max-steps 40 --seed 0x7
+# 14. The undo keeps a row that a soft delete marked in place: without `deleted = false` (the undo of 279e9946) it deletes it.
+violation journalWrite.qnt --init initUndoIgnoresDeleted --invariant softDeletedStays --max-samples 3000 --max-steps 40 --seed 0x7

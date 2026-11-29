@@ -30,7 +30,13 @@ import scala.util.Try
 
 final class JournalRowCodec(schema: JournalSchema) {
 
-  def encode(row: JournalRow, key: RowKey): AttributeMap = {
+  def encode(row: JournalRow, key: RowKey): AttributeMap = encode(row, key, None)
+
+  /** Encodes the row, with the mark of one write (`write-token`) when `writeToken` is given. The mark is written only
+    * for a new event, never for the rewrite of an event by a soft delete, and `decode` does not read it, so rows
+    * written before the mark existed and rows written by an older release read as before.
+    */
+  def encode(row: JournalRow, key: RowKey, writeToken: Option[Vector[Byte]]): AttributeMap = {
     val base = AttributeMap.of(
       schema.partitionKey  -> requiredKeyValue(key, schema.partitionKey),
       schema.sortKey       -> requiredKeyValue(key, schema.sortKey),
@@ -40,7 +46,8 @@ final class JournalRowCodec(schema: JournalSchema) {
       schema.message       -> DdbValue.Bin(row.message.toVector),
       schema.ordering      -> DdbValue.Num(BigDecimal(row.ordering))
     )
-    row.tags.fold(base)(tag => base.updated(schema.tags, DdbValue.Str(tag)))
+    val withToken = writeToken.fold(base)(token => base.updated(schema.writeToken, DdbValue.Bin(token)))
+    row.tags.fold(withToken)(tag => withToken.updated(schema.tags, DdbValue.Str(tag)))
   }
 
   def decode(values: AttributeMap): Either[DecodeError, JournalRow] =

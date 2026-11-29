@@ -319,9 +319,10 @@ private[dynamodb] object KeyMigration {
         "and query caches before you start the application"
       ).filter(_ => clientVersion.endsWith("-dax")),
       Some(
-        "warning: the JournalHead is disabled; an actor that recovers while the index lags can overwrite a moved " +
-        "event (see #1026). Keep the application stopped until --verify matches twice, some minutes apart; two " +
-        "matches make a lag less likely and do not prove that there is none"
+        "warning: the JournalHead is disabled; an actor that recovers while the index lags can take a lower highest " +
+        "sequence number and miss events in its replay. From 1.5.0 its next write fails and the actor stops; a node " +
+        "of 1.4.0 or earlier replaces a moved event with it. Keep the application stopped until --verify matches " +
+        "twice, some minutes apart; two matches make a lag less likely and do not prove that there is none"
       ).filter(_ => journalHeadDisabled),
       Some("warning: the tool cannot check that the writers are stopped; --writers-stopped states it")
         .filter(_ => execute)
