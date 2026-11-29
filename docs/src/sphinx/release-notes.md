@@ -43,8 +43,9 @@ numbers, such as Pekko HTTP and Pekko Connectors, need a release that is compati
 1.7.1 itself: Pekko has long refused to start an ActorSystem when components of different versions are
 present (`pekko.fail-mixed-versions = on`, already the default in 1.1.1), and that failure appears when the
 ActorSystem starts, not at compile time. Users of Scala 2.13 need Scala 2.13.18 or later, whatever build
-tool they use. Users of Scala 2.12 and Scala 3 can keep their Scala version. No migration of stored data is
-needed, and the data format does not change. Java stays at 8 or later, and Scala stays at 2.12, 2.13, and 3.
+tool they use. Users of Scala 2.12 and Scala 3 can keep their Scala version. The upgrade of Pekko and Scala
+needs no migration of stored data. Separately, each new journal event that 1.5.0 writes carries the `write-token`
+attribute; see the warning above. Java stays at 8 or later, and Scala stays at 2.12, 2.13, and 3.
 ```
 
 - Pekko 1.7.1 and Scala 2.13.18 / 2.12.21 (#1054): the library now builds and is tested against Pekko 1.7.1, with
