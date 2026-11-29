@@ -37,7 +37,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, Seque
 
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{ AtomicInteger, AtomicReference }
 import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, ExecutionContext, Future }
@@ -129,6 +129,7 @@ object ReplayLoopSupport {
   ) {
     private val rows        = mutable.Map(initial.map(r => r.seq -> r): _*)
     private val log         = mutable.ArrayBuffer.empty[Event]
+    private val starts      = mutable.ArrayBuffer.empty[Long]
     private val unknownLeft = mutable.Map(unknown.toSeq: _*)
     private val brokenLeft  = mutable.Map(broken.toSeq: _*)
     private var queries     = 0
@@ -136,6 +137,8 @@ object ReplayLoopSupport {
     private val inFlight    = new AtomicInteger(0)
     private val maxFlight   = new AtomicInteger(0)
 
+    def readStarted(): Unit               = synchronized { starts += System.nanoTime(); () }
+    def readStarts: Vector[Long]          = synchronized(starts.toVector)
     def events: Vector[Event]             = synchronized(log.toVector)
     def indexQueries: Int                 = synchronized(queries)
     def strongReads: Vector[StrongRead]   = events.collect { case s: StrongRead => s }
@@ -223,6 +226,7 @@ object ReplayLoopSupport {
     ): Source[JournalRow, NotUsed] =
       Source
         .lazySource { () =>
+          table.readStarted()
           Source
             .future(Future {
               // a blocking sleep: the Pekko scheduler would round a few milliseconds up to its 10 ms tick
@@ -243,6 +247,7 @@ object ReplayLoopSupport {
     ): Source[StrongRowState, NotUsed] =
       Source
         .lazySource { () =>
+          table.readStarted()
           table.strongReadStarted()
           val answer = later(table.timing.strongDelay) {
             try table.strongRead(sequenceNumber.value)
@@ -375,21 +380,30 @@ object ReplayLoopSupport {
   /** Runs one recovery through the loop of stage 4. A call that has not ended after `bound` counts as still running,
     * and its stream is shut down.
     */
-  def replay(table: FakeTable, driver: JournalRowReadDriver, settings: Settings, bound: FiniteDuration)(implicit
+  def replay(
+      table: FakeTable,
+      driver: JournalRowReadDriver,
+      settings: Settings,
+      bound: FiniteDuration,
+      applyPekkoLimit: Boolean = true
+  )(implicit
       system: ActorSystem
-  ): Outcome = replayOn(driver, new TextSerializer(table.noteDeserialized), () => table.events, settings, bound)
+  ): Outcome =
+    replayOn(driver, new TextSerializer(table.noteDeserialized), () => table.events, settings, bound, applyPekkoLimit)
 
   def replayOn(
       driver: JournalRowReadDriver,
       textSerializer: FlowPersistentReprSerializer[JournalRow],
       events: () => Vector[Event],
       settings: Settings,
-      bound: FiniteDuration
+      bound: FiniteDuration,
+      applyPekkoLimit: Boolean = true
   )(implicit system: ActorSystem): Outcome = {
     implicit val mat: Materializer = SystemMaterializer(system).materializer
     val dao                        = daoFor(driver, textSerializer)
     val strong                     = driver.asInstanceOf[StrongRowReads]
     val startedAt                  = System.nanoTime()
+    val failureObservedAt          = new AtomicReference[Option[Long]](None)
     val deadline                   = startedAt + bound.toNanos
     val delivered                  = mutable.ArrayBuffer.empty[Long]
     val calls                      = Vector.newBuilder[Call]
@@ -405,7 +419,7 @@ object ReplayLoopSupport {
       val before    = events().size
       val callStart = System.nanoTime()
       val count     = new AtomicInteger(0)
-      val (kill, done) = dao
+      val rows = dao
         .getMessagesAsPersistentReprWithStrongReads(
           Pid,
           next,
@@ -416,8 +430,13 @@ object ReplayLoopSupport {
           strong,
           max = max
         )
-        .take(max)
+      val source = if (applyPekkoLimit) rows.take(max) else rows
+      val (kill, done) = source
         .mapAsync(1)(r => Future.fromTry(r))
+        .mapError { case cause =>
+          failureObservedAt.set(Some(System.nanoTime()))
+          cause
+        }
         .viaMat(KillSwitches.single)(Keep.right)
         .toMat(Sink.foreach[PersistentRepr] { repr =>
           delivered.synchronized { delivered += repr.sequenceNr; () }
@@ -437,7 +456,7 @@ object ReplayLoopSupport {
       remaining -= count.get()
       next = windowEnd + 1
     }
-    val endedAt = System.nanoTime()
+    val endedAt = failureObservedAt.get().getOrElse(System.nanoTime())
     Outcome(
       result,
       delivered.synchronized(delivered.toVector),

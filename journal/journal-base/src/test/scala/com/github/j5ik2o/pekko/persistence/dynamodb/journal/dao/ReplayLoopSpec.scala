@@ -129,6 +129,17 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
   private def run(table: FakeTable, settings: Settings): Outcome =
     replay(table, new FakeDriver(system, table), settings, bound)
 
+  private def runDao(table: FakeTable, settings: Settings): Outcome =
+    replay(table, new FakeDriver(system, table), settings, bound, applyPekkoLimit = false)
+
+  private def checkNoReadStartsAfterFailure(table: FakeTable, settings: Settings): Unit = {
+    val outcome = run(table, settings)
+    outcome.result shouldBe a[Failed]
+    Thread.sleep(700)
+    table.readStarts.filter(_ > outcome.endedAt) shouldBe empty
+    ()
+  }
+
   private def readsFollowTheRules(outcome: Outcome): Unit = {
     outcome.calls.flatMap(_.readDisciplineViolations) shouldBe empty
     ()
@@ -211,9 +222,9 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
     ),
     Scenario(
       "S16b: hole 9, then 10 lags; the strong reads of 9 and 10 are unknown twice",
-      live(1 to 8) ++ live(10 to 10, visibleAfter = 3),
+      live(1 to 8) ++ live(10 to 10, visibleAfter = 9),
       Settings(10),
-      numbers(9 to 9),
+      numbers(9 to 10),
       unknown = Map(9L -> 2, 10L -> 2)
     ),
     Scenario(
@@ -326,7 +337,10 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
           // the number of GetItem calls is not pinned: rule 5 reads the largest live number again at each wait, so it
           // grows with the number of waits (review 5, L10). It never exceeds the first reads, the re-reads of numbers
           // that could not be read, and one read per index read
-          val strong     = outcome.events.collect { case r: StrongRead => r }
+          val strong = outcome.events.collect { case r: StrongRead => r }
+          s.unknown.foreach { case (seq, count) =>
+            strong.count(r => r.seq == seq && r.answer == Answer.Unknown) shouldBe count
+          }
           val indexReads = outcome.events.count(_.isInstanceOf[IndexRead])
           strong.size should be <= (outcome.firstReads.size + outcome.calls.map(_.unknownRereads).sum + indexReads)
           // S19 and S19b: the whole range lags, and the first live number ends the first round of 16 (review 3, M1)
@@ -387,13 +401,7 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
 
     "sends no more reads after the failure" in {
       val table = new FakeTable(rows)
-      run(table, settings).result shouldBe a[Failed]
-      Thread.sleep(100) // let a read that was already in flight arrive
-      val queries = table.indexQueries
-      val strong  = table.strongReads.size
-      Thread.sleep(600)
-      table.indexQueries shouldBe queries
-      table.strongReads.size shouldBe strong
+      checkNoReadStartsAfterFailure(table, settings)
     }
   }
 
@@ -428,13 +436,7 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
 
     "sends no more reads after the failure" in {
       val table = new FakeTable(rows, unknown = unknown)
-      run(table, settings).result shouldBe a[Failed]
-      Thread.sleep(100)
-      val queries = table.indexQueries
-      val strong  = table.strongReads.size
-      Thread.sleep(600)
-      table.indexQueries shouldBe queries
-      table.strongReads.size shouldBe strong
+      checkNoReadStartsAfterFailure(table, settings)
     }
 
     "the cap is shared by every number that cannot be read" in {
@@ -477,6 +479,15 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
   }
 
   "the wait is measured from the current stall (rule 6 (a), M6)" - {
+
+    "start the stall when a slow index query returns a new live row" in {
+      val table    = new FakeTable(live(1 to 1) ++ live(2 to 2, visibleAfter = 1), Timing(indexDelay = 1500.millis))
+      val settings = Settings(2, window = None, batch = 3, tau = Some(1.second))
+      val outcome  = replay(table, new FakeDriver(system, table), settings, 10.seconds)
+      table.strongReads.map(r => r.seq -> r.answer) shouldBe Vector(2L -> Answer.Present)
+      withClue(s"delivered ${outcome.delivered}: ") { outcome.result shouldBe Succeeded }
+      outcome.delivered shouldBe Vector(1L, 2L)
+    }
 
     "tau is measured again each time the index returns a new row" in {
       // five rows become visible one by one, each after about 20 delayed reads of at least 10 ms (the scheduler tick);
@@ -547,9 +558,31 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
 
   "the strong reads" - {
 
+    "deliver only the first three of five visible rows when the DAO is drained to completion" in {
+      val table   = new FakeTable(live(1 to 5))
+      val outcome = runDao(table, Settings(6, window = None, batch = 10, replayMax = 3))
+      outcome.result shouldBe Succeeded
+      outcome.delivered shouldBe Vector(1L, 2L, 3L)
+      table.strongReads shouldBe empty
+    }
+
+    "succeed when only a row beyond the replay limit cannot be deserialized" in {
+      val table   = new FakeTable(Seq(Row(1L), Row(2L, badPayload = true), Row(3L)))
+      val outcome = run(table, Settings(3, window = None, batch = 3, replayMax = 1))
+      withClue(s"delivered ${outcome.delivered}: ") { outcome.result shouldBe Succeeded }
+      outcome.delivered shouldBe Vector(1L)
+    }
+
+    "fail when the row that cannot be deserialized is within the replay limit" in {
+      val table   = new FakeTable(Seq(Row(1L), Row(2L, badPayload = true), Row(3L)))
+      val outcome = run(table, Settings(3, window = None, batch = 3, replayMax = 2))
+      outcome.result shouldBe a[Failed]
+      outcome.failure.getMessage should include("cannot deserialize 2")
+    }
+
     "skip the tail scan when the index has delivered replayMax live rows" in {
       val table   = new FakeTable(live(1 to 3))
-      val outcome = run(table, Settings(110, window = None, batch = 20, replayMax = 3))
+      val outcome = runDao(table, Settings(110, window = None, batch = 20, replayMax = 3))
       outcome.result shouldBe Succeeded
       outcome.delivered shouldBe Vector(1L, 2L, 3L)
       table.strongReads shouldBe empty
@@ -557,7 +590,7 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
 
     "skip the tail scan when the last window delivers the remaining two of five events" in {
       val table   = new FakeTable(live(1 to 5))
-      val outcome = run(table, Settings(110, window = Some(3), batch = 3, replayMax = 5))
+      val outcome = runDao(table, Settings(110, window = Some(3), batch = 3, replayMax = 5))
       outcome.result shouldBe Succeeded
       outcome.delivered shouldBe (1L to 5L).toVector
       table.strongReads shouldBe empty
@@ -565,7 +598,7 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
 
     "count only live rows towards replayMax while waiting for a lagging row" in {
       val table   = new FakeTable(soft(1 to 3) ++ live(4 to 5) ++ live(6 to 6, visibleAfter = 3))
-      val outcome = run(table, Settings(6, window = None, batch = 10, replayMax = 3))
+      val outcome = runDao(table, Settings(6, window = None, batch = 10, replayMax = 3))
       outcome.result shouldBe Succeeded
       outcome.delivered shouldBe Vector(4L, 5L, 6L)
     }
@@ -697,7 +730,15 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
       val outcome = run(table, Settings(10, window = None, batch = 3))
       outcome.result shouldBe a[Failed]
       outcome.failure.getMessage should include("replay-batch-size")
-      // the first read, the re-read that turned unknown, and about 4 x 3 re-reads of the unknown number
+      val control =
+        new FakeTable(live(1 to 9) ++ live(10 to 10, visibleAfter = NeverVisible), unknown = Map(10L -> Int.MaxValue))
+      val controlOutcome = run(control, Settings(10, window = None, batch = 3))
+      controlOutcome.result shouldBe a[Failed]
+      controlOutcome.failure.getMessage should include("replay-batch-size")
+      control.strongReads.forall(_.answer == Answer.Unknown) shouldBe true
+      table.strongReads.head.answer shouldBe Answer.Present
+      table.strongReads.tail.forall(_.answer == Answer.Unknown) shouldBe true
+      table.strongReads.size shouldBe control.strongReads.size
       table.strongReads.size should be >= 13
       table.strongReads.size should be <= 15
     }
