@@ -24,7 +24,12 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.client.v2.StreamWriteClient
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v2.{ V2ClientAdapter, V2OperationRenderer, V2RenderedOperation }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal._
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{ JournalRowWriteDriver, PersistenceIdWithSeqNr }
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
+  JournalRowWriteDriver,
+  PersistenceIdWithSeqNr,
+  StrongRowReads,
+  StrongRowState
+}
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head._
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.{ CancellationCodes, JournalRowStore }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.write.WriteRejection
@@ -50,7 +55,8 @@ final class V2JournalRowWriteDriver(
     val pluginContext: JournalPluginContext,
     val asyncClient: Option[JavaDynamoDbAsyncClient],
     val syncClient: Option[JavaDynamoDbSyncClient]
-) extends JournalRowWriteDriver {
+) extends JournalRowWriteDriver
+    with StrongRowReads {
   override def system: ActorSystem = pluginContext.system
 
   private implicit val mat: Materializer = SystemMaterializer(system).materializer
@@ -84,6 +90,11 @@ final class V2JournalRowWriteDriver(
     asyncClient,
     syncClient
   )
+
+  override def readRowStrongly(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber
+  ): Source[StrongRowState, NotUsed] = store.readRowStrongly(persistenceId, sequenceNumber)
 
   override def dispose(): Unit = {
     (asyncClient, syncClient) match {

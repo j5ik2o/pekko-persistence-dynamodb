@@ -30,7 +30,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.serialization.FlowPe
 import com.github.j5ik2o.pekko.persistence.dynamodb.metrics.MetricsReporter
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
 
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{ Duration, FiniteDuration }
 import scala.concurrent.{ ExecutionContext, Future }
 import scala.util.{ Failure, Success, Try }
 
@@ -132,4 +132,197 @@ trait DaoSupport {
       .mapConcat(identity)
   }
 
+  private[dynamodb] def getMessagesAsPersistentReprWithStrongReads(
+      persistenceId: String,
+      fromSequenceNr: Long,
+      toSequenceNr: Long,
+      batchSize: Int,
+      refreshInterval: (FiniteDuration, actor.Scheduler),
+      recoveryEventTimeout: Option[FiniteDuration],
+      strongRowReads: StrongRowReads
+  ): Source[Try[PersistentRepr], NotUsed] = {
+    val tau: FiniteDuration =
+      recoveryEventTimeout.filter(_ > Duration.Zero).getOrElse(FiniteDuration(30, scala.concurrent.duration.SECONDS))
+    val unknownRereadCap: Int = 4 * batchSize
+
+    final case class LoopState(
+        from: Long,
+        control: FlowControl,
+        live: Set[Long],
+        absent: Set[Long],
+        unknown: Set[Long],
+        unknownRereads: Int,
+        stallSince: Option[Long]
+    )
+
+    sealed trait ScanDecision
+    case object ScanFinish extends ScanDecision
+    final case class ScanWait(failure: Option[Throwable]) extends ScanDecision
+
+    Source
+      .unfoldAsync[LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]]](
+        LoopState(Math.max(1, fromSequenceNr), Continue, Set.empty, Set.empty, Set.empty, 0, None)
+      ) { state =>
+        def scan(nextFrom: Long, stallSince: Long): Future[(ScanDecision, LoopState)] = {
+          var live    = state.live
+          var absent  = state.absent
+          var unknown = state.unknown
+          var rereads = state.unknownRereads
+
+          def currentState(): LoopState =
+            state.copy(live = live, absent = absent, unknown = unknown, unknownRereads = rereads)
+
+          def waitFailure(waited: Seq[Long]): Option[Throwable] =
+            if (rereads > unknownRereadCap) {
+              Some(
+                new IllegalStateException(
+                  s"replay-batch-size: the replay of [$persistenceId] gave up after $rereads re-reads of rows that could not be read, over the limit of $unknownRereadCap (4 x replay-batch-size), while waiting for sequence number(s) ${waited.mkString(", ")} in [$nextFrom, $toSequenceNr]; unknown re-reads: $rereads"
+                )
+              )
+            } else if (System.nanoTime() - stallSince > tau.toNanos) {
+              Some(
+                new IllegalStateException(
+                  s"recovery-event-timeout: the replay of [$persistenceId] waited longer than $tau for sequence number(s) ${waited.mkString(", ")} in [$nextFrom, $toSequenceNr]; unknown re-reads: $rereads"
+                )
+              )
+            } else {
+              None
+            }
+
+          def readOne(sequenceNr: Long): Future[StrongRowState] =
+            strongRowReads
+              .readRowStrongly(PersistenceId(persistenceId), SequenceNumber(sequenceNr))
+              .runWith(Sink.head)
+              .recover { case _ => StrongRowState.Unknown }
+
+          def scanChunks(high: Long): Future[(ScanDecision, LoopState)] = {
+            val chunk = scala.collection.mutable.ArrayBuffer.empty[Long]
+            var cur   = high
+            while (cur >= nextFrom && chunk.size < 16) {
+              if (!absent.contains(cur) && !live.contains(cur)) chunk += cur
+              cur -= 1
+            }
+            if (chunk.isEmpty) {
+              Future.successful((ScanFinish, currentState()))
+            } else {
+              Source(chunk.toVector)
+                .mapAsyncUnordered(16)(n => readOne(n).map(n -> _))
+                .runWith(Sink.seq)
+                .flatMap { results =>
+                  val waited = scala.collection.mutable.ArrayBuffer.empty[Long]
+                  results.foreach { case (n, answer) =>
+                    if (unknown.contains(n)) rereads += 1
+                    answer match {
+                      case StrongRowState.Live =>
+                        live += n
+                        unknown -= n
+                        waited += n
+                      case StrongRowState.Absent =>
+                        absent += n
+                        unknown -= n
+                      case StrongRowState.Unknown =>
+                        unknown += n
+                        waited += n
+                    }
+                  }
+                  if (waited.nonEmpty) {
+                    Future.successful((ScanWait(waitFailure(waited.toVector)), currentState()))
+                  } else {
+                    scanChunks(cur)
+                  }
+                }
+            }
+          }
+
+          val liveInRange = live.filter(n => n >= nextFrom && n <= toSequenceNr)
+          if (liveInRange.isEmpty) {
+            scanChunks(toSequenceNr)
+          } else {
+            val top = liveInRange.max
+            readOne(top).flatMap {
+              case StrongRowState.Live =>
+                Future.successful((ScanWait(waitFailure(Vector(top))), currentState()))
+              case StrongRowState.Unknown =>
+                rereads += 1
+                live -= top
+                unknown += top
+                Future.successful((ScanWait(waitFailure(Vector(top))), currentState()))
+              case StrongRowState.Absent =>
+                live -= top
+                absent += top
+                val remaining = live.filter(n => n >= nextFrom && n <= toSequenceNr)
+                if (remaining.nonEmpty) {
+                  Future.successful((ScanWait(waitFailure(remaining.toVector.sorted)), currentState()))
+                } else {
+                  scanChunks(toSequenceNr)
+                }
+            }
+          }
+        }
+
+        def retrieveBatch(): Future[Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]] = {
+          val batchStartedAt = System.nanoTime()
+          val pid            = PersistenceId(persistenceId)
+          for {
+            rows <- getMessagesAsJournalRow(
+              pid,
+              SequenceNumber(state.from),
+              SequenceNumber(toSequenceNr),
+              batchSize,
+              None
+            ).runWith(Sink.seq)
+            reprs <- Source(rows.filterNot(_.deleted))
+              .via(serializer.deserializeFlowWithoutTagsAsTry)
+              .runWith(Sink.seq)
+            outcome <- reprs.collectFirst { case Failure(e) => e } match {
+              case Some(e) =>
+                Future.failed[Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]](e)
+              case None =>
+                val lastSeqNr: Option[Long] = rows.lastOption.map(_.sequenceNumber.value)
+                val advancedFrom: Long      = lastSeqNr.map(_ + 1).getOrElse(state.from)
+                if (state.from > toSequenceNr || lastSeqNr.exists(_ >= toSequenceNr)) {
+                  Future.successful(
+                    Some((state.copy(from = advancedFrom, control = Stop), reprs)): Option[
+                      (LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])
+                    ]
+                  )
+                } else if (rows.size == batchSize) {
+                  Future.successful(
+                    Some((state.copy(from = advancedFrom, control = Continue, stallSince = None), reprs)): Option[
+                      (LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])
+                    ]
+                  )
+                } else {
+                  val stallSince: Long =
+                    if (rows.nonEmpty) batchStartedAt else state.stallSince.getOrElse(batchStartedAt)
+                  scan(advancedFrom, stallSince).map {
+                    case (ScanFinish, nextState) =>
+                      Some((nextState.copy(from = advancedFrom, control = Stop), reprs)): Option[
+                        (LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])
+                      ]
+                    case (ScanWait(Some(failure)), _) =>
+                      throw failure
+                    case (ScanWait(None), nextState) =>
+                      Some(
+                        (
+                          nextState.copy(from = advancedFrom, control = ContinueDelayed, stallSince = Some(stallSince)),
+                          reprs
+                        )
+                      ): Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]
+                  }
+                }
+            }
+          } yield outcome
+        }
+
+        state.control match {
+          case Stop     => Future.successful(None)
+          case Continue => retrieveBatch()
+          case ContinueDelayed =>
+            val (delay, scheduler) = refreshInterval
+            org.apache.pekko.pattern.after(delay, scheduler)(retrieveBatch())
+        }
+      }
+      .mapConcat(identity)
+  }
 }

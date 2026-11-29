@@ -22,7 +22,12 @@ import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.ClientVariant
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1.V1ClientAdapter
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal._
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{ JournalRowWriteDriver, PersistenceIdWithSeqNr }
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
+  JournalRowWriteDriver,
+  PersistenceIdWithSeqNr,
+  StrongRowReads,
+  StrongRowState
+}
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.JournalRowStore
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
 
@@ -34,7 +39,8 @@ final class V1JournalRowWriteDriver(
     val pluginContext: JournalPluginContext,
     val asyncClient: Option[AmazonDynamoDBAsync],
     val syncClient: Option[AmazonDynamoDB]
-) extends JournalRowWriteDriver {
+) extends JournalRowWriteDriver
+    with StrongRowReads {
 
   override def system: ActorSystem = pluginContext.system
 
@@ -65,6 +71,11 @@ final class V1JournalRowWriteDriver(
     asyncClient,
     syncClient
   )
+
+  override def readRowStrongly(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber
+  ): Source[StrongRowState, NotUsed] = store.readRowStrongly(persistenceId, sequenceNumber)
 
   override def dispose(): Unit = {
     (asyncClient, syncClient) match {
