@@ -215,6 +215,26 @@ lazy val `journal-base` = (project in file("journal/journal-base"))
   .settings(
     publishedModuleSettings,
     name := "pekko-persistence-dynamodb-journal-base",
+    mimaBinaryIssueFilters ++= Seq(
+      ProblemFilters.exclude[IncompatibleMethTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.apply"
+      ),
+      ProblemFilters.exclude[IncompatibleMethTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.copy"
+      ),
+      ProblemFilters.exclude[IncompatibleMethTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.this"
+      ),
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.queueOverflowStrategy"
+      ),
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.copy$default$30"
+      ),
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig._30"
+      )
+    ),
     libraryDependencies ++= Seq(
       pekko.persistence(pekkoVersion),
       pekko.testkit(pekkoVersion)             % Test,
