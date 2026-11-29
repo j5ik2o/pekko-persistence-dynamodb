@@ -284,6 +284,10 @@ FILE_FINDINGS = ROOT / "tools" / "quint-file-findings.sh"
 LABELS = {"finding": "quint-scheduled", "warning": "quint-scheduled-warning", "broken": "quint-scheduled-broken"}
 MARKER = re.compile(r"<!-- quint-scheduled key=([0-9a-f]{16}) -->")
 BODY_LIMIT = 65_536
+# The color and description of each label, the same on every run.
+LABEL_SETTINGS = {"quint-scheduled": ("d73a4a", "Quint scheduled check found a violation"),
+                  "quint-scheduled-warning": ("fbca04", "Quint scheduled check warning"),
+                  "quint-scheduled-broken": ("5319e7", "Quint scheduled check could not run")}
 FILING_ENV = ("EVENT", "REF", "RUN_URL", "SHA", "SEED", "FACTOR", "CHECK_RESULT", "BROKEN_EVENTS", "GH_TOKEN",
               "GITHUB_TOKEN", "GH_REPO", "GH_HOST", "GH_CONFIG_DIR")
 FAILING_COMMANDS = ("label create", "issue list", "api", "issue create", "issue comment")
@@ -488,7 +492,7 @@ def run_file_findings(work, findings=(), warnings=(), broken="false", reasons=No
                       fail=(), event="schedule", ref="refs/heads/main", seed="0x1038", factor="3",
                       check_result="failure", outputs=None, token=None):
     """Runs tools/quint-file-findings.sh in work with the fake gh; returns (exit, output, state, calls).
-    With artifact=False there is no FINDINGS_DIR and the outputs of check are empty, as when check
+    A row given as a string is written to its .jsonl as it is, with no output file. With artifact=False there is no FINDINGS_DIR and the outputs of check are empty, as when check
     stopped as a whole."""
     work.mkdir(parents=True)
     bin_dir = work / "bin"
@@ -504,8 +508,9 @@ def run_file_findings(work, findings=(), warnings=(), broken="false", reasons=No
         (directory / "started").write_text(f"format=1\nseed={seed}\nfactor={factor}\n")
         for name, rows in (("findings", findings), ("warnings", warnings)):
             if rows:
-                (directory / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-        for row in (*findings, *warnings):
+                (directory / f"{name}.jsonl").write_text(
+                    "".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in rows))
+        for row in (r for r in (*findings, *warnings) if not isinstance(r, str)):
             text = (outputs or {}).get(row["output"]) or counterexample(row["output"].split(".")[0])
             (directory / row["output"]).write_text(text)
         if reasons is not None:
@@ -550,14 +555,19 @@ class FileFindingsTests(unittest.TestCase):
     It reads EVENT, REF, RUN_URL, SHA, SEED, FACTOR, CHECK_RESULT, FINDINGS, WARNINGS, BROKEN
     (the outputs of check, empty when check stopped as a whole), BROKEN_EVENTS, GH_TOKEN, and
     FINDINGS_DIR (named here: the directory of the artifact quint-findings, missing when there is
-    no artifact). It exits 0 unless gh fails or an output holds the token. Each issue's body
+    no artifact). It exits 0 unless gh fails or an output holds the token. A row of findings.jsonl
+    or warnings.jsonl that is not JSON is skipped with one `::warning::` line; the other rows and
+    the broken check are still filed. Each label is created with --force and its fixed --color
+    and --description (LABEL_SETTINGS). Each issue's body
     carries `<!-- quint-scheduled key=<key> -->`, where <key> is the first 16 hex digits of the
     sha256 of the key array of the design printed by jq -c (with or without its newline; the
     design does not say).
 
     A counterexample is shown from the start of its output file, as pr-summary shows it: quint
     0.32.0 prints the trace before [violation], so the design's "from [violation]" would leave
-    the trace out. The body holds up to 50,000 characters of it, a comment its first 60 lines.
+    the trace out. The body holds up to 50,000 characters of it, a comment its first 60 lines;
+    a comment as a whole, its header, fences and notice included, stays within BODY_LIMIT too,
+    and when it is cut it closes its fence and points to the artifact quint-findings.
     """
 
     def run_all(self, runs):
@@ -759,7 +769,7 @@ class FileFindingsTests(unittest.TestCase):
         opening = next((lines[i] for i in range(shown[0] - 1, -1, -1) if re.match(r"^`{3,}", lines[i])), None)
         self.assertIsNotNone(opening, f"{context}: no fence before the counterexample")
         fence = re.match(r"^`+", opening).group(0)
-        longest = max(len(run) for line in lines[shown[0]:shown[-1] + 1] for run in re.findall(r"`+", line))
+        longest = max((len(run) for line in lines[shown[0]:shown[-1] + 1] for run in re.findall(r"`+", line)), default=0)
         self.assertGreater(len(fence), longest, f"{context}: the fence {fence} is not longer than the backticks inside")
         self.assertTrue(any(line == fence for line in lines[shown[-1] + 1:]), f"{context}: the fence is not closed")
 
@@ -794,6 +804,111 @@ class FileFindingsTests(unittest.TestCase):
         posted = [i["body"] for i in state["issues"]] + [c for i in state["issues"] for c in i["comments"]]
         self.assertFalse(any(token in text for text in posted), "the token was posted")
         self.assertFalse(any(token in arg for call in calls for arg in call), "the token was passed to gh")
+
+    def test_skips_an_unreadable_row_and_files_every_other_row_and_the_broken_check(self):
+        require_file_findings(self)
+        valid = dict(findings=[INVARIANT_ROW, TEST_ROW], warnings=[WITNESS_ROW, CONTROL_ROW])
+        [(exit_code, output, state, _)] = self.run_all([dict(valid, broken="true", reasons=["unreadable-line"])])
+        self.assertEqual(exit_code, 0, output)
+        made = created(state)
+        self.assertEqual(len(made), 5, output)
+        existing = [dict(i, created=False, number=10 + n) for n, i in enumerate(made)]
+        positions = {"first": 0, "middle": 1, "last": 2}
+        combos = list(itertools.product(positions, ("findings", "warnings"), ("true", "false"), ("none", "open")))
+        self.assertEqual(len(combos), 24)
+
+        def args(position, where, broken, issues):
+            rows = {name: list(value) for name, value in valid.items()}
+            rows[where].insert(positions[position], UNREADABLE)
+            return dict(rows, broken=broken, reasons=["unreadable-line"] if broken == "true" else None,
+                        issues=existing if issues == "open" else [])
+
+        results = self.run_all([args(*combo) for combo in combos])
+        for (position, where, broken, issues), (exit_code, output, state, _) in zip(combos, results):
+            with self.subTest(position=position, file=where, broken=broken, issues=issues):
+                self.assertEqual(exit_code, 0, f"an unreadable row alone does not fail the script\n{output}")
+                warnings = [line for line in output.splitlines() if line.startswith("::warning::")]
+                self.assertEqual(len(warnings), 1, f"one ::warning:: line for the unreadable row\n{output}")
+                filed = [LABELS["finding"]] * 2 + [LABELS["warning"]] * 2 + [LABELS["broken"]] * (broken == "true")
+                if issues == "none":
+                    self.assertEqual(sorted(i["labels"][0] for i in created(state)), sorted(filed),
+                                     f"every readable row and the broken check are filed, nothing else\n{output}")
+                    self.assertEqual([c for i in state["issues"] for c in i["comments"]], [], output)
+                    if broken == "true":
+                        [broken_issue] = [i for i in created(state) if i["labels"] == [LABELS["broken"]]]
+                        self.assertIn("unreadable-line", broken_issue["body"])
+                    continue
+                self.assertEqual(created(state), [], f"each readable row has an open issue\n{output}")
+                comments = sorted(i["labels"][0] for i in state["issues"] for _ in i["comments"])
+                self.assertEqual(comments, sorted(filed), f"one comment per readable row and the broken check\n{output}")
+
+    def test_still_fails_when_gh_fails_after_an_unreadable_row(self):
+        require_file_findings(self)
+        runs = {"findings": dict(findings=[UNREADABLE, INVARIANT_ROW]),
+                "warnings": dict(warnings=[UNREADABLE, WITNESS_ROW])}
+        results = self.run_all([dict(rows, fail=["issue create"], broken="true", reasons=["unreadable-line"])
+                                for rows in runs.values()])
+        for where, (exit_code, output, state, calls) in zip(runs, results):
+            with self.subTest(file=where):
+                self.assertTrue([c for c in calls if c[:2] == ["issue", "create"]],
+                                f"the readable row after the unreadable one is filed\n{output}")
+                self.assertNotEqual(exit_code, 0, f"gh issue create failed, and the script went on\n{output}")
+
+    def test_keeps_a_repeat_comment_with_long_lines_under_the_limit(self):
+        require_file_findings(self)
+        kinds = ("invariant", "test", "witness", "control")
+        combos = list(itertools.product(kinds, (5_000, 10_000)))
+
+        def args(kind, width, issues=()):
+            _, findings, warnings, _ = FILED_KINDS[kind]
+            output_name = (findings or warnings)[0]["output"]
+            return filing_args(kind, outputs={output_name: counterexample("long", width=width, ticks=7)},
+                               issues=list(issues))
+
+        first = self.run_all([args(kind, width) for kind, width in combos])
+        existing = {}
+        for combo, (exit_code, output, state, _) in zip(combos, first):
+            with self.subTest(kind=combo[0], width=combo[1], run="first"):
+                self.assertEqual(exit_code, 0, output)
+                made = created(state)
+                self.assertEqual(len(made), 1, output)
+                self.assertLessEqual(len(made[0]["body"]), BODY_LIMIT)
+                existing[combo] = [dict(made[0], created=False, number=10)]
+        combos = [combo for combo in combos if combo in existing]
+        again = self.run_all([args(kind, width, existing[(kind, width)]) for kind, width in combos])
+        for (kind, width), (exit_code, output, state, _) in zip(combos, again):
+            with self.subTest(kind=kind, width=width, run="repeat"):
+                self.assertEqual(exit_code, 0, output)
+                comments = [c for i in state["issues"] for c in i["comments"]]
+                self.assertEqual(len(comments), 1, f"one comment on the open issue\n{output}")
+                comment = comments[0]
+                self.assertLessEqual(len(comment), BODY_LIMIT, "the whole comment stays within the limit")
+                self.assertIn("cex-long-001", comment, "the comment shows the start of the counterexample")
+                self.assert_fenced(comment, "long", "the comment")
+                self.assertTrue(any("quint-findings" in line and "cex-" not in line for line in comment.splitlines()),
+                                f"the comment points to the artifact quint-findings\n{comment[-2000:]}")
+
+    def test_creates_each_label_with_its_fixed_color_and_description(self):
+        require_file_findings(self)
+        everything = dict(findings=[INVARIANT_ROW, TEST_ROW], warnings=[WITNESS_ROW, CONTROL_ROW], broken="true",
+                          reasons=["errors"])
+        [(exit_code, output, state, first_calls)] = self.run_all([everything])
+        self.assertEqual(exit_code, 0, output)
+        existing = [dict(i, created=False, number=10 + n) for n, i in enumerate(created(state))]
+        [(exit_code, output, _, repeat_calls)] = self.run_all([dict(everything, issues=existing)])
+        self.assertEqual(exit_code, 0, output)
+        for run, calls in (("no issue", first_calls), ("open", repeat_calls)):
+            creates = [c for c in calls if c[:2] == ["label", "create"]]
+            for call in creates:
+                self.assertTrue(set(call[2:]) & set(LABEL_SETTINGS), f"{run}: {call} creates another label")
+            for name, (color, description) in LABEL_SETTINGS.items():
+                with self.subTest(run=run, label=name):
+                    mine = [c for c in creates if name in c[2:]]
+                    self.assertTrue(mine, f"gh label create {name}")
+                    for call in mine:
+                        self.assertTrue("--force" in call or "-f" in call, call)
+                        self.assertEqual(option_values(call, "--color", "-c"), [color], call)
+                        self.assertEqual(option_values(call, "--description", "-d"), [description], call)
 
 
 if __name__ == "__main__":

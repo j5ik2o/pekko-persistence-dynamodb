@@ -7,8 +7,9 @@ The shape of the job (R-7 to R-11, R-16) follows the tables of "段の並びと 
 with two decisions taken after the design (remaining decisions 1 and 2):
 
   - every copied step (checkout to Check the Rust evaluator) has its own timeout-minutes,
-    a whole number of at least 1, and the nine add up to less than the job's 25, so a
-    preparation step that hangs cannot run the job into its own time limit
+    a whole number of at least 1, and the limits of every step that has one (the nine, the
+    check step and any later step) add up to no more than the job's timeout-minutes, so the
+    steps cannot run the job into its own time limit. The minutes themselves are not fixed
   - the copied cache step is actions/cache/restore@v4: the job never saves the cache
 
 Names that the design does not give, fixed here:
@@ -267,11 +268,14 @@ SPECS_IF = """
   steps.check_evaluator.outcome == 'success'
 """
 JOB_ENV = {"QUINT_SEED": "0x1038", "QUINT_SAMPLES_FACTOR": "1", "QUINT_SEED_ENFORCE": "false"}
-JOB_TIMEOUT = 25
 SPECS_TIMEOUT = 15
 STEP_CLEARED_ENV = ("RUN_QUINT_SEED", "CHANGES_RESULT", "QUINT_SEED_SELECTED", "CHECKOUT_REF", "TEST_MERGE",
                     "GITHUB_ENV", "GITHUB_EVENT_NAME", "SPECS_OUTCOME", "QUINT_SEED", "QUINT_SAMPLES_FACTOR",
                     "QUINT_SEED_ENFORCE", "QUINT_FINDINGS")
+
+
+def whole_minutes(limit):
+    return isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1
 
 
 def label(step):
@@ -350,7 +354,9 @@ class QuintSeedJobShapeTests(QuintSeedJobCase):
         self.assertEqual(self.job.get("name"), "quint-seed")
         self.assertEqual(self.job.get("if"), "${{ !cancelled() }}")
         self.assertEqual(self.job.get("permissions"), {"contents": "read"})
-        self.assertEqual(self.job.get("timeout-minutes"), JOB_TIMEOUT)
+        limit = self.job.get("timeout-minutes")
+        self.assertTrue(whole_minutes(limit), f"the job's timeout-minutes must be a whole number of at least 1, "
+                                              f"not {limit!r}")
         self.assertEqual(self.job.get("runs-on"), self.ci["jobs"]["quint"]["runs-on"])
 
     def test_fixes_the_seed_the_factor_and_the_trial_in_exactly_three_env_values(self):
@@ -463,22 +469,27 @@ class QuintSeedCopiedStepsTests(QuintSeedJobCase):
                 else:
                     self.assertEqual(copy.pop("id", None), step_id, name)
                 limit = copy.pop("timeout-minutes", None)
-                self.assertTrue(isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1,
+                self.assertTrue(whole_minutes(limit),
                                 f"{name}: timeout-minutes must be a whole number of at least 1, not {limit!r}")
                 if original.get("uses") == "actions/cache@v4":
                     self.assertEqual(copy.get("uses"), CACHE_RESTORE, name)
                     copy["uses"] = original["uses"]
                 self.assertEqual(copy, original, f"{name} differs from the quint job beyond the designed changes")
 
-    def test_limits_the_copied_steps_to_less_than_the_job_together(self):
+    def test_limits_the_steps_to_no_more_than_the_job_together(self):
         _, copies = self.copies()
-        limits = [s.get("timeout-minutes") for s in copies]
-        for name, limit in zip(COPIED, limits):
-            self.assertTrue(isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1,
+        for s in (*copies, self.step(SPECS_STEP)):
+            self.assertIn("timeout-minutes", s, f"{label(s)} has no timeout-minutes")
+        limits = [(label(s), s["timeout-minutes"]) for s in self.steps if "timeout-minutes" in s]
+        for name, limit in limits:
+            self.assertTrue(whole_minutes(limit),
                             f"{name}: timeout-minutes must be a whole number of at least 1, not {limit!r}")
-        self.assertLess(sum(limits), self.job.get("timeout-minutes"),
-                        f"the copied steps may take {sum(limits)} minutes together; a hang in them must not "
-                        f"reach the job's time limit")
+        job = self.job.get("timeout-minutes")
+        self.assertTrue(whole_minutes(job), f"the job's timeout-minutes must be a whole number of at least 1, "
+                                            f"not {job!r}")
+        total = sum(limit for _, limit in limits)
+        self.assertLessEqual(total, job, f"the steps may take {total} minutes together ({limits}); the job's "
+                                         f"{job} would cut them off before classify, the artifact and Verdict")
 
     def test_restores_the_evaluator_cache_and_never_saves_it(self):
         self.assertEqual(self.step(CACHE_RESTORE).get("id"), "evaluator_cache")
