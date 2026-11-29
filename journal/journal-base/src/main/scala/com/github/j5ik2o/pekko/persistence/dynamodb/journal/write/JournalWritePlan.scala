@@ -82,7 +82,14 @@ object JournalWritePlan {
               sortedRows.map(row => JournalHeadEvent(row.sequenceNumber, row.message))
             )
             val headSize = DynamoDBItemSizeCalculator.journalHeadItemSize(head, headConfig.columnsDefConfig)
-            val rowSizes = journalRowSizes(sortedRows, journalColumnsDefConfig, partitionKeyResolver, sortKeyResolver)
+            val rowSizes =
+              journalRowSizes(
+                sortedRows,
+                journalColumnsDefConfig,
+                partitionKeyResolver,
+                sortKeyResolver,
+                countWriteToken = false
+              )
             val transactionSize = headSize.toLong + rowSizes.map(_._2.toLong).sum
             if (headSize > JournalHeadLimits.MaxItemSizeBytes) {
               Left(
@@ -116,10 +123,11 @@ object JournalWritePlan {
 
   /** The first journal row of the write that exceeds the DynamoDB item size limit, if any.
     *
-    * `plan` runs this check as part of the JournalHead validation. The head-less write path has no JournalHead item to
-    * measure, but DynamoDB still refuses a journal row over 400 KB, so the caller of `DynamoDBJournal` runs this same
-    * check before it sends the rows and fails the whole write with the rejection. Both paths therefore refuse the same
-    * row locally, instead of letting DynamoDB decide depending on whether `head.enabled` is set.
+    * The head-less write path has no JournalHead item to measure, but DynamoDB still refuses a journal row over 400 KB,
+    * so the caller of `DynamoDBJournal` runs this check before it sends the rows and fails the whole write with the
+    * rejection. The PutItem of that path writes the mark of the write on a new event, so this check counts it; `plan`
+    * counts none, because the transaction of the JournalHead path puts the row without the mark. Both paths therefore
+    * refuse the same row that DynamoDB would refuse on their own path.
     */
   def findJournalRowTooLarge(
       rows: Seq[JournalRow],
@@ -127,18 +135,31 @@ object JournalWritePlan {
       partitionKeyResolver: PartitionKeyResolver,
       sortKeyResolver: SortKeyResolver
   ): Option[WriteRejection.JournalRowTooLarge] =
-    journalRowTooLarge(journalRowSizes(rows, journalColumnsDefConfig, partitionKeyResolver, sortKeyResolver))
+    journalRowTooLarge(
+      journalRowSizes(rows, journalColumnsDefConfig, partitionKeyResolver, sortKeyResolver, countWriteToken = true)
+    )
 
   private def journalRowSizes(
       rows: Seq[JournalRow],
       journalColumnsDefConfig: JournalColumnsDefConfig,
       partitionKeyResolver: PartitionKeyResolver,
-      sortKeyResolver: SortKeyResolver
+      sortKeyResolver: SortKeyResolver,
+      countWriteToken: Boolean
   ): Seq[(JournalRow, Int)] =
     rows.map { row =>
       val partitionKey = partitionKeyResolver.resolve(row.persistenceId, row.sequenceNumber).asString
       val sortKey      = sortKeyResolver.resolve(row.persistenceId, row.sequenceNumber).asString
-      row -> DynamoDBItemSizeCalculator.journalItemSize(row, journalColumnsDefConfig, partitionKey, sortKey)
+      val size =
+        if (countWriteToken)
+          DynamoDBItemSizeCalculator.journalItemSize(row, journalColumnsDefConfig, partitionKey, sortKey)
+        else
+          DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(
+            row,
+            journalColumnsDefConfig,
+            partitionKey,
+            sortKey
+          )
+      row -> size
     }
 
   private def journalRowTooLarge(rowSizes: Seq[(JournalRow, Int)]): Option[WriteRejection.JournalRowTooLarge] =

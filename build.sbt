@@ -253,8 +253,10 @@ lazy val `journal-v2` = (project in file("journal/journal-v2"))
       pekko.streamTestkit(pekkoVersion)       % Test,
       pekko.persistenceTck(pekkoVersion)      % Test,
       scalatest.scalatest(scalaTest32Version) % Test,
-      "ch.qos.logback"                        % "logback-classic" % logbackVersion % Test,
-      "org.slf4j"                             % "jul-to-slf4j"    % slf4jVersion   % Test
+      // RejectedJournalRowSpec checks the classification of rejected rows with ScalaCheck properties (#1026).
+      "org.scalatestplus" %% "scalacheck-1-17" % s"$scalaTest32Version.0" % Test,
+      "ch.qos.logback"     % "logback-classic" % logbackVersion           % Test,
+      "org.slf4j"          % "jul-to-slf4j"    % slf4jVersion             % Test
     )
   ).dependsOn(
     `journal-base`,

@@ -35,6 +35,7 @@ later, and Scala stays at 2.12, 2.13, and 3.
   same semantics. The values are now compared in the root locale, so `"FAIL"` is also accepted under a Turkish or
   Azerbaijani default locale, and a value with a dotted capital `İ`, which only those locales accepted, is now refused.
 - Changed: `replay-batch-size` of 0 or less now fails with an `IllegalArgumentException` when the journal or a migration tool reads its config; in 1.4.x, 0 made a replay never finish and a negative value could replay no events although events existed.
+- Changed: a journal whose `write-token-column-name` names the same column as another journal column, or names no column, now fails when the journal schema is built, before anything is written or read; a read-only service that builds the schema stops at its start in the same way. Set `write-token-column-name` to a name of its own.
 
 - Key migration tools (#1028): `--max-rate` must be a finite number of at least 0.001; a lower value made the rate
   limiter stop pacing after its first request, and `Infinity` did not limit at all. A row under an unknown key names
