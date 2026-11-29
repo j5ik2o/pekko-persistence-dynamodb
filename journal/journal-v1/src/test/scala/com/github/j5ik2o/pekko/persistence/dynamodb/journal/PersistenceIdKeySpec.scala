@@ -29,7 +29,7 @@ import com.amazonaws.services.dynamodbv2.model.{
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.{ ClientType, ClientVersion }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.PersistenceIdWithSeqNr
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{ JournalRowWriteDriver, PersistenceIdWithSeqNr }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.JournalRowStoreException
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
 import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ ConfigHelper, DockerAssignedPort, DynamoDBContainerHelper }
@@ -520,6 +520,25 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       events(recovered) shouldBe Vector(4L -> "e4")
       recovered.lastSequenceNr shouldBe 4L
       storedRows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(4L)
+    }
+
+    "succeed on a hard delete when the range contains only a previously soft-deleted row" in {
+      val id = changedId("EmptyHardDelete")
+      persistOk(fixed, id, "e1", "e2")
+      command(fixed, id, DeleteTo(1))
+      val beforeDelete = storedRows(journalTableName, id)
+      beforeDelete.map(row => row.sequenceNr -> row.deleted) shouldBe Vector(1L -> Some(true), 2L -> Some(false))
+
+      command(fixedHard, id, DeleteTo(1))
+
+      storedRows(journalTableName, id) shouldBe beforeDelete
+      events(recover(fixedHard, id)) shouldBe Vector(2L -> "e2")
+    }
+
+    "expose the hard delete capability on the driver returned by the v1 factory" in {
+      // Resolve the internal trait at run time so the tests also compile against the stage 4 baseline.
+      val capability = Class.forName(s"${classOf[JournalRowWriteDriver].getPackage.getName}.HardDeleteTombstone")
+      capability.isInstance(context(fixedHard).journalRowWriteDriver) shouldBe true
     }
 
     "stay deleted after a soft delete" in {
