@@ -28,7 +28,7 @@ private[dynamodb] object StrongRowState {
 }
 
 private[dynamodb] trait StrongRowReads {
-  def readRowStrongly(
+  private[dynamodb] def readRowStrongly(
       persistenceId: PersistenceId,
       sequenceNumber: SequenceNumber
   ): Source[StrongRowState, NotUsed]

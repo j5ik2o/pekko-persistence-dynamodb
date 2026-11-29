@@ -91,7 +91,7 @@ final class V2JournalRowWriteDriver(
     syncClient
   )
 
-  override def readRowStrongly(
+  override private[dynamodb] def readRowStrongly(
       persistenceId: PersistenceId,
       sequenceNumber: SequenceNumber
   ): Source[StrongRowState, NotUsed] = store.readRowStrongly(persistenceId, sequenceNumber)
