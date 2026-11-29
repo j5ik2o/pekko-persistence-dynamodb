@@ -21,6 +21,18 @@ WORK_DIR=$(mktemp -d)
 trap 'rm -rf "$WORK_DIR"' EXIT
 SEEN_FILE="$WORK_DIR/seen"
 touch "$SEEN_FILE"
+WARNED_UNREADABLE=false
+
+warn_unreadable() {
+  if [ "$WARNED_UNREADABLE" = false ]; then
+    WARNED_UNREADABLE=true
+    echo "::warning::skipped a row of the Quint findings that could not be read"
+  fi
+}
+
+row_readable() {
+  printf '%s' "$1" | jq -e 'type == "object" and has("kind") and has("file") and has("stable_args")' >/dev/null 2>&1
+}
 
 sha256_hex() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -72,6 +84,21 @@ append_output_section() {
   local truncated=false
   if [ "$mode" = comment ]; then
     head -n 60 "$src" >"$shown"
+    if [ "$(wc -l <"$src" | tr -d ' ')" -gt "$(wc -l <"$shown" | tr -d ' ')" ]; then
+      truncated=true
+    fi
+    local dest_size budget shown_size
+    dest_size=$(wc -c <"$dest" | tr -d ' ')
+    budget=$((65536 - dest_size - 300))
+    if [ "$budget" -lt 0 ]; then
+      budget=0
+    fi
+    shown_size=$(wc -c <"$shown" | tr -d ' ')
+    if [ "$shown_size" -gt "$budget" ]; then
+      head -c "$budget" "$shown" >"$shown.cut"
+      mv "$shown.cut" "$shown"
+      truncated=true
+    fi
   else
     head -c 50000 "$src" >"$shown"
     if [ "$(wc -c <"$src" | tr -d ' ')" -gt 50000 ]; then
@@ -114,7 +141,14 @@ common_header() {
 file_issue() {
   # $1: label, $2: key, $3: title, $4: body file, $5: comment file
   local label=$1 key=$2 title=$3 body_file=$4 comment_file=$5
-  gh label create "$label" --force </dev/null >/dev/null
+  local color description
+  case "$label" in
+    quint-scheduled) color=d73a4a; description="Quint scheduled check found a violation" ;;
+    quint-scheduled-warning) color=fbca04; description="Quint scheduled check warning" ;;
+    quint-scheduled-broken) color=5319e7; description="Quint scheduled check could not run" ;;
+    *) color=ededed; description="Quint scheduled check" ;;
+  esac
+  gh label create "$label" --force --color "$color" --description "$description" </dev/null >/dev/null
   local list_file="$WORK_DIR/list.json"
   gh issue list --label "$label" --state all --limit 1000 --json number,state,body,closedAt </dev/null >"$list_file"
   local marker="<!-- quint-scheduled key=$key -->"
@@ -152,6 +186,10 @@ process_findings() {
   local line
   while IFS= read -r line || [ -n "$line" ]; do
     [ -n "$line" ] || continue
+    if ! row_readable "$line"; then
+      warn_unreadable
+      continue
+    fi
     local kind spec_file row_line name stable output_name array key label title body comment
     kind=$(printf '%s' "$line" | jq -r '.kind')
     spec_file=$(printf '%s' "$line" | jq -r '.file')
@@ -209,6 +247,10 @@ process_warnings() {
   local line
   while IFS= read -r line || [ -n "$line" ]; do
     [ -n "$line" ] || continue
+    if ! row_readable "$line"; then
+      warn_unreadable
+      continue
+    fi
     local kind spec_file row_line name reason count stable output_name array key label title body comment
     kind=$(printf '%s' "$line" | jq -r '.kind')
     spec_file=$(printf '%s' "$line" | jq -r '.file')
