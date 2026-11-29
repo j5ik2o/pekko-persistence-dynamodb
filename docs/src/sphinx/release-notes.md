@@ -5,13 +5,33 @@
 After the owner approves a release, confirm that the selected commit's CI has passed, then create the tag and GitHub release from that exact commit:
 
 ```bash
-git ls-remote --tags origin "refs/tags/v1.4.0" "refs/tags/v1.4.0^{}"
-gh release create v1.4.0 --target <SHA> --generate-notes
+git ls-remote --tags origin "refs/tags/v1.5.0" "refs/tags/v1.5.0^{}"
+gh release create v1.5.0 --target <SHA> --generate-notes
 ```
 
-Replace `v1.4.0` and `<SHA>` with the approved version and commit. If the lookup returns no rows, continue. For a lightweight tag, compare the SHA on its row with `<SHA>`; for an annotated tag, compare the SHA on the `^{}` row. Continue only on a match; otherwise stop. `--target` selects the commit only when `gh release create` creates a missing tag. Confirm that the `publish` workflow succeeds. Tag pushes publish the artifacts to Maven Central automatically. After the new version is on Maven Central, set `mimaPreviousVersion` in `build.sbt` to that version in a pull request, and remove the `mimaBinaryIssueFilters` entries for changes that the new version contains. MiMa in CI compares each published module with that version, so do not set it before the artifacts resolve.
+Replace `v1.5.0` and `<SHA>` with the approved version and commit. If the lookup returns no rows, continue. For a lightweight tag, compare the SHA on its row with `<SHA>`; for an annotated tag, compare the SHA on the `^{}` row. Continue only on a match; otherwise stop. `--target` selects the commit only when `gh release create` creates a missing tag. Confirm that the `publish` workflow succeeds. Tag pushes publish the artifacts to Maven Central automatically. After the new version is on Maven Central, set `mimaPreviousVersion` in `build.sbt` to that version in a pull request, and remove the `mimaBinaryIssueFilters` entries for changes that the new version contains. MiMa in CI compares each published module with that version, so do not set it before the artifacts resolve.
 
-## Unreleased
+## 1.5.0
+
+```{admonition} A change of the default behavior: a new journal event is written only into a key that holds no row
+:class: warning
+
+With the JournalHead disabled (the default), a write that follows a stale highest sequence number, read through the
+`persistence-id` index or the query cache of DAX, used to replace the stored event without a trace. It now fails with
+`DuplicateJournalEventsException`: Pekko calls `onPersistFailure`, the actor stops, and the stored event stays. The
+actor recovers again when it is restarted. DAX users should read {ref}`DAX and journal writes <journal-write-dax>`
+before they upgrade.
+
+Each new journal event carries a new attribute, `write-token` (about 27 bytes per row). It is not a key, and the table
+and index definitions do not change. 1.5.0 reads the rows of older releases as before, and releases up to 1.4.0 read
+the rows of 1.5.0 and ignore `write-token`. The journal fails with an `IllegalArgumentException` when its actor is
+created if `columns-def.write-token-column-name` is empty or equals the name of another journal column; the defaults
+are not affected.
+
+Nodes of 1.4.0 or earlier keep the old condition, so while they run next to nodes of 1.5.0, their writes can still
+replace stored events, and after a rollback the guard is gone. Upgrade every node before you run the key migration
+tools (see the compatibility item below and {ref}`journal writes <journal-write-condition>`).
+```
 
 ```{admonition} Pekko 1.7.1 and Scala 2.13.18
 :class: warning
