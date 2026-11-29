@@ -1,0 +1,237 @@
+/*
+ * Copyright 2026 Junichi Kato
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.github.j5ik2o.pekko.persistence.dynamodb.journal
+
+import org.apache.pekko.NotUsed
+import org.apache.pekko.actor.{ ActorIdentity, ActorRef, ActorSystem, Identify, Props, Terminated }
+import org.apache.pekko.event.Logging
+import org.apache.pekko.persistence.{ PersistentActor, RecoveryCompleted }
+import org.apache.pekko.persistence.dynamodbtest.JournalProtocolAccess
+import org.apache.pekko.stream.scaladsl.{ Flow, Source }
+import org.apache.pekko.testkit.TestProbe
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{ JournalRowWriteDriver, PersistenceIdWithSeqNr }
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.v1.{
+  V1JournalRowWriteDriver,
+  V1JournalRowWriteDriverFactory
+}
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
+import com.typesafe.config.{ Config, ConfigFactory }
+import org.scalatest.concurrent.Eventually
+import org.scalatest.freespec.AnyFreeSpec
+import org.scalatest.matchers.should.Matchers
+import org.scalatest.time.{ Millis, Seconds, Span }
+
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import scala.annotation.nowarn
+import scala.concurrent.Await
+import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
+
+/** A driver of a user: it never reaches a client and cannot read rows with strongly consistent reads. */
+final class NoStrongReadsDriver(actorSystem: ActorSystem) extends JournalRowWriteDriver {
+  override def system: ActorSystem = actorSystem
+  override def dispose(): Unit     = ()
+
+  override def getJournalRows(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber,
+      deleted: Boolean
+  ): Source[Seq[JournalRow], NotUsed] = Source.empty
+
+  override def getJournalRows(
+      persistenceId: PersistenceId,
+      fromSequenceNr: SequenceNumber,
+      toSequenceNr: SequenceNumber,
+      max: Long,
+      deleted: Option[Boolean]
+  ): Source[JournalRow, NotUsed] = Source.empty
+
+  override def highestSequenceNr(
+      persistenceId: PersistenceId,
+      fromSequenceNr: Option[SequenceNumber],
+      deleted: Option[Boolean]
+  ): Source[Option[Long], NotUsed] = Source.single(None)
+
+  override def singlePutJournalRowFlow: Flow[JournalRow, Long, NotUsed] = Flow[JournalRow].map(_ => 0L)
+
+  override def multiPutJournalRowsFlow: Flow[Seq[JournalRow], Long, NotUsed] = Flow[Seq[JournalRow]].map(_ => 0L)
+
+  override def updateMessage(journalRow: JournalRow): Source[Unit, NotUsed] = Source.empty
+
+  override def singleDeleteJournalRowFlow: Flow[PersistenceIdWithSeqNr, Long, NotUsed] =
+    Flow[PersistenceIdWithSeqNr].map(_ => 0L)
+
+  override def multiDeleteJournalRowsFlow: Flow[Seq[PersistenceIdWithSeqNr], Long, NotUsed] =
+    Flow[Seq[PersistenceIdWithSeqNr]].map(_ => 0L)
+}
+
+/** A factory of a user that returns a driver class of its own. */
+final class NoStrongReadsDriverFactory(pluginContext: JournalPluginContext) extends JournalRowWriteDriverFactory {
+  override def create: JournalRowWriteDriver = new NoStrongReadsDriver(pluginContext.system)
+}
+
+/** A factory of a user that only changes how the plugin driver is made: it returns the v1 driver of the plugin. */
+final class PluginDriverFactoryOfAUser(pluginContext: JournalPluginContext) extends JournalRowWriteDriverFactory {
+  @nowarn("cat=deprecation")
+  override def create: JournalRowWriteDriver = new V1JournalRowWriteDriverFactory(pluginContext).create
+}
+
+/** The journal of a system and the errors that the system logs. */
+object ReplayStrongReadsStartupSpec {
+  final case class Started(system: ActorSystem, journal: ActorRef, errors: () => Vector[Logging.Error])
+}
+
+/** Rule 8 of design 5.4.1 (stage 4 of PPD 2.0.0): with `replay-batch-refresh-interval` set, the replay reads rows with
+  * strongly consistent reads of the driver that the configured factory made, before any wrapper. The journal does not
+  * start when that driver cannot do them. Nothing here reaches DynamoDB. (The WARN for a wrapper is in journal-v2.)
+  */
+final class ReplayStrongReadsStartupSpec extends AnyFreeSpec with Matchers with Eventually {
+  import ReplayStrongReadsStartupSpec.Started
+
+  override implicit val patienceConfig: PatienceConfig =
+    PatienceConfig(timeout = Span(10, Seconds), interval = Span(100, Millis))
+
+  private val counter = new AtomicInteger(0)
+
+  private val refreshSetting = "j5ik2o.dynamo-db-journal.replay-batch-refresh-interval = 100ms\n"
+
+  private def factoryKeyOf(clientVersion: String): String =
+    if (clientVersion == "v1-dax") "v1-dax-journal-row-write-driver-factory-class-name"
+    else "v1-journal-row-write-driver-factory-class-name"
+
+  /** The refusal of rule 8, word for word. */
+  private def refusal(driver: Class[_], factoryKey: String): String =
+    s"replay-batch-refresh-interval is set, but the journal row driver ${driver.getName} made by $factoryKey cannot " +
+    "read rows with strongly consistent reads, which the replay needs to tell a lagging index from a missing row. " +
+    "Remove replay-batch-refresh-interval, or use the driver factory of pekko-persistence-dynamodb."
+
+  private def config(clientVersion: String, settings: String): Config =
+    ConfigFactory
+      .parseString(
+        s"""
+           |pekko.persistence.journal.plugin = "j5ik2o.dynamo-db-journal"
+           |j5ik2o.dynamo-db-journal {
+           |  recovery-event-timeout = 2s
+           |  dynamo-db-client {
+           |    client-version = "$clientVersion"
+           |    client-type = "sync"
+           |    region = "ap-northeast-1"
+           |    endpoint = "http://127.0.0.1:1/"
+           |  }
+           |}
+           |""".stripMargin + settings
+      )
+      .withFallback(ConfigFactory.load("journal-reference"))
+
+  final class Probing(override val persistenceId: String, probe: ActorRef) extends PersistentActor {
+    override def receiveRecover: Receive = { case RecoveryCompleted => probe ! "recovered" }
+    override def receiveCommand: Receive = { case _ => () }
+  }
+
+  private def withJournal[A](clientVersion: String, settings: String)(body: Started => A): A = {
+    val system = ActorSystem(s"strong-reads-startup-${counter.incrementAndGet()}", config(clientVersion, settings))
+    try {
+      val collected = new ConcurrentLinkedQueue[Logging.Error]()
+      val collector = system.actorOf(Props(new org.apache.pekko.actor.Actor {
+        override def receive: Receive = { case error: Logging.Error => collected.add(error); () }
+      }))
+      system.eventStream.subscribe(collector, classOf[Logging.Error])
+      val journal = JournalProtocolAccess.journalOf(system)
+      body(Started(system, journal, () => collected.asScala.toVector))
+    } finally {
+      Await.result(system.terminate(), 30.seconds)
+      ()
+    }
+  }
+
+  /** Whether the journal actor is running 2 seconds after it was created. */
+  private def isRunning(started: Started): Boolean = {
+    val probe = TestProbe()(started.system)
+    probe.watch(started.journal)
+    started.journal.tell(Identify("journal"), probe.ref)
+    val answered = probe.fishForMessage(10.seconds) {
+      case _: ActorIdentity | _: Terminated => true
+      case _                                => false
+    }
+    answered match {
+      case ActorIdentity(_, Some(_)) =>
+        probe.expectNoMessage(2.seconds)
+        true
+      case _ => false
+    }
+  }
+
+  private def causes(error: Throwable): Seq[Throwable] =
+    Iterator.iterate(error)(_.getCause).takeWhile(_ != null).take(32).toList
+
+  Seq("v1", "v1-dax").foreach { clientVersion =>
+    s"client-version = $clientVersion with a factory that returns a driver class of its own (H1)" - {
+      val factory =
+        s"""j5ik2o.dynamo-db-journal.${factoryKeyOf(clientVersion)} = "${classOf[
+            NoStrongReadsDriverFactory
+          ].getName}"\n"""
+
+      "does not start with replay-batch-refresh-interval, and says why" in {
+        withJournal(clientVersion, factory + refreshSetting) { started =>
+          val expected = refusal(classOf[NoStrongReadsDriver], factoryKeyOf(clientVersion))
+          eventually {
+            val found = started.errors().flatMap(e => causes(e.cause)).collect { case e: IllegalArgumentException =>
+              e.getMessage
+            }
+            found should contain(expected)
+          }
+          isRunning(started) shouldBe false
+        }
+      }
+
+      "starts without replay-batch-refresh-interval" in {
+        withJournal(clientVersion, factory) { started =>
+          isRunning(started) shouldBe true
+          started.errors() shouldBe empty
+        }
+      }
+    }
+  }
+
+  "a factory of a user that returns the driver of the plugin starts with replay-batch-refresh-interval" in {
+    val factory =
+      s"""j5ik2o.dynamo-db-journal.v1-journal-row-write-driver-factory-class-name = "${classOf[
+          PluginDriverFactoryOfAUser
+        ].getName}"\n"""
+    withJournal("v1", factory + refreshSetting) { started =>
+      isRunning(started) shouldBe true
+      started.errors() shouldBe empty
+    }
+  }
+
+  "the plugin driver factory starts with replay-batch-refresh-interval" in {
+    withJournal("v1", refreshSetting) { started =>
+      isRunning(started) shouldBe true
+      started.errors() shouldBe empty
+    }
+  }
+
+  /** Rule 8: the strong reads are a capability of the v1 driver, which the v1 and the v1-dax factory both make. */
+  "the v1 driver of the plugin, which the v1 and the v1-dax factories create, can read rows strongly" in {
+    // the trait is private to the plugin and new in stage 4; this test looks it up in the package of the driver
+    // traits at run time, so that the other tests of this module compile without it
+    val strongRowReads = Class.forName(s"${classOf[JournalRowWriteDriver].getPackage.getName}.StrongRowReads")
+    @nowarn("cat=deprecation")
+    val driver: Class[_] = classOf[V1JournalRowWriteDriver]
+    strongRowReads.isAssignableFrom(driver) shouldBe true
+  }
+}

@@ -34,6 +34,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.serialization.{
   FlowPersistentReprSerializer
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.write.JournalWritePlan
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.ClientVariant
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ Context, PersistenceId, SequenceNumber }
 import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ PlugInLifecycleHandler, PlugInLifecycleHandlerFactory }
 import com.typesafe.config.Config
@@ -68,6 +69,35 @@ final class DynamoDBJournal(config: Config) extends AsyncWriteJournal with Actor
 
   protected val journalPluginConfig: JournalPluginConfig = JournalPluginConfig.fromConfig(config)
   private val pluginContext                              = JournalPluginContext(system, journalPluginConfig)
+
+  private val recoveryEventTimeout: Option[scala.concurrent.duration.FiniteDuration] =
+    if (config.hasPath("recovery-event-timeout")) {
+      val duration = config.getDuration("recovery-event-timeout")
+      Some(scala.concurrent.duration.FiniteDuration(duration.toNanos, scala.concurrent.duration.NANOSECONDS))
+    } else {
+      None
+    }
+
+  if (journalPluginConfig.replayBatchRefreshInterval.isDefined) {
+    pluginContext.journalRowWriteDriver match {
+      case _: StrongRowReads =>
+      case driver =>
+        val factoryKey = journalPluginConfig.clientVariant match {
+          case ClientVariant.V1    => "v1-journal-row-write-driver-factory-class-name"
+          case ClientVariant.V1Dax => "v1-dax-journal-row-write-driver-factory-class-name"
+          case ClientVariant.V2    => "v2-journal-row-write-driver-factory-class-name"
+          case ClientVariant.V2Dax => "v2-dax-journal-row-write-driver-factory-class-name"
+        }
+        throw new IllegalArgumentException(
+          s"replay-batch-refresh-interval is set, but the journal row driver ${driver.getClass.getName} made by $factoryKey cannot read rows with strongly consistent reads, which the replay needs to tell a lagging index from a missing row. Remove replay-batch-refresh-interval, or use the driver factory of pekko-persistence-dynamodb."
+        )
+    }
+    if (journalPluginConfig.journalRowDriverWrapperClassName.isDefined) {
+      log.warning(
+        "replay-batch-refresh-interval is set together with journal-row-driver-wrapper-class-name: the replay reads rows with strongly consistent reads from the driver that the driver factory makes, not through the wrapper. If the wrapper reads or writes another table, a replay can miss events whose index entry lags. Let the wrapper delegate to the driver it receives."
+      )
+    }
+  }
 
   import pluginContext._
 
@@ -260,14 +290,29 @@ final class DynamoDBJournal(config: Config) extends AsyncWriteJournal with Actor
     val context    = Context.newContext(UUID.randomUUID(), pid)
     val newContext = metricsReporter.fold(context)(_.beforeJournalAsyncReplayMessages(context))
 
-    def future = journalDao
-      .getMessagesAsPersistentReprWithBatch(
-        persistenceId,
-        fromSequenceNr,
-        toSequenceNr,
-        journalPluginConfig.replayBatchSize,
-        journalPluginConfig.replayBatchRefreshInterval.map(_ -> system.scheduler)
-      )
+    def future = (journalPluginConfig.replayBatchRefreshInterval match {
+      case Some(interval) =>
+        journalDao
+          .asInstanceOf[DaoSupport]
+          .getMessagesAsPersistentReprWithStrongReads(
+            persistenceId,
+            fromSequenceNr,
+            toSequenceNr,
+            journalPluginConfig.replayBatchSize,
+            (interval, system.scheduler),
+            recoveryEventTimeout,
+            pluginContext.journalRowWriteDriver.asInstanceOf[StrongRowReads],
+            max
+          )
+      case None =>
+        journalDao.getMessagesAsPersistentReprWithBatch(
+          persistenceId,
+          fromSequenceNr,
+          toSequenceNr,
+          journalPluginConfig.replayBatchSize,
+          journalPluginConfig.replayBatchRefreshInterval.map(_ -> system.scheduler)
+        )
+    })
       .take(max)
       .mapAsync(1)(deserializedRepr => Future.fromTry(deserializedRepr))
       .runForeach(recoveryCallback)
