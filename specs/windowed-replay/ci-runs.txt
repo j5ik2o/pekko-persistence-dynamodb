@@ -1,0 +1,47 @@
+# The quint runs of windowedReplay.qnt (PPD 2.0.0 design, stage 4; /Users/j5ik2o/tmp-ppd-200-design/design.md 5.5).
+# One run per line: <pass|violation> <file> <arguments of quint run>. These are random samples, not proofs.
+# 1. Old, B, E, F, G, Gall: the invariants that every version keeps, R8 for the versions that must keep it.
+pass windowedReplay.qnt --invariants R1 R2 R3 R5 R8kept --max-samples 3000 --max-steps 30 --seed 0x200 --witnesses wStop wContinue wEndShort wGiveUp wDelay wDelayedRead wCatchUp wSucceededAfterWait wSkippedDeleted wHoleEnded wNextWindow wManyWindows
+# 2. G: every invariant but R8any (see 5).
+pass windowedReplay.qnt --init initG --invariants R1 R2 R3 R5 R8 noUnboundedWait --max-samples 5000 --max-steps 30 --seed 0x201
+# 2b. Gall, the version the design takes, with the three-valued strong read: every invariant, with the witnesses of
+#     its own branches (review 2, N7), the waits from a lag alone (review 3, L2), and the refusal to start on a
+#     driver without the strong reads (review 3, H1).
+pass windowedReplay.qnt --init initGall --invariants R1 R2 R3 R5 R8 R8any R8win noUnboundedWait failOnlyOnLag noReplayWithoutCapability --max-samples 40000 --max-steps 30 --seed 0x3a1 --witnesses wStop wContinue wEndShort wGiveUp wDelay wDelayedRead wCatchUp wSucceededAfterWait wSkippedDeleted wNextWindow wManyWindows wGallWaitsBeyondEnd wGallHoleT wGallSuccessAfterLagNotAtEnd wUnknownWaited wFailedOnUnknown wGallWaitsOnLagOnly wGallSuccessAfterLagOnly wRefused wSoftAboveHiddenLive wKnownGap wLiveAboveDeletedDelivered
+# 3 to 20. Negative controls: each one breaks one invariant.
+violation windowedReplay.qnt --init initB --invariant R8 --max-samples 5000 --max-steps 30 --seed 0x200
+violation windowedReplay.qnt --init initF --invariant R8 --max-samples 5000 --max-steps 30 --seed 0x200
+violation windowedReplay.qnt --init initG --invariant R8any --max-samples 5000 --max-steps 30 --seed 0x200
+violation windowedReplay.qnt --init initDeliverDeleted --invariant R3 --max-samples 5000 --max-steps 30 --seed 0x200
+violation windowedReplay.qnt --init initWaitForever --invariant noUnboundedWait --max-samples 5000 --max-steps 30 --seed 0x200
+violation windowedReplay.qnt --init initOld --invariant noUnboundedWait --max-samples 5000 --max-steps 30 --seed 0x200
+violation windowedReplay.qnt --init initSkipEnd --invariant R8 --max-samples 5000 --max-steps 30 --seed 0x200
+violation windowedReplay.qnt --init initE --invariant failOnlyOnLag --max-samples 5000 --max-steps 30 --seed 0x200
+violation windowedReplay.qnt --init initF --invariant failOnlyOnLag --max-samples 5000 --max-steps 30 --seed 0x200
+# review 2: an unknown strong read taken as "no live row" ends the call without the lagging tail (N1).
+violation windowedReplay.qnt --init initUnknownAsAbsent --invariant R8 --max-samples 20000 --max-steps 30 --seed 0x3c1
+# review 1 H2 / review 2 L4: the dropped deleted rows counted against max.
+violation windowedReplay.qnt --init initCountDeletedInCallback --invariant R8 --max-samples 20000 --max-steps 30 --seed 0x3c2
+# review 2 (4.1.1): the mutants of Gall.
+violation windowedReplay.qnt --init initGallOff1 --invariant R8any --max-samples 20000 --max-steps 30 --seed 0x3a2
+violation windowedReplay.qnt --init initGallNoEnd --invariant R8 --max-samples 20000 --max-steps 30 --seed 0x3a3
+violation windowedReplay.qnt --init initGallIndex --invariant R8 --max-samples 20000 --max-steps 30 --seed 0x3a4
+violation windowedReplay.qnt --init initGallCapPlus --invariant R5 --max-samples 20000 --max-steps 30 --seed 0x3a5
+violation windowedReplay.qnt --init initGallLastOnly --invariant R8any --max-samples 20000 --max-steps 30 --seed 0x3b1
+violation windowedReplay.qnt --init initGallLastOnly --invariant R8win --max-samples 20000 --max-steps 30 --seed 0x3b2
+# review 3, L1: each unknown number taken as "no live row".
+violation windowedReplay.qnt --init initPerNum --invariant R8 --max-samples 20000 --max-steps 30 --seed 0x7102
+# review 3, H1: a driver without the strong reads that answers "no live row" instead of refusing to start.
+violation windowedReplay.qnt --init initNoCapAsAbsent --invariant R8 --max-samples 20000 --max-steps 30 --seed 0x3d1
+violation windowedReplay.qnt --init initNoCapAsAbsent --invariant noReplayWithoutCapability --max-samples 20000 --max-steps 30 --seed 0x3d2
+# review 5, L10: rule 5 (remember the live numbers, re-read the top one per wait) with a delete of the previous
+# generation during the replay; the mutant that does not re-read waits on a vanished row and fails without a lag.
+pass windowedReplay.qnt --init initGallMem --invariants R1 R2 R3 R5 R8 R8any R8win noUnboundedWait failOnlyOnLag noReplayWithoutCapability --max-samples 40000 --max-steps 30 --seed 0x5c01 --witnesses wRemembered wVanishedRemembered wSucceededAfterVanish wGallWaitsOnLagOnly wUnknownWaited wFailedOnUnknown
+violation windowedReplay.qnt --init initGallMemNoReread --invariant failOnlyOnLag --max-samples 40000 --max-steps 30 --seed 0x5c02
+# review of PR #1069 (C): with the filter on soft deleted numbers removed, Gall misses a lagging live number below a
+# deleted one (inside a requested delete range): the guarantee before the narrowing is broken on purpose...
+violation windowedReplay.qnt --init initGall --invariant R8anyFull --max-samples 40000 --max-steps 30 --seed 0x6c01
+violation windowedReplay.qnt --init initGall --invariant R8winFull --max-samples 40000 --max-steps 30 --seed 0x6c04
+# ...and the mutant that ends on a returned deleted row misses a live number outside every requested delete range.
+violation windowedReplay.qnt --init initGallStopOnDeleted --invariant R8 --max-samples 40000 --max-steps 30 --seed 0x6c02
+violation windowedReplay.qnt --init initGallStopOnDeleted --invariant R8win --max-samples 40000 --max-steps 30 --seed 0x6c03
