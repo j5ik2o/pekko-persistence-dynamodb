@@ -81,6 +81,12 @@ object JournalProtocolAccess {
 
   def recoverySuccess(highestSequenceNr: Long): Any = JournalProtocol.RecoverySuccess(highestSequenceNr)
 
+  /** The cause of a `ReplayMessagesFailure`, the failure of a replay. */
+  def replayFailure(message: Any): Option[Throwable] = message match {
+    case JournalProtocol.ReplayMessagesFailure(cause) => Some(cause)
+    case _                                            => None
+  }
+
   def replayedPayload(message: Any): Option[Any] = message match {
     case JournalProtocol.ReplayedMessage(repr) => Some(repr.payload)
     case _                                     => None
