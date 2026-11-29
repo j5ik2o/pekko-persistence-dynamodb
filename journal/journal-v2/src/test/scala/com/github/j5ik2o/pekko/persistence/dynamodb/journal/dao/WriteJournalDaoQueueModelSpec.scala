@@ -16,9 +16,11 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao
 
 import org.apache.pekko.NotUsed
-import org.apache.pekko.actor.ActorSystem
+import org.apache.pekko.actor.{ ActorSystem, Terminated }
 import org.apache.pekko.serialization.SerializationExtension
-import org.apache.pekko.stream.scaladsl.{ Flow, Sink, Source }
+import org.apache.pekko.stream.Materializer
+import org.apache.pekko.stream.scaladsl.{ Flow, Keep, Sink, Source }
+import org.apache.pekko.testkit.CallingThreadDispatcher
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{ JournalPluginContext, JournalRow }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.serialization.ByteArrayJournalSerializer
@@ -31,7 +33,7 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatestplus.scalacheck.ScalaCheckDrivenPropertyChecks
 
 import java.util.concurrent.{ ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, Executors }
-import java.util.concurrent.atomic.{ AtomicBoolean, AtomicLong }
+import java.util.concurrent.atomic.{ AtomicBoolean, AtomicLong, AtomicReference }
 import scala.annotation.tailrec
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, ExecutionContext, ExecutionContextExecutorService, Future, Promise, TimeoutException }
@@ -56,6 +58,10 @@ object WriteJournalDaoQueueModelSpec {
     private val gates    = new ConcurrentHashMap[Long, Promise[Long]]()
     private val received = new ConcurrentLinkedQueue[Long]()
     private val opened   = new AtomicBoolean(false)
+    private val reader   = new AtomicReference[Thread]()
+
+    /** The thread that last read the rows of a delete, which the stream of the DAO does just before it offers it. */
+    def deleteReadOn: Option[Thread] = Option(reader.get)
 
     def arrivals: Vector[Long]  = received.asScala.toVector
     def succeed(id: Long): Unit = { gate(id).trySuccess(id); () }
@@ -94,7 +100,10 @@ object WriteJournalDaoQueueModelSpec {
         toSequenceNr: SequenceNumber,
         deleted: Boolean
     ): Source[Seq[JournalRow], NotUsed] =
-      Source.single(Seq(rowOf(persistenceId, toSequenceNr.value)))
+      Source.single(Seq(rowOf(persistenceId, toSequenceNr.value))).map { rows =>
+        reader.set(Thread.currentThread())
+        rows
+      }
   }
 
   def rowOf(persistenceId: PersistenceId, sequenceNr: Long): JournalRow =
@@ -158,8 +167,21 @@ object WriteJournalDaoQueueModelSpec {
     override def reportFailure(cause: Throwable): Unit = underlying.reportFailure(cause)
   }
 
-  /** How long [[QueueUnderTest.offerInOrder]] waits for a queue that does not answer an offer. */
-  private val UnansweredOfferWait: FiniteDuration = 200.millis
+  /** An actor system for the streams that offer writes in order: its materializer runs a stream on the thread that runs
+    * it. The queues of a DAO stay on the actor system of the spec.
+    */
+  final class OfferingStreams(name: String) {
+    private val system = ActorSystem(
+      name,
+      ConfigFactory
+        .parseString(s"""pekko.stream.materializer.dispatcher = "${CallingThreadDispatcher.Id}"""")
+        .withFallback(ConfigFactory.load())
+    )
+
+    val materializer: Materializer = Materializer(system)
+
+    def terminate(): Future[Terminated] = system.terminate()
+  }
 
   /** A DAO with write queues, and the driver that the spec controls. */
   final class QueueUnderTest(
@@ -167,7 +189,7 @@ object WriteJournalDaoQueueModelSpec {
       val writeParallelism: Int,
       val queueParallelism: Int,
       strategy: String = "dropnew"
-  )(implicit system: ActorSystem) {
+  )(implicit system: ActorSystem, offering: OfferingStreams) {
     val driver = new GatedJournalRowWriteDriver(system)
 
     /* The DAO maps the answer of a queue to an offer on this context. */
@@ -200,28 +222,27 @@ object WriteJournalDaoQueueModelSpec {
         index <- Vector.range(0, queueParallelism)
       } yield QueueId(kind, index)
 
-    /** Offers one write of one row. The DAO hands it to its queue asynchronously. */
-    def offer(queue: QueueId, id: Long): Future[Long] = {
+    /** The stream of the DAO that offers one write of one row to its queue. */
+    private def writeOf(queue: QueueId, id: Long): Source[Long, NotUsed] = {
       val persistenceId = persistenceIds(queue.index)
-      val source: Source[Long, NotUsed] = queue.kind match {
+      queue.kind match {
         case Put    => dao.putMessages(Seq(rowOf(persistenceId, id)))
         case Delete => dao.deleteMessages(persistenceId, SequenceNumber(id))
       }
-      source.runWith(Sink.head[Long])
     }
 
-    /** Offers one write and waits until its queue has answered the offer, so that writes offered this way one after
-      * another reach a queue in that order. The DAO maps the answer in two tasks on its execution context. The queue of
-      * Pekko 1.x does not answer an offer that it holds back with `queue-buffer-size = 0`; for such an offer, and for
-      * any other that is not answered, the wait ends after [[UnansweredOfferWait]].
+    /** Offers one write of one row. The DAO hands it to its queue asynchronously. */
+    def offer(queue: QueueId, id: Long): Future[Long] = writeOf(queue, id).runWith(Sink.head[Long])
+
+    /** Offers one write and returns after the DAO has called `offer` of its queue for it, so that writes offered this
+      * way one after another reach a queue in that order. The stream that offers the write runs on the calling thread
+      * ([[OfferingStreams]]), so that call has returned when this method returns. This method does not wait for the
+      * answer of the queue: the queue of Pekko 1.x does not answer an offer that it holds back with
+      * `queue-buffer-size = 0`. A caller waits for what the answer leads to, the arrival of the write at the driver or
+      * the failure of the write.
       */
-    def offerInOrder(queue: QueueId, id: Long): Future[Long] = {
-      val before   = daoContext.count
-      val write    = offer(queue, id)
-      val deadline = UnansweredOfferWait.fromNow
-      while (daoContext.count < before + 2 && !write.isCompleted && deadline.hasTimeLeft()) Thread.sleep(1)
-      write
-    }
+    def offerInOrder(queue: QueueId, id: Long): Future[Long] =
+      writeOf(queue, id).toMat(Sink.head[Long])(Keep.right).run()(offering.materializer)
 
     /** The number of tasks that the DAO has run on its execution context: it grows while queues answer offers. */
     def activity: Long = daoContext.count
@@ -370,12 +391,15 @@ final class WriteJournalDaoQueueModelSpec
 
   private implicit val system: ActorSystem = ActorSystem("write-journal-dao-queue-model-spec")
 
+  private implicit val offering: OfferingStreams = new OfferingStreams("write-journal-dao-queue-model-spec-offering")
+
   /** The threads that offer writes concurrently. */
   private val offerers: ExecutionContextExecutorService =
     ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(8))
 
   override def afterAll(): Unit = {
     offerers.shutdown()
+    Await.result(offering.terminate(), 30.seconds)
     Await.result(system.terminate(), 30.seconds)
     ()
   }
@@ -554,19 +578,21 @@ final class WriteJournalDaoQueueModelSpec
     () => tasks.map(Await.result(_, 30.seconds))
   }
 
-  /** Waits until `count` has not changed for 200ms and `enough` holds, or for 5 seconds. */
-  private def awaitQuiet(enough: => Boolean)(count: => Long): Unit = {
-    val deadline = 5.seconds.fromNow
-    var last     = count
-    var since    = System.nanoTime()
-    while (deadline.hasTimeLeft() && !(enough && System.nanoTime() - since >= 200.millis.toNanos)) {
-      Thread.sleep(5)
-      val now = count
-      if (now != last) {
-        last = now
-        since = System.nanoTime()
+  /** Waits until `count` has not changed for 200ms and `enough` holds. Returns false when that has not happened within
+    * 10 seconds: a write that is still pending is then not known to be accepted or refused.
+    */
+  private def awaitQuiet(enough: => Boolean)(count: => Long): Boolean = {
+    val deadline = 10.seconds.fromNow
+    @tailrec
+    def loop(last: Long, since: Long): Boolean =
+      if (enough && System.nanoTime() - since >= 200.millis.toNanos) true
+      else if (deadline.isOverdue()) false
+      else {
+        Thread.sleep(5)
+        val now = count
+        if (now != last) loop(now, System.nanoTime()) else loop(last, since)
       }
-    }
+    loop(count, System.nanoTime())
   }
 
   /** P-burst: one write per queue holds a slot of it while the driver is stopped, as in section 4.3 of the design, and
@@ -588,12 +614,35 @@ final class WriteJournalDaoQueueModelSpec
       def upper(queue: QueueId): Int   = math.min(offeredTo(queue), capacity + c.writeParallelism - 1)
       def completed: Int               = writes.count(_._3.isCompleted)
       val leastRefused                 = used.map(queue => offeredTo(queue) - upper(queue)).sum
-      awaitQuiet(completed >= leastRefused)(completed + under.driver.arrivals.size + under.activity)
+      val quiet = awaitQuiet(completed >= leastRefused)(completed + under.driver.arrivals.size + under.activity)
+      if (!quiet)
+        fail(
+          s"D6: the queues did not settle within 10 seconds in $c: $completed of ${writes.size} writes are answered, " +
+          s"and at least $leastRefused must be refused. The pending writes are not known to be accepted or refused, " +
+          "so they are not counted."
+        )
 
       // The driver is still stopped, so a write that has completed is one that its queue refused.
-      val (refused, accepted) = writes.partition(_._3.isCompleted)
+      val (refused, pending) = writes.partition(_._3.isCompleted)
       refused.foreach { case (queue, id, write) =>
         withClue(s"D3: write $id of $queue in $c:")(shouldBeFull(write.value.get, c.bufferSize))
+      }
+
+      // A pending write counts as accepted only once it has succeeded.
+      under.driver.open()
+      heads.foreach { case (id, write) =>
+        withClue(s"D4: accepted write $id in $c:")(resultOf(write) shouldBe Success(id))
+      }
+      val accepted = pending.map { case (queue, id, write) =>
+        resultOf(write) match {
+          case Success(`id`) => (queue, id, write)
+          case Failure(_: JournalWriteQueueFullException) =>
+            fail(
+              s"D3, D6: write $id of $queue was not answered while the driver was stopped and was refused afterwards, " +
+              s"in $c, so the queues cannot be counted"
+            )
+          case other => fail(s"D4: accepted write $id of $queue ended with $other in $c")
+        }
       }
       val counts = used.map { queue =>
         Accepted(
@@ -611,13 +660,8 @@ final class WriteJournalDaoQueueModelSpec
         }
       }
 
-      under.driver.open()
-      val expected = heads ++ accepted.map { case (_, id, write) => id -> write }
-      expected.foreach { case (id, write) =>
-        withClue(s"D4: accepted write $id in $c:")(resultOf(write) shouldBe Success(id))
-      }
       withClue(s"D4: each accepted write reached the driver once, and no refused one did, in $c:") {
-        under.driver.arrivals.sorted shouldBe expected.map(_._1).sorted
+        under.driver.arrivals.sorted shouldBe (heads.map(_._1) ++ accepted.map(_._2)).sorted
       }
       counts
     } finally under.close()
@@ -654,6 +698,7 @@ final class WriteJournalDaoQueueModelSpec
 
   "P-burst: concurrent offers are accepted within the range of D6, and no accepted write is lost (D3, D4, D6)" in {
     var cases         = 0
+    var withRoom      = 0
     var aboveLower    = 0
     var atUpper       = 0
     var withRefused   = 0
@@ -661,17 +706,24 @@ final class WriteJournalDaoQueueModelSpec
     forAll(burstCases, minSuccessful(100)) { c =>
       val counts = runBurst(c)
       cases += 1
+      if (counts.exists(q => q.upper > q.lower)) withRoom += 1
       if (counts.exists(q => q.accepted > q.lower)) aboveLower += 1
       if (counts.exists(q => q.upper > q.lower && q.accepted == q.upper)) atUpper += 1
       if (counts.exists(q => q.accepted < q.offered)) withRefused += 1
       if (counts.size > 1) severalQueues += 1
     }
     info(
-      s"$cases cases; accepted above the lower bound $aboveLower, at an upper bound above the lower one $atUpper, " +
-      s"with a refused write $withRefused, with several queues $severalQueues"
+      s"$cases cases; with an upper bound above the lower one $withRoom, accepted above the lower bound $aboveLower, " +
+      s"at an upper bound above the lower one $atUpper, with a refused write $withRefused, " +
+      s"with several queues $severalQueues"
     )
-    withClue("cases that accept more than the lower bound:")(aboveLower should be >= 1)
-    withClue("cases that accept as many as the upper bound:")(atUpper should be >= 1)
+    // A queue can accept more than the lower bound only if its upper bound is higher, which needs write-parallelism of 2
+    // or more and more offers than the buffer holds. The generator does not promise such a case. That a free slot is
+    // used and the upper bound reached is checked without chance by the cases that fill the slots one write at a time.
+    if (withRoom > 0) {
+      withClue("cases that accept more than the lower bound:")(aboveLower should be >= 1)
+      withClue("cases that accept as many as the upper bound:")(atUpper should be >= 1)
+    }
     withClue("cases in which the burst overflows:")(withRefused should be >= 1)
   }
 
@@ -759,6 +811,73 @@ final class WriteJournalDaoQueueModelSpec
     }
   }
 
+  // If the stream ran elsewhere, writes offered one after another could reach a queue in another order, and the cases
+  // that offer them so would fail now and then.
+  "the stream that offers a write in order runs on the calling thread" in {
+    val under = new QueueUnderTest(bufferSize = 1, writeParallelism = 1, queueParallelism = 1)
+    try {
+      under.offerInOrder(QueueId(Delete, 0), 1L)
+      under.driver.deleteReadOn shouldBe Some(Thread.currentThread())
+    } finally under.close()
+  }
+
+  "with free slots, writes offered one after another take them, and the queue accepts up to the upper bound of D6" - {
+    for {
+      bufferSize <- Seq(0, 1, 8)
+      writeParallelism <- Seq(2, 16)
+      kind <- Seq[Kind](Put, Delete)
+    } {
+      s"queue-buffer-size = $bufferSize, write-parallelism = $writeParallelism, kind $kind (D1, D2b, D3, D4, D6)" in {
+        val under = new QueueUnderTest(bufferSize, writeParallelism, queueParallelism = 1)
+        try {
+          val queue    = QueueId(kind, 0)
+          val capacity = math.max(bufferSize, 1)
+          val lower    = capacity
+          val upper    = capacity + writeParallelism - 1
+
+          // The head takes one slot. Each of the next writes takes a free slot, seen at the driver before the next offer.
+          val inSlots = Vector.range(1L, writeParallelism + 1L).map { id =>
+            val write = under.offerInOrder(queue, id)
+            await(s"D2b: write $id found a free slot and did not reach the driver: ${under.driver.arrivals}") {
+              under.driver.arrivals.size >= id
+            }
+            id -> write
+          }
+          under.driver.arrivals shouldBe inSlots.map(_._1)
+
+          // Every slot is taken, so max(n, 1) writes wait and the one after them is refused.
+          val waiting = Vector.range(writeParallelism + 1L, writeParallelism + capacity + 1L).map { id =>
+            id -> under.offerInOrder(queue, id)
+          }
+          val overflow = writeParallelism + capacity + 1L
+          withClue(s"D3, D6: write $overflow:") {
+            shouldBeFull(resultOf(under.offerInOrder(queue, overflow)), bufferSize)
+          }
+          val admitted = inSlots ++ waiting
+          admitted.foreach { case (id, write) => withClue(s"D2: write $id:")(write.value shouldBe None) }
+          under.driver.arrivals shouldBe inSlots.map(_._1)
+
+          // Completing the oldest write frees its slot for the oldest waiting one.
+          admitted.zipWithIndex.foreach { case ((id, write), i) =>
+            under.driver.succeed(id)
+            withClue(s"D4: write $id:")(resultOf(write) shouldBe Success(id))
+            val expected = admitted.take(writeParallelism + i + 1).map(_._1)
+            await(s"D1: after write $id the driver must have received $expected: ${under.driver.arrivals}") {
+              under.driver.arrivals.size >= expected.size
+            }
+            under.driver.arrivals shouldBe expected
+          }
+
+          val accepted = admitted.drop(1).count { case (id, write) => write.value.contains(Success(id)) }
+          withClue("D6: writes accepted after the head:") {
+            accepted should be > lower
+            accepted shouldBe upper
+          }
+        } finally under.close()
+      }
+    }
+  }
+
   "concurrent offers with one write in the driver (the burst rows of section 4.3)" - {
     for {
       bufferSize <- Seq(0, 1, 8, 64)
@@ -819,8 +938,13 @@ final class WriteJournalDaoQueueModelSpec
                 }
               }
               under.driver.open()
-              awaitQuiet(under.driver.arrivals.forall(id => writes.exists(w => w._1 == id && w._2.isCompleted))) {
+              def arrivedAreDone: Boolean =
+                under.driver.arrivals.forall(id => writes.exists(w => w._1 == id && w._2.isCompleted))
+              val quiet = awaitQuiet(arrivedAreDone) {
                 writes.count(_._2.isCompleted) + under.driver.arrivals.size + under.activity
+              }
+              withClue(s"D4: the writes did not settle within 10 seconds; arrived ${under.driver.arrivals}:") {
+                quiet shouldBe true
               }
               val arrivals = under.driver.arrivals
               arrivals.distinct shouldBe arrivals

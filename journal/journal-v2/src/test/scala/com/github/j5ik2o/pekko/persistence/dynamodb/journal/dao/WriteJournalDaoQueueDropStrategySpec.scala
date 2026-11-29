@@ -34,7 +34,11 @@ final class WriteJournalDaoQueueDropStrategySpec extends AnyFreeSpec with Matche
 
   private implicit val system: ActorSystem = ActorSystem("write-journal-dao-queue-drop-strategy-spec")
 
+  private implicit val offering: OfferingStreams =
+    new OfferingStreams("write-journal-dao-queue-drop-strategy-spec-offering")
+
   override def afterAll(): Unit = {
+    Await.result(offering.terminate(), 30.seconds)
     Await.result(system.terminate(), 30.seconds)
     ()
   }
