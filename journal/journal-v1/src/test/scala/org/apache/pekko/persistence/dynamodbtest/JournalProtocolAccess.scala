@@ -30,6 +30,27 @@ object JournalProtocolAccess {
 
   def writeSuccessful: Any = JournalProtocol.WriteMessagesSuccessful
 
+  /** One `WriteMessages` with one `AtomicWrite` of `events`, all of one writer. */
+  def writeAtomically(persistenceId: String, events: Seq[(Long, Any)], writerUuid: String, replyTo: ActorRef): Any =
+    JournalProtocol.WriteMessages(
+      Vector(AtomicWrite(events.map { case (sequenceNr, payload) =>
+        PersistentRepr(payload, sequenceNr, persistenceId, writerUuid = writerUuid)
+      }.toVector)),
+      replyTo,
+      1
+    )
+
+  /** The cause of a `WriteMessagesFailed`, the failure of the whole write. */
+  def writeFailure(message: Any): Option[Throwable] = message match {
+    case JournalProtocol.WriteMessagesFailed(cause, _) => Some(cause)
+    case _                                             => None
+  }
+
+  /** Whether `message` is the reply of one event that failed to be stored, not of one that was rejected. */
+  def isWriteMessageFailure(message: Any): Boolean = message.isInstanceOf[JournalProtocol.WriteMessageFailure]
+
+  def isWriteMessageSuccess(message: Any): Boolean = message.isInstanceOf[JournalProtocol.WriteMessageSuccess]
+
   def replay(persistenceId: String, to: ActorRef): Any =
     JournalProtocol.ReplayMessages(1L, Long.MaxValue, Long.MaxValue, persistenceId, to)
 

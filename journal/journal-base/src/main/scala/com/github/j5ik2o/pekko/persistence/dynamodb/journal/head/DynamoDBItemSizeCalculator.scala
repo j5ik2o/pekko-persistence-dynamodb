@@ -40,6 +40,9 @@ object DynamoDBItemSizeCalculator {
   private val JournalHeadEventAttributeCount: Int = 2
   private val BooleanSizeBytes: Int               = 1
 
+  /** The mark of one write is a 16-byte binary value; a new event carries it, a rewrite by a soft delete does not. */
+  private val WriteTokenValueSizeBytes: Int = 16
+
   def stringSize(value: String): Int = value.getBytes(StandardCharsets.UTF_8).length
 
   /** Numbers take about (significant digits / 2) + 1 bytes; round up by one byte. */
@@ -52,6 +55,26 @@ object DynamoDBItemSizeCalculator {
       columnsDefConfig: JournalColumnsDefConfig,
       partitionKey: String,
       sortKey: String
+  ): Int =
+    itemSize(row, columnsDefConfig, partitionKey, sortKey, countWriteToken = true)
+
+  /** The size of the journal row that the transaction of the JournalHead path puts. That put writes the row without the
+    * mark of a write, so the size counts no write-token, whatever the row.
+    */
+  def journalItemSizeWithoutWriteToken(
+      row: JournalRow,
+      columnsDefConfig: JournalColumnsDefConfig,
+      partitionKey: String,
+      sortKey: String
+  ): Int =
+    itemSize(row, columnsDefConfig, partitionKey, sortKey, countWriteToken = false)
+
+  private def itemSize(
+      row: JournalRow,
+      columnsDefConfig: JournalColumnsDefConfig,
+      partitionKey: String,
+      sortKey: String,
+      countWriteToken: Boolean
   ): Int = {
     val fixed =
       attributeSize(columnsDefConfig.partitionKeyColumnName, stringSize(partitionKey)) +
@@ -61,7 +84,11 @@ object DynamoDBItemSizeCalculator {
       attributeSize(columnsDefConfig.orderingColumnName, numberSize(row.ordering)) +
       attributeSize(columnsDefConfig.deletedColumnName, BooleanSizeBytes) +
       attributeSize(columnsDefConfig.messageColumnName, binarySize(row.message))
-    fixed + row.tags.fold(0)(tags => attributeSize(columnsDefConfig.tagsColumnName, stringSize(tags)))
+    val writeToken =
+      if (countWriteToken && !row.deleted)
+        attributeSize(columnsDefConfig.writeTokenColumnName, WriteTokenValueSizeBytes)
+      else 0
+    fixed + writeToken + row.tags.fold(0)(tags => attributeSize(columnsDefConfig.tagsColumnName, stringSize(tags)))
   }
 
   def journalHeadItemSize(head: JournalHeadRow, columnsDefConfig: JournalHeadColumnsDefConfig): Int = {

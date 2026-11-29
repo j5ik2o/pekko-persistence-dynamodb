@@ -73,6 +73,7 @@ j5ik2o.dynamo-db-journal {
     message-column-name = "message"
     ordering-column-name = "ordering"
     tags-column-name = "tags"
+    write-token-column-name = "write-token"
   }
 }
 ```

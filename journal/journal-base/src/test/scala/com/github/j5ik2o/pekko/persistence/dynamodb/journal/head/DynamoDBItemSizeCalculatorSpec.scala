@@ -85,9 +85,24 @@ final class DynamoDBItemSizeCalculatorSpec extends AnyWordSpec with Matchers {
       tags = tags
     )
 
+  /** The size of the journal row that the JournalHead transaction puts, summed by hand from the DynamoDB size rule.
+    * That transaction puts no write-token, so the size counts none (review of #1055).
+    */
   private def journalRowSize(row: JournalRow): Int = {
-    val key = s"${persistenceId.asString}-${row.sequenceNumber.value}"
-    DynamoDBItemSizeCalculator.journalItemSize(row, journalColumns, key, key)
+    val partitionKey = partitionKeyResolver.resolve(persistenceId, row.sequenceNumber).asString
+    val sortKey      = sortKeyResolver.resolve(persistenceId, row.sequenceNumber).asString
+    def attribute(name: String, valueSize: Int): Int = DynamoDBItemSizeCalculator.stringSize(name) + valueSize
+    attribute(journalColumns.partitionKeyColumnName, DynamoDBItemSizeCalculator.stringSize(partitionKey)) +
+    attribute(journalColumns.sortKeyColumnName, DynamoDBItemSizeCalculator.stringSize(sortKey)) +
+    attribute(
+      journalColumns.persistenceIdColumnName,
+      DynamoDBItemSizeCalculator.stringSize(row.persistenceId.asString)
+    ) +
+    attribute(journalColumns.sequenceNrColumnName, DynamoDBItemSizeCalculator.numberSize(row.sequenceNumber.value)) +
+    attribute(journalColumns.orderingColumnName, DynamoDBItemSizeCalculator.numberSize(row.ordering)) +
+    attribute(journalColumns.deletedColumnName, 1) +
+    attribute(journalColumns.messageColumnName, row.message.length) +
+    row.tags.fold(0)(tags => attribute(journalColumns.tagsColumnName, DynamoDBItemSizeCalculator.stringSize(tags)))
   }
 
   private def headItemSize(messageLengths: Int*): Int =

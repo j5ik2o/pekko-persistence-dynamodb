@@ -127,12 +127,16 @@ final class DynamoDBJournal(config: Config) extends AsyncWriteJournal with Actor
     ): Future[Vector[Try[Seq[JournalRow]]]] =
       Future.traverse(serializer.serialize(atomicWrites).toVector)(_.transform(serialized => Success(serialized)))
 
-    /** Writes the AtomicWrites of one message in parallel.
+    /** Writes the AtomicWrites of one message as one write.
       *
       * The head-less path sends the rows without a JournalHead item, so the JournalHead validation of the plan does not
       * run. Measure the rows here too: a row over 400 KB is a bug in the design of the events, not an error to live
       * with. It fails the whole write before anything is sent, so the actor stops through onPersistFailure and leaves
       * no gap in the sequence numbers.
+      *
+      * The rows of every AtomicWrite that serialized go in one `putMessages`, so the store sees the whole call and a
+      * failed call leaves none of its rows (design (a-3) of #1026). A serialization failure stays the `Failure` of its
+      * own AtomicWrite, as Pekko's reject; when the one write fails, the call fails as a whole.
       */
     def executeInParallel(atomicWrites: immutable.Seq[AtomicWrite])(implicit
         ec: ExecutionContext
@@ -150,15 +154,24 @@ final class DynamoDBJournal(config: Config) extends AsyncWriteJournal with Actor
         firstRowTooLarge match {
           case Some(rejection) => Future.failed(rejection.toJournalHeadException)
           case None =>
-            Future.traverse(serializedWrites) {
-              case Success(rows) =>
-                journalDao
-                  .putMessages(rows).runWith(Sink.head).map(_ => Success(()): Try[Unit]).recoverWith { case ex =>
-                    log.error(ex, "occurred error")
-                    Future.failed(ex)
+            val rows = serializedWrites.collect { case Success(serialized) => serialized }.flatten
+            if (rows.isEmpty) {
+              Future.successful(serializedWrites.map {
+                case Success(_)  => Success(()): Try[Unit]
+                case Failure(ex) => Failure(ex): Try[Unit]
+              })
+            } else {
+              journalDao
+                .putMessages(rows.toSeq).runWith(Sink.head).map { _ =>
+                  serializedWrites.map {
+                    case Success(_)  => Success(()): Try[Unit]
+                    case Failure(ex) => Failure(ex): Try[Unit]
                   }
-              case Failure(ex) =>
-                Future.successful(Failure(ex): Try[Unit])
+                }
+                .recoverWith { case ex =>
+                  log.error(ex, "occurred error")
+                  Future.failed(ex)
+                }
             }
         }
       }

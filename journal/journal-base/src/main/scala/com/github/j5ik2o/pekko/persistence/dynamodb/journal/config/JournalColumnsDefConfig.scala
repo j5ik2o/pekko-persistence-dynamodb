@@ -29,6 +29,28 @@ object JournalColumnsDefConfig extends LoggingSupport {
   val messageColumnNameKey       = "message-column-name"
   val orderingColumnNameKey      = "ordering-column-name"
   val tagsColumnNameKey          = "tags-column-name"
+  val writeTokenColumnNameKey    = "write-token-column-name"
+
+  val defaultWriteTokenColumnName = "write-token"
+
+  private[journal] def requireWriteTokenColumnOfItsOwn(
+      writeTokenColumnName: String,
+      otherColumns: Seq[(String, String)]
+  ): Unit = {
+    if (writeTokenColumnName.isEmpty) {
+      throw new IllegalArgumentException(
+        s"the columns-def.$writeTokenColumnNameKey is empty; " +
+        s"set columns-def.$writeTokenColumnNameKey to the name of a column of its own"
+      )
+    }
+    otherColumns.collectFirst { case (key, name) if name == writeTokenColumnName => key }.foreach { key =>
+      throw new IllegalArgumentException(
+        s"the column of columns-def.$key and the column of columns-def.$writeTokenColumnNameKey have the same name " +
+        "\"" + writeTokenColumnName + "\"; set " +
+        s"columns-def.$writeTokenColumnNameKey to another name"
+      )
+    }
+  }
 
   def fromConfig(config: Config): JournalColumnsDefConfig = {
     logger.debug("config = {}", config)
@@ -59,4 +81,28 @@ final case class JournalColumnsDefConfig(
     messageColumnName: String,
     orderingColumnName: String,
     tagsColumnName: String
-)
+) {
+
+  /** The name of the column that carries the mark of one write, read from the source config; the default name when the
+    * config does not name one.
+    */
+  val writeTokenColumnName: String =
+    if (sourceConfig.hasPath(JournalColumnsDefConfig.writeTokenColumnNameKey))
+      sourceConfig.as[String](JournalColumnsDefConfig.writeTokenColumnNameKey)
+    else JournalColumnsDefConfig.defaultWriteTokenColumnName
+
+  // Keep after the val above, which is null until it runs (docs/design/journal-schema-write-token-check.md).
+  JournalColumnsDefConfig.requireWriteTokenColumnOfItsOwn(
+    writeTokenColumnName,
+    Seq(
+      JournalColumnsDefConfig.partitionKeyColumnNameKey  -> partitionKeyColumnName,
+      JournalColumnsDefConfig.sortKeyColumnNameKey       -> sortKeyColumnName,
+      JournalColumnsDefConfig.persistenceIdColumnNameKey -> persistenceIdColumnName,
+      JournalColumnsDefConfig.sequenceNrColumnNameKey    -> sequenceNrColumnName,
+      JournalColumnsDefConfig.deletedColumnNameKey       -> deletedColumnName,
+      JournalColumnsDefConfig.messageColumnNameKey       -> messageColumnName,
+      JournalColumnsDefConfig.orderingColumnNameKey      -> orderingColumnName,
+      JournalColumnsDefConfig.tagsColumnNameKey          -> tagsColumnName
+    )
+  )
+}

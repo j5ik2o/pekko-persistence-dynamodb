@@ -18,6 +18,7 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal
 import org.apache.pekko.Done
 import org.apache.pekko.actor.{ ActorRef, ActorSystem, Props, Status }
 import org.apache.pekko.persistence._
+import org.apache.pekko.persistence.dynamodbtest.JournalProtocolAccess
 import org.apache.pekko.stream.scaladsl.{ Sink, Source }
 import org.apache.pekko.testkit.TestProbe
 import com.amazonaws.services.dynamodbv2.model.{ AttributeValue, ScanRequest }
@@ -324,6 +325,42 @@ final class PersistenceIdKeyConflictSpec extends AnyWordSpec with Matchers with 
         .getItem
     ).map(_.get("sequence-nr").getN.toLong)
 
+  /** Sends one `WriteMessages` with one `AtomicWrite` of `events` to the journal, as an actor whose recovery read a
+    * lower highest sequence number than the table holds would (#1026). A failure is the failure of the whole write
+    * (`onPersistFailure`), and every event of it must fail and not be rejected (`onPersistRejected`).
+    */
+  private def writeAtomically(mode: Mode, persistenceId: String, events: (Long, String)*): Either[Throwable, Unit] =
+    writeMessages(mode, persistenceId, Seq(events))
+
+  /** Sends one `WriteMessages` with one `AtomicWrite` for each element of `atomicWrites`, as a `persistAll` and a
+    * `persist` that the actor sends together do. The result is read as in `writeAtomically`.
+    */
+  private def writeMessages(
+      mode: Mode,
+      persistenceId: String,
+      atomicWrites: Seq[Seq[(Long, String)]]
+  ): Either[Throwable, Unit] = {
+    val sys = system(mode)
+    recover(mode, persistenceId) // starts the journal plugin actor
+    val journal = Await.result(sys.actorSelection("/system/j5ik2o.dynamo-db-journal").resolveOne(timeout), timeout)
+    val probe   = TestProbe()(sys)
+    val writer  = java.util.UUID.randomUUID().toString
+    journal.tell(JournalProtocolAccess.writeMessages(persistenceId, atomicWrites, writer, probe.ref), probe.ref)
+    val events   = atomicWrites.flatten
+    val reply    = probe.receiveOne(timeout)
+    val perEvent = events.map(_ => probe.receiveOne(timeout))
+    if (reply == JournalProtocolAccess.writeSuccessful) {
+      all(perEvent.map(JournalProtocolAccess.isWriteMessageSuccess)) shouldBe true
+      Right(())
+    } else {
+      val cause = JournalProtocolAccess.writeFailure(reply).getOrElse(fail(s"unexpected reply to a write: $reply"))
+      withClue("each event fails, and is not rejected: ") {
+        all(perEvent.map(JournalProtocolAccess.isWriteMessageFailure)) shouldBe true
+      }
+      Left(cause)
+    }
+  }
+
   private val headDisabled = Mode()
   private val hardDelete   = Mode(softDelete = false)
   private val headEnabled  = Mode(headEnabled = true)
@@ -443,6 +480,78 @@ final class PersistenceIdKeyConflictSpec extends AnyWordSpec with Matchers with 
       commandOk(headDisabled, id, Snap("first"))
       commandOk(headDisabled, id, Snap("second"))
       recover(headDisabled, id).snapshot shouldBe Some(1L -> "second")
+    }
+  }
+
+  "a write that repeats a sequence number the same id has already stored (#1026)" should {
+
+    "fail with DuplicateJournalEventsException and keep the stored event when the JournalHead is disabled" in {
+      val id = s"${uniquePrefix("Repeat")}-1"
+      persistOk(headDisabled, id, "e1", "e2")
+
+      writeAtomically(headDisabled, id, 2L -> "e2-of-a-stale-recovery") match {
+        case Left(duplicate: DuplicateJournalEventsException) =>
+          duplicate.persistenceId shouldBe id
+          duplicate.sequenceNrs shouldBe Seq(2L)
+        case other => fail(s"expected DuplicateJournalEventsException, got $other")
+      }
+      val recovered = recover(headDisabled, id)
+      recovered.events shouldBe Vector(1L -> "e1", 2L -> "e2")
+      recovered.lastSequenceNr shouldBe 2L
+    }
+
+    "leave none of the events of a persistAll whose first event repeats a stored one" in {
+      val id = s"${uniquePrefix("RepeatAll")}-1"
+      persistOk(headDisabled, id, "e1", "e2")
+
+      writeAtomically(headDisabled, id, 2L -> "x2", 3L -> "x3", 4L -> "x4") match {
+        case Left(duplicate: DuplicateJournalEventsException) => duplicate.sequenceNrs shouldBe Seq(2L)
+        case other => fail(s"expected DuplicateJournalEventsException, got $other")
+      }
+      storedRows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(1L, 2L)
+      val recovered = recover(headDisabled, id)
+      recovered.events shouldBe Vector(1L -> "e1", 2L -> "e2")
+      recovered.lastSequenceNr shouldBe 2L
+    }
+
+    /** One `WriteMessages` with two `AtomicWrite`s: the first repeats the stored sequence number 2, and the second goes
+      * to the empty key of sequence number 3. The design writes all the AtomicWrites of one call in one `writeRows`
+      * (a-3), so the call fails as a whole, every event of it fails, and the row of 3 is undone. main replaces 2 and
+      * succeeds; with the new condition alone, the AtomicWrites still go to separate writes, the first fails, and the
+      * row of 3 stays.
+      *
+      * Quint: `partialCallNewOnTest` (and `partialCallOldTest`, `partialCallCondOnlyTest`), invariants
+      * `noLeftoverAfterFailedCall`, `noLaterNumberAfterReject`, and `noOverwrite`.
+      */
+    "fail as a whole and leave no event of a later AtomicWrite of the same call" in {
+      val id = s"${uniquePrefix("RepeatPartial")}-1"
+      persistOk(headDisabled, id, "e1", "e2")
+
+      writeMessages(headDisabled, id, Seq(Seq(2L -> "x2"), Seq(3L -> "x3"))) match {
+        case Left(duplicate: DuplicateJournalEventsException) => duplicate.sequenceNrs shouldBe Seq(2L)
+        case other => fail(s"expected DuplicateJournalEventsException, got $other")
+      }
+      Thread.sleep(1000) // a PutItem of 3 that the call did not wait for would land by now
+      storedRows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(1L, 2L)
+      val recovered = recover(headDisabled, id)
+      recovered.events shouldBe Vector(1L -> "e1", 2L -> "e2")
+      recovered.lastSequenceNr shouldBe 2L
+    }
+
+    "fail with DuplicateJournalEventsException and keep a soft deleted event" in {
+      val id = s"${uniquePrefix("RepeatDeleted")}-1"
+      persistOk(headDisabled, id, "e1", "e2")
+      commandOk(headDisabled, id, DeleteTo(1))
+
+      writeAtomically(headDisabled, id, 1L -> "x1") match {
+        case Left(duplicate: DuplicateJournalEventsException) => duplicate.sequenceNrs shouldBe Seq(1L)
+        case other => fail(s"expected DuplicateJournalEventsException, got $other")
+      }
+      storedRows(journalTableName, id) shouldBe Vector(
+        StoredRow(id, 1L, Some(true)),
+        StoredRow(id, 2L, Some(false))
+      )
+      recover(headDisabled, id).events shouldBe Vector(2L -> "e2")
     }
   }
 
