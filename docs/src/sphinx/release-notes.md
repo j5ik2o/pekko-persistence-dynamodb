@@ -5,13 +5,33 @@
 After the owner approves a release, confirm that the selected commit's CI has passed, then create the tag and GitHub release from that exact commit:
 
 ```bash
-git ls-remote --tags origin "refs/tags/v1.4.0" "refs/tags/v1.4.0^{}"
-gh release create v1.4.0 --target <SHA> --generate-notes
+git ls-remote --tags origin "refs/tags/v1.5.0" "refs/tags/v1.5.0^{}"
+gh release create v1.5.0 --target <SHA> --generate-notes
 ```
 
-Replace `v1.4.0` and `<SHA>` with the approved version and commit. If the lookup returns no rows, continue. For a lightweight tag, compare the SHA on its row with `<SHA>`; for an annotated tag, compare the SHA on the `^{}` row. Continue only on a match; otherwise stop. `--target` selects the commit only when `gh release create` creates a missing tag. Confirm that the `publish` workflow succeeds. Tag pushes publish the artifacts to Maven Central automatically. After the new version is on Maven Central, set `mimaPreviousVersion` in `build.sbt` to that version in a pull request, and remove the `mimaBinaryIssueFilters` entries for changes that the new version contains. MiMa in CI compares each published module with that version, so do not set it before the artifacts resolve.
+Replace `v1.5.0` and `<SHA>` with the approved version and commit. If the lookup returns no rows, continue. For a lightweight tag, compare the SHA on its row with `<SHA>`; for an annotated tag, compare the SHA on the `^{}` row. Continue only on a match; otherwise stop. `--target` selects the commit only when `gh release create` creates a missing tag. Confirm that the `publish` workflow succeeds. Tag pushes publish the artifacts to Maven Central automatically. After the new version is on Maven Central, set `mimaPreviousVersion` in `build.sbt` to that version in a pull request, and remove the `mimaBinaryIssueFilters` entries for changes that the new version contains. MiMa in CI compares each published module with that version, so do not set it before the artifacts resolve.
 
-## Unreleased
+## 1.5.0
+
+```{admonition} A change of the default behavior: a new journal event is written only into a key that holds no row
+:class: warning
+
+With the JournalHead disabled (the default), a write that follows a stale highest sequence number, read through the
+`persistence-id` index or the query cache of DAX, used to replace the stored event without a trace. It now fails with
+`DuplicateJournalEventsException`: Pekko calls `onPersistFailure`, the actor stops, and the stored event stays. The
+actor recovers again when it is restarted. DAX users should read {ref}`DAX and journal writes <journal-write-dax>`
+before they upgrade.
+
+Each new journal event carries a new attribute, `write-token` (about 27 bytes per row). It is not a key, and the table
+and index definitions do not change. 1.5.0 reads the rows of older releases as before, and releases up to 1.4.0 read
+the rows of 1.5.0 and ignore `write-token`. The journal fails with an `IllegalArgumentException` when its actor is
+created if `columns-def.write-token-column-name` is empty or equals the name of another journal column; the defaults
+are not affected.
+
+Nodes of 1.4.0 or earlier keep the old condition, so while they run next to nodes of 1.5.0, their writes can still
+replace stored events, and after a rollback the guard is gone. Upgrade every node before you run the key migration
+tools (see the compatibility item below and {ref}`journal writes <journal-write-condition>`).
+```
 
 ```{admonition} Pekko 1.7.1 and Scala 2.13.18
 :class: warning
@@ -21,21 +41,39 @@ pekko-persistence-dynamodb 1.5.0 pulls in Pekko 1.7.1. Align the other Pekko cor
 including the ones that other libraries pull in transitively, to 1.7.1. Projects with their own version
 numbers, such as Pekko HTTP and Pekko Connectors, need a release that is compatible with Pekko 1.7.1, not
 1.7.1 itself: Pekko has long refused to start an ActorSystem when components of different versions are
-present (pekko.fail-mixed-versions = on, already the default in 1.1.1), and that failure appears when the
+present (`pekko.fail-mixed-versions = on`, already the default in 1.1.1), and that failure appears when the
 ActorSystem starts, not at compile time. Users of Scala 2.13 need Scala 2.13.18 or later, whatever build
-tool they use. No migration of stored data is needed, the data format does not change, Java stays at 8 or
-later, and Scala stays at 2.12, 2.13, and 3.
+tool they use. Users of Scala 2.12 and Scala 3 can keep their Scala version. The upgrade of Pekko and Scala
+needs no migration of stored data. Separately, each new journal event that 1.5.0 writes carries the `write-token`
+attribute; see the warning above. Java stays at 8 or later, and Scala stays at 2.12, 2.13, and 3.
 ```
 
-- Pekko 1.7.1 and Scala 2.13.18 / 2.12.21: the library now builds and is tested against Pekko 1.7.1, with
+- Pekko 1.7.1 and Scala 2.13.18 / 2.12.21 (#1054): the library now builds and is tested against Pekko 1.7.1, with
   Scala 2.13.18, 2.12.21, and 3.6.4. The CI job names no longer carry the Scala patch version.
-- Pekko 1.7.1: `queue-overflow-strategy = "dropnew"` keeps working with the same meaning in 1.5.x and
-  2.0.0, and you do not need to change it. Pekko deprecates `OverflowStrategy.dropNew`, which this value uses in 1.x,
-  so the journal logs a notice that says so; 2.0.0 will use `Source.queue(n)`, which Pekko documents as having the
-  same semantics. The values are now compared in the root locale, so `"FAIL"` is also accepted under a Turkish or
-  Azerbaijani default locale, and a value with a dotted capital `İ`, which only those locales accepted, is now refused.
-- Changed: `replay-batch-size` of 0 or less now fails with an `IllegalArgumentException` when the journal or a migration tool reads its config; in 1.4.x, 0 made a replay never finish and a negative value could replay no events although events existed.
-- Changed: a journal whose `write-token-column-name` names the same column as another journal column, or names no column, now fails when the journal schema is built, before anything is written or read; a read-only service that builds the schema stops at its start in the same way. Set `write-token-column-name` to a name of its own.
+- Pekko 1.7.1 (#1054): `queue-overflow-strategy = "dropnew"` keeps working with the same meaning in
+  pekko-persistence-dynamodb 1.5.x and 2.0.0, and you do not need to change it. Pekko deprecates
+  `OverflowStrategy.dropNew`, which this value uses in 1.x, so the journal logs a notice that says so; 2.0.0 will use
+  `Source.queue(n)`, which Pekko documents as having the same semantics. The values are now compared in the root
+  locale, so `"FAIL"` is also accepted under a Turkish or Azerbaijani default locale, and a value with a dotted capital
+  `İ`, which only those locales accepted, is now refused.
+- Changed (#1054): `replay-batch-size` of 0 or less now fails with an `IllegalArgumentException` when the journal
+  actor is created, as it reads its config, and when a migration tool reads its config. Persistent actors that use the
+  journal then do not finish their recovery, and the log shows the exception. In 1.4.x, 0 made a replay never finish,
+  and a negative value could replay no events although events existed.
+- Changed (#1026): the journal now fails with an `IllegalArgumentException` when its journal actor is created, as it
+  reads its config, if `columns-def.write-token-column-name` (default `"write-token"`) is empty or equals the name of
+  one of the eight other journal columns (`partition-key-column-name`, `sort-key-column-name`,
+  `persistence-id-column-name`, `sequence-nr-column-name`, `deleted-column-name`, `message-column-name`,
+  `ordering-column-name`, `tags-column-name`), compared case-sensitively. This happens before anything is written or
+  read, also in a service that only replays events, and `JournalKeyMigration`, `JournalHeadMigration`, and
+  `JournalHeadPreflight` stop in the same way when they read the config. The defaults are not affected; only a
+  configuration that already names one of its journal columns `"write-token"`, or that sets an empty name, is refused.
+  A `JournalSchema` that you build yourself with the constructor or the `apply` of ten arguments, or a
+  `JournalColumnsDefConfig` that you build yourself, is refused in the same way when it is built. The message names
+  the keys under `j5ik2o.dynamo-db-journal`, for example `the column of columns-def.message-column-name and the column
+  of columns-def.write-token-column-name have the same name "write-token"; set columns-def.write-token-column-name to
+  another name`, or `the columns-def.write-token-column-name is empty; set columns-def.write-token-column-name to the
+  name of a column of its own`. Set `write-token-column-name` to a name that no other column uses.
 
 - Key migration tools (#1028): `--max-rate` must be a finite number of at least 0.001; a lower value made the rate
   limiter stop pacing after its first request, and `Infinity` did not limit at all. A row under an unknown key names
@@ -57,6 +95,50 @@ later, and Scala stays at 2.12, 2.13, and 3.
 - Key migration tools (#1041): `--segments` and `--parallelism` must be whole numbers from 1 to 1000. The scan of the
   moves and of the dry-run starts one thread for each segment at once, and the rows are then moved or checked with up
   to `--parallelism` threads, so a larger value could exhaust the memory of the JVM while it starts the threads.
+- Journal writes (#1026), a change of the default behavior: with the JournalHead disabled (the default), a new event is
+  written only into a key that holds no row. A write that follows a stale highest sequence number, read through the
+  eventually consistent `persistence-id` index or the query cache of DAX, used to replace the stored event without a
+  trace; it now fails with `DuplicateJournalEventsException`, as with the JournalHead enabled. A row of another
+  `persistenceId` fails it with `KeyConflict`, as before, and so does a row of the same `persistenceId` at another
+  sequence number, which only a sort key resolver of your own that ignores the sequence number gives and which used to
+  be replaced. Pekko calls `onPersistFailure`, the actor stops, and the stored event stays; the actor recovers again
+  when it is restarted. Replays still read the index, so a recovery can still miss events. The JournalHead path does
+  not change. See {ref}`journal writes <journal-write-condition>`.
+- Journal writes (#1026): with the JournalHead disabled, the `AtomicWrite`s of one call of `asyncWriteMessages` go in
+  one write, and a failed write deletes every new event that it may have written, also when a `PutItem` failed for a
+  reason other than the condition (it used to fail at the first failure and leave the rows that were written). The
+  failure is reported once every row has a result, so it can come later. A refused row costs one strongly consistent
+  `GetItem` and a deleted row one conditional `DeleteItem`; a write that succeeds sends the same requests as before. A
+  failed write now reaches DynamoDB Streams and Kinesis Data Streams as an insert and a remove of each deleted row.
+- Stored rows (#1026): each new journal event carries the attribute `write-token`, a 16-byte Binary value that marks
+  the row of one write, about 27 bytes per row. The plugin uses it only while the write runs, to count a row that a
+  resent request already wrote as written and to delete only its own rows in an undo. Its name is
+  `columns-def.write-token-column-name`. A soft delete rewrites a row without it. It is not a key, and the table and
+  index definitions do not change; it appears in the stream records, and in the `persistence-id` index when the index
+  projects all attributes.
+- Compatibility with older releases (#1026): 1.5.0 reads the rows of every older release as before, and releases up to
+  1.4.0 read the rows of 1.5.0 and ignore `write-token`. Nodes of 1.4.0 or earlier keep the old condition, so while they
+  run next to nodes of 1.5.0, their writes can still replace stored events; upgrade every node before you run the key
+  migration tools. After a rollback, the guard is gone. The public API adds
+  `JournalColumnsDefConfig.writeTokenColumnName`, `JournalSchema.writeToken`, and
+  `JournalRowCodec.encode(row, key, writeToken)`, and keeps the existing `apply`, `copy`, and `encode`. The factory
+  `JournalSchema(tableName, journalRowsIndexName, columns)` and `JournalSchema.fromPluginConfig` carry the configured
+  name; a `JournalSchema` made with the constructor of its ten attribute names, or with `copy`, carries the default
+  name `write-token`.
+- DAX users (#1026): a recovery that reads a highest sequence number from the query cache of DAX now makes the next
+  write fail, and an actor that recovers, writes, and recovers again within the TTL of the query cache (5 minutes by
+  default), for example after a passivation or a rebalance, fails on every recovery until the cached result expires,
+  also without a key migration. A cached empty result does this to a new `persistenceId` too. Set `query-ttl-millis` to
+  0 in the parameter group of the DAX cluster of the journal, or restart the actor with a backoff longer than that TTL
+  ({ref}`DAX and journal writes <journal-write-dax>`). DAX was not measured with this change. Sending these queries
+  around DAX is tracked in [#1050](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1050).
+- Timeouts (#1026): a failed write runs its `PutItem`s, the `GetItem`s of its refused rows, and the `DeleteItem`s of its
+  undo one step after another, and with the default settings (no `api-call-timeout`, a Netty `read-timeout` of 30
+  seconds) it can take longer than the `call-timeout` of the circuit breaker of Pekko (10 seconds). The actor then
+  stops while the write runs, and a recovery on another node can replay rows that the undo deletes later. Set
+  `api-call-timeout` (or the timeout of your `client-version`) explicitly, so that the longest requests of the three
+  steps add up to less than `call-timeout`, and stop persistent actors in Cluster Sharding with a stop message of your
+  own. {ref}`Journal writes <journal-write-condition>` gives the setting of each `client-version`.
 
 ## 1.4.0
 
