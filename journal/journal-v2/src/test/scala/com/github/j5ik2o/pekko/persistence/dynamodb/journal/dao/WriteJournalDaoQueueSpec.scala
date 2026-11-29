@@ -184,6 +184,24 @@ final class WriteJournalDaoQueueSpec extends AnyFreeSpec with Matchers with Befo
     loop()
   }
 
+  /** Offers writes until the shut-down queue refuses one as closed. Until the queue stops, a write can be accepted and
+    * never complete, or be refused because such writes fill the buffer; both are retried. Any other failure ends the
+    * wait.
+    */
+  private def awaitStoppedQueueFailure(dao: WriteJournalDaoImpl): Throwable = {
+    val deadline = 10.seconds.fromNow
+    @tailrec
+    def loop(): Throwable =
+      Try(Await.result(dao.putMessages(Seq(row)).runWith(Sink.head), 500.millis)) match {
+        case Failure(_: TimeoutException | _: JournalWriteQueueFullException) if deadline.hasTimeLeft() =>
+          Thread.sleep(50); loop()
+        case Failure(cause)              => cause
+        case _ if deadline.hasTimeLeft() => Thread.sleep(50); loop()
+        case other                       => fail(s"the write queue stayed open: $other")
+      }
+    loop()
+  }
+
   /** Waits until one of the concurrent offers reports a full queue. The fail strategy also stops the queue, so the
     * other offers may never complete.
     */
@@ -268,6 +286,74 @@ final class WriteJournalDaoQueueSpec extends AnyFreeSpec with Matchers with Befo
       next shouldBe a[JournalWriteQueueClosedException]
       next.getCause should not be null
       next.getCause shouldBe a[StreamDetachedException]
+    } finally {
+      driver.release()
+      dao.dispose()
+    }
+  }
+
+  // The type of the cause is a detail of the Pekko queue, which stage 2 of 2.0.0 replaces for dropnew (design of
+  // 2.0.0, section 4.2). What a caller keeps is the typed failure with a cause.
+  "dropnew refuses the writes after dispose() as closed, and keeps a cause" in {
+    val dao = newDao(new NoopJournalRowWriteDriver(system), bufferSize = 1, overflowStrategy = Some("dropnew"))
+    try {
+      dao.dispose()
+
+      val first = awaitStoppedQueueFailure(dao)
+      first shouldBe a[JournalWriteQueueClosedException]
+      first.getCause should not be null
+
+      // The queue stays closed: each later write is refused the same way.
+      (1 to 20).foreach { attempt =>
+        withClue(s"write $attempt after the queue was seen closed:") {
+          val failure = Await.result(dao.putMessages(Seq(row)).runWith(Sink.head).failed, 10.seconds)
+          failure shouldBe a[JournalWriteQueueClosedException]
+          failure.getCause should not be null
+        }
+      }
+    } finally dao.dispose()
+  }
+
+  // Pekko 2.0 cannot create a queue of size 0, so stage 2 of 2.0.0 reads 0 as 1 (design of 2.0.0, section 4.4).
+  "dropnew with queue-buffer-size = 0 accepts one write while the driver is stopped, and refuses the next" in {
+    val driver = new BlockingJournalRowWriteDriver(system)
+    val dao    = newDao(driver, bufferSize = 0, overflowStrategy = Some("dropnew"))
+    def refusedAsFull(failure: Throwable): Unit = {
+      failure match {
+        case full: JournalWriteQueueFullException =>
+          full.bufferSize shouldBe 0
+          full.getCause shouldBe null
+          val message = full.getMessage
+          message should include("queue-buffer-size")
+          // The message reports the configured 0, not the size that the queue uses. 1.5.0 writes "(0 elements)";
+          // section 4.4 of the 2.0.0 design writes "queue-buffer-size = 0" for stage 2.
+          withClue(s"the message reports the configured value 0: $message:") {
+            (message.contains("(0 elements)") || message.contains("queue-buffer-size = 0")) shouldBe true
+          }
+        case other => fail(s"expected JournalWriteQueueFullException, but was $other")
+      }
+      ()
+    }
+    try {
+      // The first write holds the single mapAsync slot.
+      val first = dao.putMessages(Seq(row)).runWith(Sink.head)
+      Await.result(driver.started, 10.seconds)
+
+      val offered  = Vector.fill(10)(dao.putMessages(Seq(row)).runWith(Sink.head))
+      val deadline = 10.seconds.fromNow
+      while (offered.count(_.isCompleted) < 9 && deadline.hasTimeLeft()) Thread.sleep(10)
+      Thread.sleep(200) // the one accepted write must stay accepted
+      val (completed, accepted) = offered.partition(_.isCompleted)
+      accepted should have size 1
+      completed.foreach(write => refusedAsFull(write.value.get.failed.get))
+
+      // With one write waiting, the next one is refused.
+      refusedAsFull(Await.result(dao.putMessages(Seq(row)).runWith(Sink.head).failed, 10.seconds))
+      accepted.head.isCompleted shouldBe false
+
+      driver.release()
+      Await.result(first, 10.seconds) shouldBe 1L
+      Await.result(accepted.head, 10.seconds) shouldBe 1L
     } finally {
       driver.release()
       dao.dispose()

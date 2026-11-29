@@ -141,11 +141,28 @@ object QueueOverflowStrategySettingSpec {
     }
   }
 
-  def chosenName(answer: Either[String, (OverflowStrategy, Option[String])]): Option[String] =
-    answer.toOption.map(_._1.getClass.getSimpleName)
+  /** The six values of `queue-overflow-strategy`, each with the type of PPD that it selects (design of 2.0.0, section
+    * 4.7). `name` of a type is the value as the setting writes it, in lower case.
+    */
+  val Types: Seq[(String, QueueOverflowStrategy)] = Seq(
+    "drophead"     -> QueueOverflowStrategy.DropHead,
+    "droptail"     -> QueueOverflowStrategy.DropTail,
+    "dropbuffer"   -> QueueOverflowStrategy.DropBuffer,
+    "dropnew"      -> QueueOverflowStrategy.DropNew,
+    "fail"         -> QueueOverflowStrategy.Fail,
+    "backpressure" -> QueueOverflowStrategy.Backpressure
+  )
+
+  /** A name that 1.4.0 used, as `name` of the type of PPD writes it. */
+  def settingName(oldName: String): String = oldName.toLowerCase(Locale.ROOT)
+
+  def chosenName(answer: Either[String, (QueueOverflowStrategy, Option[String])]): Option[String] =
+    answer.toOption.map(_._1.name)
 }
 
-/** `queue-overflow-strategy` of 1.5.0 (design sections 3.4, 3.5, 6.1 I2 and I3, tests T1 to T3).
+/** `queue-overflow-strategy` of 1.5.0 (design sections 3.4, 3.5, 6.1 I2 and I3, tests T1 to T3). Since stage 1 of 2.0.0
+  * (design section 4.7), `parse` returns a type of PPD, [[QueueOverflowStrategy]], instead of a strategy of Pekko,
+  * because Pekko 2.0 has no strategy for `dropnew`.
   *
   * The expected answers come from the matching of 1.4.0, copied into [[QueueOverflowStrategySettingSpec.old]] with the
   * locale as an argument, never from the expression that the implementation uses.
@@ -162,7 +179,7 @@ final class QueueOverflowStrategySettingSpec extends AnyFreeSpec with Matchers {
       var kelvinBoth = 0 // the Kelvin sign, and both versions choose Backpressure
       Inputs.foreach { case (value, locale) =>
         withClue(s"value ${show(value)}, locale $locale:") {
-          val before = old(value, locale)
+          val before = old(value, locale).map(settingName)
           val answer = QueueOverflowStrategySetting.parse(value)
           val after  = chosenName(answer)
 
@@ -180,13 +197,13 @@ final class QueueOverflowStrategySettingSpec extends AnyFreeSpec with Matchers {
             if (after.isEmpty && value.contains(DottedCapitalI)) lost += 1
           }
 
-          if (value.contains(Kelvin) && before.contains("Backpressure") && after.contains("Backpressure"))
+          if (value.contains(Kelvin) && before.contains("backpressure") && after.contains("backpressure"))
             kelvinBoth += 1
 
           answer match {
             // P3: the notice comes with DropNew only, and it is the text of section 3.4
             case Right((strategy, notice)) =>
-              if (strategy.getClass.getSimpleName == "DropNew") notice shouldBe Some(DropNewNotice)
+              if (strategy == QueueOverflowStrategy.DropNew) notice shouldBe Some(DropNewNotice)
               else notice shouldBe None
             // P4: the refusal names the value and the six values that are accepted
             case Left(message) =>
@@ -198,11 +215,12 @@ final class QueueOverflowStrategySettingSpec extends AnyFreeSpec with Matchers {
         }
       }
       info(
-        s"${Inputs.size} inputs; P1 premise per name ${OldNames.map(n => s"$n ${premiseP1(n)}").mkString(", ")}; " +
+        s"${Inputs.size} inputs; P1 premise per name " +
+        s"${OldNames.map(settingName).map(n => s"$n ${premiseP1(n)}").mkString(", ")}; " +
         s"gained $gained, lost $lost, Kelvin with Backpressure in both $kelvinBoth"
       )
       withClue(s"P1 premise per name $premiseP1:") {
-        OldNames.foreach(name => premiseP1(name) should be >= 1)
+        OldNames.foreach(name => premiseP1(settingName(name)) should be >= 1)
       }
       withClue("1.4.0 refused and 1.5.0 accepts (an I under tr or az):")(gained should be >= 1)
       withClue("1.4.0 accepted and 1.5.0 refuses (a dotted capital I under tr or az):")(lost should be >= 1)
@@ -210,12 +228,28 @@ final class QueueOverflowStrategySettingSpec extends AnyFreeSpec with Matchers {
     }
 
     "T1: refuses or accepts the fixed values as the design says" in {
-      chosenName(QueueOverflowStrategySetting.parse("dropnew")) shouldBe Some("DropNew")
+      chosenName(QueueOverflowStrategySetting.parse("dropnew")) shouldBe Some("dropnew")
       QueueOverflowStrategySetting.parse("FA" + DottedCapitalI + "L") shouldBe a[Left[_, _]]
-      chosenName(QueueOverflowStrategySetting.parse("bac" + Kelvin + "pressure")) shouldBe Some("Backpressure")
+      chosenName(QueueOverflowStrategySetting.parse("bac" + Kelvin + "pressure")) shouldBe Some("backpressure")
       Seq(" fail", "fail ", "", "dropne", "dropnew2").foreach { value =>
         withClue(show(value))(QueueOverflowStrategySetting.parse(value) shouldBe a[Left[_, _]])
       }
+    }
+
+    "returns each of the six types of PPD for its value in any case, with the notice for dropnew only" in {
+      Types.foreach { case (value, strategy) =>
+        withClue(s"value $value:") {
+          strategy.name shouldBe value
+          val notice = if (value == "dropnew") Some(DropNewNotice) else None
+          Seq(value, value.toUpperCase(Locale.ROOT), value.capitalize).foreach { written =>
+            withClue(s"written ${show(written)}:") {
+              QueueOverflowStrategySetting.parse(written) shouldBe Right((strategy, notice))
+            }
+          }
+        }
+      }
+      Types.map(_._2).distinct should have size 6
+      Types.map(_._1) shouldBe OldNames.map(settingName)
     }
 
     "T2: gives the same answers whatever the default locale of the JVM is" in {

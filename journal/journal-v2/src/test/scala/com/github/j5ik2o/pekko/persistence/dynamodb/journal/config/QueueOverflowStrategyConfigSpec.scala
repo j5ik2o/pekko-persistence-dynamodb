@@ -74,20 +74,29 @@ object QueueOverflowStrategyConfigSpec {
 }
 
 /** What `JournalPluginConfig.fromConfig` does with `queue-overflow-strategy` in 1.5.0 (design sections 3.4 and 3.5;
-  * tests T2 and T4). These tests are in journal-v2 because `fromConfig` checks classes that the test class path of
-  * journal-base does not have.
+  * tests T2 and T4). Since stage 1 of 2.0.0 (design section 4.7), `JournalPluginConfig.queueOverflowStrategy` is a type
+  * of PPD, [[QueueOverflowStrategy]]; the setting keeps its string values. These tests are in journal-v2 because
+  * `fromConfig` checks classes that the test class path of journal-base does not have.
   */
 final class QueueOverflowStrategyConfigSpec extends AnyFreeSpec with Matchers {
   import QueueOverflowStrategyConfigSpec._
 
   private val Turkish = Locale.forLanguageTag("tr")
 
-  private def strategyOf(value: String): String =
+  private def strategyOf(value: String): QueueOverflowStrategy =
     JournalPluginConfig
       .fromConfig(journalConfig(s"""queue-overflow-strategy = "$value""""))
       .queueOverflowStrategy
-      .getClass
-      .getSimpleName
+
+  /** The six values of the setting, each with the type that it selects. */
+  private val Types: Seq[(String, QueueOverflowStrategy)] = Seq(
+    "drophead"     -> QueueOverflowStrategy.DropHead,
+    "droptail"     -> QueueOverflowStrategy.DropTail,
+    "dropbuffer"   -> QueueOverflowStrategy.DropBuffer,
+    "dropnew"      -> QueueOverflowStrategy.DropNew,
+    "fail"         -> QueueOverflowStrategy.Fail,
+    "backpressure" -> QueueOverflowStrategy.Backpressure
+  )
 
   "queue-overflow-strategy" - {
 
@@ -95,14 +104,42 @@ final class QueueOverflowStrategyConfigSpec extends AnyFreeSpec with Matchers {
       val before = Locale.getDefault
       withDefaultLocale(Turkish) {
         "I".toLowerCase shouldBe 0x131.toChar.toString
-        strategyOf("FAIL") shouldBe "Fail"
+        strategyOf("FAIL") shouldBe QueueOverflowStrategy.Fail
       }
       Locale.getDefault shouldBe before
     }
 
     "T2: fail selects Fail under a Turkish default locale (holds on 1.4.0)" in {
       withDefaultLocale(Turkish) {
-        strategyOf("fail") shouldBe "Fail"
+        strategyOf("fail") shouldBe QueueOverflowStrategy.Fail
+      }
+    }
+
+    "each string value of the setting, in any case, quoted or not, selects its type" in {
+      Types.foreach { case (value, strategy) =>
+        Seq(value, value.toUpperCase(Locale.ROOT), value.capitalize).foreach { written =>
+          withClue(s"queue-overflow-strategy = $written:") {
+            strategyOf(written) shouldBe strategy
+            // HOCON also reads the value without quotes, as ConfigHelper of the test module writes it.
+            JournalPluginConfig
+              .fromConfig(journalConfig(s"queue-overflow-strategy = $written"))
+              .queueOverflowStrategy shouldBe strategy
+          }
+        }
+      }
+    }
+
+    "the value of reference.conf selects Fail" in {
+      JournalPluginConfig.fromConfig(journalConfig("")).queueOverflowStrategy shouldBe QueueOverflowStrategy.Fail
+    }
+
+    "copy of JournalPluginConfig keeps the type, and takes each of the six" in {
+      val config = JournalPluginConfig.fromConfig(journalConfig("""queue-overflow-strategy = "droptail""""))
+      config.copy().queueOverflowStrategy shouldBe QueueOverflowStrategy.DropTail
+      Types.foreach { case (_, strategy) =>
+        val copied = config.copy(queueOverflowStrategy = strategy)
+        copied.queueOverflowStrategy shouldBe strategy
+        copied.queueBufferSize shouldBe config.queueBufferSize
       }
     }
 
@@ -117,7 +154,7 @@ final class QueueOverflowStrategyConfigSpec extends AnyFreeSpec with Matchers {
     "T4: dropnew logs one WARN, the notice of section 3.4" in {
       val (config, events) =
         logged(JournalPluginConfig.fromConfig(journalConfig("""queue-overflow-strategy = "dropnew"""")))
-      config.queueOverflowStrategy.getClass.getSimpleName shouldBe "DropNew"
+      config.queueOverflowStrategy shouldBe QueueOverflowStrategy.DropNew
       warnings(events) shouldBe Seq(DropNewNotice)
     }
 
@@ -136,7 +173,7 @@ final class QueueOverflowStrategyConfigSpec extends AnyFreeSpec with Matchers {
         withClue(s"queue-overflow-strategy = $value:") {
           val (config, events) =
             logged(JournalPluginConfig.fromConfig(journalConfig(s"""queue-overflow-strategy = "$value"""")))
-          config.queueOverflowStrategy.getClass.getSimpleName.toLowerCase(Locale.ROOT) shouldBe value
+          config.queueOverflowStrategy.name shouldBe value
           warnings(events) shouldBe empty
         }
       }

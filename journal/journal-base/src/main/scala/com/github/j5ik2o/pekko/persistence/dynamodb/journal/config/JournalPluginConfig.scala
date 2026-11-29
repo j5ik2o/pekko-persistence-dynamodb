@@ -15,7 +15,6 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal.config
 
-import org.apache.pekko.stream.OverflowStrategy
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.CapabilityMatrix
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.{ BackoffConfig, CommonConfigParser }
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.PluginConfig._
@@ -79,6 +78,12 @@ object JournalPluginConfig extends LoggingSupport {
       )
     }
     logger.debug("legacy-config-format = {}", legacyConfigFormat)
+    val queueEnable     = config.as[Boolean](queueEnableKey)
+    val queueBufferSize = config.as[Int](queueBufferSizeKey)
+    if (queueEnable && queueBufferSize < 0)
+      throw new IllegalArgumentException(
+        s"queue-buffer-size is invalid: queue-buffer-size = $queueBufferSize is negative, and no write queue works with a negative queue-buffer-size"
+      )
     val result = JournalPluginConfig(
       legacyConfigFormat,
       sourceConfig = config,
@@ -162,8 +167,8 @@ object JournalPluginConfig extends LoggingSupport {
         ClassCheckUtils.requireClass(classOf[SortKeyResolverProvider], className)
       },
       // ---
-      queueEnable = config.as[Boolean](queueEnableKey),
-      queueBufferSize = config.as[Int](queueBufferSizeKey),
+      queueEnable = queueEnable,
+      queueBufferSize = queueBufferSize,
       queueOverflowStrategy = {
         QueueOverflowStrategySetting.parse(config.as[String](queueOverflowStrategyKey)) match {
           case Right((strategy, notice)) =>
@@ -233,7 +238,7 @@ final case class JournalPluginConfig(
     consistentRead: Boolean,
     queueEnable: Boolean,
     queueBufferSize: Int,
-    queueOverflowStrategy: OverflowStrategy,
+    queueOverflowStrategy: QueueOverflowStrategy,
     queueParallelism: Int,
     writeParallelism: Int,
     writeBackoffConfig: BackoffConfig,
