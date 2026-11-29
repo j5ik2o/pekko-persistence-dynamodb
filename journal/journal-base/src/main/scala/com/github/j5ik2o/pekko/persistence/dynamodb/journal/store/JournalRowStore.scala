@@ -308,8 +308,9 @@ final class JournalRowStore(
         val keys          = entries.map(entry => entry.key.toString)
         Source.failed(WriteRejection.DuplicateJournalKeys(persistenceId, keys).toJournalHeadException)
       } else {
-        // Every request is built before the first one is sent: an encoding failure is the `Failed` outcome of its
-        // row, not a failure of the merge, which would cancel the other rows (design (a-3b), J1 (iii)).
+        // Each row is encoded inside the merge, just before its PutItem is sent, so earlier rows may already be in
+        // flight. The `Try` keeps an encoding failure the `Failed` outcome of its row, not a failure of the merge,
+        // which would cancel the other rows (design (a-3b), J1 (iii)).
         Source(entries)
           .flatMapMerge(
             batchWriteLimit,

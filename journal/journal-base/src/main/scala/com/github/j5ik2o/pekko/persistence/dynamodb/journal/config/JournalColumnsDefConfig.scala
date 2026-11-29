@@ -91,6 +91,7 @@ final case class JournalColumnsDefConfig(
       sourceConfig.as[String](JournalColumnsDefConfig.writeTokenColumnNameKey)
     else JournalColumnsDefConfig.defaultWriteTokenColumnName
 
+  // Keep after the val above, which is null until it runs (docs/design/journal-schema-write-token-check.md).
   JournalColumnsDefConfig.requireWriteTokenColumnOfItsOwn(
     writeTokenColumnName,
     Seq(

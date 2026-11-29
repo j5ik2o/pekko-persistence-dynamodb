@@ -31,6 +31,10 @@ final case class JournalSchema(
     tags: AttributeName
 ) {
 
+  // The check below needs the write-token name, which is not one of the ten fields, so the factory and `copy` hand it
+  // in through a ThreadLocal of the companion (docs/design/journal-schema-write-token-check.md). Keep this val the
+  // first statement of the body: a statement before it that builds a schema would take the name, and a check before
+  // it would read null.
   private val writeTokenName: AttributeName = JournalSchema.takeHandedWriteTokenName()
 
   JournalSchema.requireWriteTokenOfItsOwn(this)
@@ -105,6 +109,9 @@ final case class JournalSchema(
 
 object JournalSchema {
 
+  // Carries the write-token name from `build` to the first statement of the body of the class, on one thread
+  // (docs/design/journal-schema-write-token-check.md). Declare no val that builds a JournalSchema before this one:
+  // the body would run while this field is still null.
   private val handedWriteTokenName = new ThreadLocal[String]
 
   val defaultWriteToken: AttributeName = AttributeName("write-token")
@@ -115,6 +122,8 @@ object JournalSchema {
     if (name == null) defaultWriteToken else AttributeName(name)
   }
 
+  // Takes values, not a by-name block: the caller evaluates every argument before the name is set, so a schema built
+  // inside them cannot take it. The name is removed twice, as the body reads it and here in `finally`.
   private def build(
       writeTokenName: String,
       table: TableName,
