@@ -45,8 +45,12 @@ object JournalRowStoreException {
       val conflictingPersistenceId: Option[String],
       val key: String
   ) extends JournalRowStoreException(
-        s"persistenceId=[$persistenceId]: the journal row for sequence number $sequenceNr was not written because its key ($key) already holds an event of ${conflictingPersistenceId
-            .fold("another persistence id")(id => s"persistenceId=[$id]")}. The two ids resolve to the same key; see https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1009 for the workaround.",
+        conflictingPersistenceId match {
+          case Some(id) =>
+            s"persistenceId=[$persistenceId]: the journal row for sequence number $sequenceNr was not written because its key ($key) already holds an event of persistenceId=[$id]. The two ids resolve to the same key; see https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1009 for the workaround."
+          case None =>
+            s"persistenceId=[$persistenceId]: the journal row for sequence number $sequenceNr was not written because its key ($key) refused the write, and the read of that key after the refusal could not confirm which event it holds."
+        },
         null
       )
 }
