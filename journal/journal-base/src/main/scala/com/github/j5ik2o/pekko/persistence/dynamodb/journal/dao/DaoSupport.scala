@@ -139,7 +139,8 @@ trait DaoSupport {
       batchSize: Int,
       refreshInterval: (FiniteDuration, actor.Scheduler),
       recoveryEventTimeout: Option[FiniteDuration],
-      strongRowReads: StrongRowReads
+      strongRowReads: StrongRowReads,
+      max: Long
   ): Source[Try[PersistentRepr], NotUsed] = {
     val tau: FiniteDuration =
       recoveryEventTimeout.filter(_ > Duration.Zero).getOrElse(FiniteDuration(30, scala.concurrent.duration.SECONDS))
@@ -152,7 +153,9 @@ trait DaoSupport {
         absent: Set[Long],
         unknown: Set[Long],
         unknownRereads: Int,
-        stallSince: Option[Long]
+        stallSince: Option[Long],
+        pendingScanFrom: Option[Long] = None,
+        delivered: Long = 0L
     )
 
     sealed trait ScanDecision
@@ -280,47 +283,95 @@ trait DaoSupport {
               case None =>
                 val lastSeqNr: Option[Long] = rows.lastOption.map(_.sequenceNumber.value)
                 val advancedFrom: Long      = lastSeqNr.map(_ + 1).getOrElse(state.from)
+                val deliveredNow: Long      = state.delivered + reprs.size.toLong
                 if (state.from > toSequenceNr || lastSeqNr.exists(_ >= toSequenceNr)) {
                   Future.successful(
-                    Some((state.copy(from = advancedFrom, control = Stop), reprs)): Option[
+                    Some((state.copy(from = advancedFrom, control = Stop, delivered = deliveredNow), reprs)): Option[
+                      (LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])
+                    ]
+                  )
+                } else if (deliveredNow >= max) {
+                  Future.successful(
+                    Some((state.copy(from = advancedFrom, control = Stop, delivered = deliveredNow), reprs)): Option[
                       (LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])
                     ]
                   )
                 } else if (rows.size == batchSize) {
                   Future.successful(
-                    Some((state.copy(from = advancedFrom, control = Continue, stallSince = None), reprs)): Option[
+                    Some(
+                      (
+                        state
+                          .copy(from = advancedFrom, control = Continue, stallSince = None, delivered = deliveredNow),
+                        reprs
+                      )
+                    ): Option[
                       (LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])
                     ]
                   )
                 } else {
                   val stallSince: Long =
                     if (rows.nonEmpty) batchStartedAt else state.stallSince.getOrElse(batchStartedAt)
-                  scan(advancedFrom, stallSince).map {
-                    case (ScanFinish, nextState) =>
-                      Some((nextState.copy(from = advancedFrom, control = Stop), reprs)): Option[
-                        (LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])
-                      ]
-                    case (ScanWait(Some(failure)), _) =>
-                      throw failure
-                    case (ScanWait(None), nextState) =>
-                      Some(
-                        (
-                          nextState.copy(from = advancedFrom, control = ContinueDelayed, stallSince = Some(stallSince)),
-                          reprs
-                        )
-                      ): Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]
-                  }
+                  Future.successful(
+                    Some(
+                      (
+                        state.copy(
+                          from = advancedFrom,
+                          control = Continue,
+                          stallSince = Some(stallSince),
+                          pendingScanFrom = Some(advancedFrom),
+                          delivered = deliveredNow
+                        ),
+                        reprs
+                      )
+                    ): Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]
+                  )
                 }
             }
           } yield outcome
         }
 
-        state.control match {
-          case Stop     => Future.successful(None)
-          case Continue => retrieveBatch()
-          case ContinueDelayed =>
-            val (delay, scheduler) = refreshInterval
-            org.apache.pekko.pattern.after(delay, scheduler)(retrieveBatch())
+        def runPendingScan(): Future[Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]] = {
+          val nextFrom = state.pendingScanFrom.get
+          val stall    = state.stallSince.getOrElse(System.nanoTime())
+          scan(nextFrom, stall).flatMap {
+            case (ScanFinish, nextState) =>
+              Future.successful(
+                Some(
+                  (
+                    nextState.copy(from = nextFrom, control = Stop, pendingScanFrom = None),
+                    scala.collection.immutable.Seq.empty
+                  )
+                ): Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]
+              )
+            case (ScanWait(Some(failure)), _) =>
+              Future.failed[Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]](failure)
+            case (ScanWait(None), nextState) =>
+              Future.successful(
+                Some(
+                  (
+                    nextState.copy(
+                      from = nextFrom,
+                      control = ContinueDelayed,
+                      stallSince = Some(stall),
+                      pendingScanFrom = None
+                    ),
+                    scala.collection.immutable.Seq.empty
+                  )
+                ): Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]
+              )
+          }
+        }
+
+        if (state.pendingScanFrom.isDefined) {
+          runPendingScan()
+        } else {
+          state.control match {
+            case Stop     => Future.successful(None)
+            case Continue => retrieveBatch()
+            case ContinueDelayed =>
+              val (delay, scheduler) = refreshInterval
+              org.apache.pekko.pattern.after(delay, scheduler)(retrieveBatch())
+          }
         }
       }
       .mapConcat(identity)

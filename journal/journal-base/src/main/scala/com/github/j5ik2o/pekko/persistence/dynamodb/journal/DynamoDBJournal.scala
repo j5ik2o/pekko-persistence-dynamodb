@@ -301,7 +301,8 @@ final class DynamoDBJournal(config: Config) extends AsyncWriteJournal with Actor
             journalPluginConfig.replayBatchSize,
             (interval, system.scheduler),
             recoveryEventTimeout,
-            pluginContext.journalRowWriteDriver.asInstanceOf[StrongRowReads]
+            pluginContext.journalRowWriteDriver.asInstanceOf[StrongRowReads],
+            max
           )
       case None =>
         journalDao.getMessagesAsPersistentReprWithBatch(
