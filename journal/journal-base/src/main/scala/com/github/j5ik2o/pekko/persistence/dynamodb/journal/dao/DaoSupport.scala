@@ -274,7 +274,11 @@ trait DaoSupport {
               batchSize,
               None
             ).runWith(Sink.seq)
-            reprs <- Source(rows.filterNot(_.deleted))
+            batchReturnedAt = System.nanoTime()
+            remaining = math.max(0L, max - state.delivered)
+            reprs <- Source(
+              rows.filterNot(_.deleted).take(math.min(remaining, Int.MaxValue.toLong).toInt)
+            )
               .via(serializer.deserializeFlowWithoutTagsAsTry)
               .runWith(Sink.seq)
             outcome <- reprs.collectFirst { case Failure(e) => e } match {
@@ -310,7 +314,7 @@ trait DaoSupport {
                   )
                 } else {
                   val stallSince: Long =
-                    if (rows.nonEmpty) batchStartedAt else state.stallSince.getOrElse(batchStartedAt)
+                    if (rows.nonEmpty) batchReturnedAt else state.stallSince.getOrElse(batchStartedAt)
                   Future.successful(
                     Some(
                       (
