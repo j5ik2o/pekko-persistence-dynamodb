@@ -22,8 +22,11 @@ import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.ClientVariant
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1.V1ClientAdapter
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal._
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.RowKey
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
+  HardDeleteTombstone,
   JournalRowWriteDriver,
+  KeyedJournalRow,
   PersistenceIdWithSeqNr,
   StrongRowReads,
   StrongRowState
@@ -40,7 +43,8 @@ final class V1JournalRowWriteDriver(
     val asyncClient: Option[AmazonDynamoDBAsync],
     val syncClient: Option[AmazonDynamoDB]
 ) extends JournalRowWriteDriver
-    with StrongRowReads {
+    with StrongRowReads
+    with HardDeleteTombstone {
 
   override def system: ActorSystem = pluginContext.system
 
@@ -76,6 +80,26 @@ final class V1JournalRowWriteDriver(
       persistenceId: PersistenceId,
       sequenceNumber: SequenceNumber
   ): Source[StrongRowState, NotUsed] = store.readRowStrongly(persistenceId, sequenceNumber)
+
+  override private[dynamodb] def getJournalRowsWithKeys(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber,
+      deleted: Boolean
+  ): Source[Seq[KeyedJournalRow], NotUsed] =
+    store
+      .readRowsWithKeys(persistenceId, toSequenceNr, deleted).map(_.map { case (row, key) =>
+        KeyedJournalRow(row, key)
+      })
+
+  override private[dynamodb] def writeTombstone(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      keys: Seq[RowKey]
+  ): Source[Unit, NotUsed] = store.writeTombstone(persistenceId, sequenceNumber, keys)
+
+  override private[dynamodb] def deleteJournalRows(
+      keys: Seq[PersistenceIdWithSeqNr]
+  ): Source[Long, NotUsed] = store.delete(keys)
 
   override def dispose(): Unit = {
     (asyncClient, syncClient) match {
