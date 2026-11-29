@@ -15,11 +15,14 @@
  */
 package org.apache.pekko.persistence.dynamodbtest
 
-import org.apache.pekko.actor.ActorRef
-import org.apache.pekko.persistence.{ AtomicWrite, DeleteMessagesSuccess, JournalProtocol, PersistentRepr }
+import org.apache.pekko.actor.{ ActorRef, ActorSystem }
+import org.apache.pekko.persistence.{ AtomicWrite, DeleteMessagesSuccess, JournalProtocol, Persistence, PersistentRepr }
 
 /** `JournalProtocol` is private to `org.apache.pekko.persistence`, so a test of the journal plugin reaches it here. */
 object JournalProtocolAccess {
+
+  /** The journal plugin actor of the default journal of `system`, started if it is not running yet. */
+  def journalOf(system: ActorSystem): ActorRef = Persistence(system).journalFor(null)
 
   def write(persistenceId: String, sequenceNr: Long, payload: Any, replyTo: ActorRef): Any =
     JournalProtocol.WriteMessages(

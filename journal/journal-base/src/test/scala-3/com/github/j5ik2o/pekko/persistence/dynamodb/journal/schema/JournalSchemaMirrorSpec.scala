@@ -22,8 +22,8 @@ import org.scalatest.matchers.should.Matchers
 
 import scala.deriving.Mirror
 
-/** S9 of the design of the check (#1026): Scala 3 builds a case class from a tuple with `Mirror.fromProduct`, which runs
-  * the constructor, so the check in the body of the schema refuses it as it refuses the constructor.
+/** S9 of the design of the check (#1026): Scala 3 builds a case class from a tuple with `Mirror.fromProduct`, which
+  * runs the constructor, so the check in the body of the schema refuses it as it refuses the constructor.
   */
 final class JournalSchemaMirrorSpec extends AnyFreeSpec with Matchers {
 

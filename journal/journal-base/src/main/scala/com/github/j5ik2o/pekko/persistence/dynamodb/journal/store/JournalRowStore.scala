@@ -25,7 +25,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{
   JournalHeadColumnsDefConfig,
   JournalHeadConfig
 }
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.PersistenceIdWithSeqNr
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{ PersistenceIdWithSeqNr, StrongRowState }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head.{
   DuplicateJournalEventsException,
   DynamoDBItemSizeCalculator,
@@ -125,6 +125,48 @@ final class JournalRowStore(
     } else {
       queryPages(readQuery(persistenceId, fromSequenceNr, toSequenceNr, deleted), max).map(decodeOrThrow)
     }
+  }
+
+  private[dynamodb] def readRowStrongly(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber
+  ): Source[StrongRowState, NotUsed] = {
+    val keys = (keyOf(persistenceId, sequenceNumber) +: legacyKeyOf(persistenceId, sequenceNumber).toVector).distinct
+    Source(keys)
+      .flatMapMerge(
+        keys.size,
+        key =>
+          run(Operation.Get(schema.table, key, consistentRead = true), readBackoffConfig)
+            .map {
+              case OperationResult.Item(Some(item)) =>
+                val storedId      = item.get(schema.persistenceId).collect { case DdbValue.Str(value) => value }
+                val storedSeq     = item.get(schema.sequenceNr).collect { case DdbValue.Num(value) => value.toLong }
+                val storedDeleted = item.get(schema.deleted).collect { case DdbValue.Bool(value) => value }
+                (storedId, storedSeq, storedDeleted) match {
+                  case (Some(id), Some(seq), Some(deleted))
+                      if id == persistenceId.asString && seq == sequenceNumber.value =>
+                    if (deleted) StrongRowState.Absent else StrongRowState.Live
+                  case (Some(_), Some(_), Some(_)) =>
+                    StrongRowState.Absent
+                  case _ =>
+                    StrongRowState.Unknown
+                }
+              case OperationResult.Item(None) =>
+                StrongRowState.Absent
+              case _ =>
+                StrongRowState.Unknown
+            }
+            .recover { case NonFatal(_) => StrongRowState.Unknown }
+      )
+      .fold(StrongRowState.Absent: StrongRowState) { (acc, state) =>
+        (acc, state) match {
+          case (StrongRowState.Live, _)    => StrongRowState.Live
+          case (_, StrongRowState.Live)    => StrongRowState.Live
+          case (StrongRowState.Unknown, _) => StrongRowState.Unknown
+          case (_, StrongRowState.Unknown) => StrongRowState.Unknown
+          case _                           => StrongRowState.Absent
+        }
+      }
   }
 
   def highestSequenceNr(

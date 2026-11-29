@@ -11,6 +11,29 @@ gh release create v1.5.0 --target <SHA> --generate-notes
 
 Replace `v1.5.0` and `<SHA>` with the approved version and commit. If the lookup returns no rows, continue. For a lightweight tag, compare the SHA on its row with `<SHA>`; for an annotated tag, compare the SHA on the `^{}` row. Continue only on a match; otherwise stop. `--target` selects the commit only when `gh release create` creates a missing tag. Confirm that the `publish` workflow succeeds. Tag pushes publish the artifacts to Maven Central automatically. After the new version is on Maven Central, set `mimaPreviousVersion` in `build.sbt` to that version in a pull request, and remove the `mimaBinaryIssueFilters` entries for changes that the new version contains. MiMa in CI compares each published module with that version, so do not set it before the artifacts resolve.
 
+## 1.5.1
+
+- Fixed recovery with `replay-batch-refresh-interval` set. In 1.5.0, a windowed replay could keep
+  querying the persistence-id index when the requested range ended in missing or deleted events.
+  Recovery now finishes once the journal can account for the end of the range.
+- With refresh enabled, an index query that returns fewer than `replay-batch-size` rows before reaching
+  the end of the range or the requested event count triggers strongly consistent `GetItem` calls on the
+  journal table. The journal checks the remaining sequence numbers, starting at the end. It checks both
+  current and legacy keys when they differ. If a live event is still missing from the index, recovery
+  waits for the index and retries. Long gaps can therefore increase read capacity consumption.
+- With refresh enabled, journal startup fails with an `IllegalArgumentException` if a custom write-driver
+  factory returns a driver without strong-read support. Use the built-in driver or remove the refresh
+  setting. If `journal-row-driver-wrapper-class-name` is also set, the journal logs a WARN because strong
+  reads go directly to the underlying driver. A wrapper that redirects operations to a different table
+  can cause recovery to miss events during index lag.
+- Two limitations remain. If the index shows a soft-deleted row at the end of the range, recovery can
+  finish before delivering an earlier live event that the index has yet to show. This can happen when
+  `deleteMessagesTo` left that event behind after an interruption or index lag. Also, if a strong read
+  hangs, `recovery-event-timeout` can stop the actor while the journal request continues until the
+  client timeout.
+- The stored rows and table definitions are unchanged. The default `replay-batch-refresh-interval = null`
+  keeps the 1.5.0 recovery behavior and incurs no extra reads. [Original fix (#1069)](https://github.com/j5ik2o/pekko-persistence-dynamodb/pull/1069).
+
 ## 1.5.0
 
 ```{admonition} A change of the default behavior: a new journal event is written only into a key that holds no row
