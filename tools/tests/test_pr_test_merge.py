@@ -26,12 +26,13 @@ PR = 7
 
 
 def verify_steps():
-    """The verify step of each job that checks out the test merge."""
+    """The verify step of each job that checks out the test merge, or None where the job or the step is missing."""
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
     tools = yaml.safe_load((ROOT / ".github" / "workflows" / "tools-tests.yml").read_text())
     jobs = {"lint": ci["jobs"]["lint"], "mima": ci["jobs"]["mima"], "test": ci["jobs"]["test"],
-            "quint": ci["jobs"]["quint"], "tools-tests": tools["jobs"]["tools-tests"]}
-    return {name: next(step for step in job["steps"] if step.get("name") == VERIFY_STEP)
+            "quint": ci["jobs"]["quint"], "aislop": ci["jobs"].get("aislop", {"steps": []}),
+            "tools-tests": tools["jobs"]["tools-tests"]}
+    return {name: next((step for step in job["steps"] if step.get("name") == VERIFY_STEP), None)
             for name, job in jobs.items()}
 
 
@@ -255,6 +256,7 @@ class PrTestMergeTests(unittest.TestCase):
 
     def test_every_job_runs_the_same_verify_step(self):
         steps = verify_steps()
+        self.assertEqual([name for name, step in steps.items() if step is None], [], "jobs without the verify step")
         self.assertEqual(len({step["run"] for step in steps.values()}), 1, steps)
 
     def test_verify_step_fails_a_checkout_that_is_not_the_test_merge(self):
