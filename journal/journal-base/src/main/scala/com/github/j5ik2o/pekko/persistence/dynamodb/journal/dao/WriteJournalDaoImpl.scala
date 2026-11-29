@@ -158,23 +158,39 @@ final class WriteJournalDaoImpl(
       .runWith(Sink.ignore)
   }
 
-  private def deleteQueue: (OfferQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])], UniqueKillSwitch) =
-    createQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])] { case (promise, rows) =>
-      internalDeleteStream(promise, rows)
+  /** One request of the delete queues. Both kinds go into the same queues, with the same buffer size, overflow strategy
+    * and failure types (design 5.8 of PPD 2.0.0, M8: a hard delete with the tombstone capability goes into the same
+    * delete queue as the current hard delete, as one request); only the function that runs a request differs.
+    */
+  private sealed trait DeleteRequest {
+    def promise: Promise[Long]
+  }
+
+  private final case class LegacyDeleteRequest(promise: Promise[Long], rows: Seq[PersistenceIdWithSeqNr])
+      extends DeleteRequest
+
+  private final case class HardDeleteRequest(
+      promise: Promise[Long],
+      keys: Seq[PersistenceIdWithSeqNr],
+      capability: HardDeleteTombstone
+  ) extends DeleteRequest
+
+  private def deleteQueue: (OfferQueue[DeleteRequest], UniqueKillSwitch) =
+    createQueue[DeleteRequest] {
+      case LegacyDeleteRequest(promise, rows) => internalDeleteStream(promise, rows)
+      case request: HardDeleteRequest         => internalHardDeleteStream(request)
     }
 
-  private val deleteQueues: Seq[(OfferQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])], UniqueKillSwitch)] =
+  private val deleteQueues: Seq[(OfferQueue[DeleteRequest], UniqueKillSwitch)] =
     for (_ <- 1 to queueParallelism) yield deleteQueue
 
   override def dispose(): Unit = {
     putQueues.foreach { case (_, sw) => sw.shutdown() }
     deleteQueues.foreach { case (_, sw) => sw.shutdown() }
-    hardDeleteQueues.foreach { case (_, sw) => sw.shutdown() }
   }
 
-  private def selectDeleteQueue(
-      persistenceId: PersistenceId
-  ): OfferQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])] = deleteQueues(queueIdFrom(persistenceId))._1
+  private def selectDeleteQueue(persistenceId: PersistenceId): OfferQueue[DeleteRequest] =
+    deleteQueues(queueIdFrom(persistenceId))._1
 
   override def updateMessage(journalRow: JournalRow): Source[Unit, NotUsed] = {
     journalRowDriver.updateMessage(journalRow)
@@ -232,12 +248,6 @@ final class WriteJournalDaoImpl(
       }
     }
 
-  private final case class HardDeleteRequest(
-      promise: Promise[Long],
-      keys: Seq[PersistenceIdWithSeqNr],
-      capability: HardDeleteTombstone
-  )
-
   /** Runs one hard delete request as its own stream, so a stopped queue stream does not stop a request that is already
     * running. Stage 4b-1 does not write a tombstone yet: the request only deletes the remaining rows, in batches of the
     * batch write limit, through the capability, whose delete is the current `JournalRowStore.delete` (design 5.8 of PPD
@@ -261,17 +271,6 @@ final class WriteJournalDaoImpl(
       }
   }
 
-  private def hardDeleteQueue: (OfferQueue[HardDeleteRequest], UniqueKillSwitch) =
-    createQueue[HardDeleteRequest] { request =>
-      internalHardDeleteStream(request)
-    }
-
-  private val hardDeleteQueues: Seq[(OfferQueue[HardDeleteRequest], UniqueKillSwitch)] =
-    for (_ <- 1 to queueParallelism) yield hardDeleteQueue
-
-  private def selectHardDeleteQueue(persistenceId: PersistenceId): OfferQueue[HardDeleteRequest] =
-    hardDeleteQueues(queueIdFrom(persistenceId))._1
-
   private def hardDeleteBy(
       capability: HardDeleteTombstone,
       keys: Seq[PersistenceIdWithSeqNr]
@@ -286,7 +285,7 @@ final class WriteJournalDaoImpl(
             .mapAsync(1) { messages =>
               val promise = Promise[Long]()
               enqueue(
-                selectHardDeleteQueue(messages.head.persistenceId),
+                selectDeleteQueue(messages.head.persistenceId),
                 HardDeleteRequest(promise, messages, capability),
                 promise
               )
@@ -401,7 +400,7 @@ final class WriteJournalDaoImpl(
     Flow[Seq[PersistenceIdWithSeqNr]]
       .mapAsync(writeParallelism) { messages =>
         val promise = Promise[Long]()
-        enqueue(selectDeleteQueue(messages.head.persistenceId), promise -> messages, promise)
+        enqueue(selectDeleteQueue(messages.head.persistenceId), LegacyDeleteRequest(promise, messages), promise)
       }.withAttributes(logLevels)
 
 }
