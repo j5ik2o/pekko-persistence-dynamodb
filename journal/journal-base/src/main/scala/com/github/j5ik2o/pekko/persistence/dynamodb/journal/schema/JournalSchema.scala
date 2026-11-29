@@ -31,12 +31,14 @@ final case class JournalSchema(
     tags: AttributeName
 ) {
 
-  private var customWriteToken: Option[AttributeName] = None
+  private val writeTokenName: AttributeName = JournalSchema.takeHandedWriteTokenName()
+
+  JournalSchema.requireWriteTokenOfItsOwn(this)
 
   /** The name of the attribute that carries the mark of one write. The factory in the companion sets it from the
     * columns config; a schema built directly from the column names carries the default name.
     */
-  def writeToken: AttributeName = customWriteToken.getOrElse(JournalSchema.defaultWriteToken)
+  def writeToken: AttributeName = writeTokenName
 
   def tableSpec: TableSpec = JournalTableSpec.of(this)
 
@@ -52,8 +54,9 @@ final case class JournalSchema(
       message: AttributeName = this.message,
       ordering: AttributeName = this.ordering,
       tags: AttributeName = this.tags
-  ): JournalSchema = {
-    val copied = JournalSchema(
+  ): JournalSchema =
+    JournalSchema.build(
+      writeTokenName.value,
       table,
       journalRowsIndex,
       partitionKey,
@@ -65,9 +68,6 @@ final case class JournalSchema(
       ordering,
       tags
     )
-    copied.customWriteToken = customWriteToken
-    JournalSchema.requireWriteTokenOfItsOwn(copied)
-  }
 
   override def equals(other: Any): Boolean = other match {
     case that: JournalSchema =>
@@ -105,62 +105,85 @@ final case class JournalSchema(
 
 object JournalSchema {
 
+  private val handedWriteTokenName = new ThreadLocal[String]
+
   val defaultWriteToken: AttributeName = AttributeName("write-token")
+
+  private def takeHandedWriteTokenName(): AttributeName = {
+    val name = handedWriteTokenName.get()
+    handedWriteTokenName.remove()
+    if (name == null) defaultWriteToken else AttributeName(name)
+  }
+
+  private def build(
+      writeTokenName: String,
+      table: TableName,
+      journalRowsIndex: IndexName,
+      partitionKey: AttributeName,
+      sortKey: AttributeName,
+      persistenceId: AttributeName,
+      sequenceNr: AttributeName,
+      deleted: AttributeName,
+      message: AttributeName,
+      ordering: AttributeName,
+      tags: AttributeName
+  ): JournalSchema = {
+    handedWriteTokenName.set(writeTokenName)
+    try {
+      new JournalSchema(
+        table,
+        journalRowsIndex,
+        partitionKey,
+        sortKey,
+        persistenceId,
+        sequenceNr,
+        deleted,
+        message,
+        ordering,
+        tags
+      )
+    } finally {
+      handedWriteTokenName.remove()
+    }
+  }
 
   def apply(
       tableName: String,
       journalRowsIndexName: String,
       columns: JournalColumnsDefConfig
-  ): JournalSchema = {
-    val schema = JournalSchema(
-      table = TableName(tableName),
-      journalRowsIndex = IndexName(journalRowsIndexName),
-      partitionKey = AttributeName(columns.partitionKeyColumnName),
-      sortKey = AttributeName(columns.sortKeyColumnName),
-      persistenceId = AttributeName(columns.persistenceIdColumnName),
-      sequenceNr = AttributeName(columns.sequenceNrColumnName),
-      deleted = AttributeName(columns.deletedColumnName),
-      message = AttributeName(columns.messageColumnName),
-      ordering = AttributeName(columns.orderingColumnName),
-      tags = AttributeName(columns.tagsColumnName)
+  ): JournalSchema =
+    build(
+      columns.writeTokenColumnName,
+      TableName(tableName),
+      IndexName(journalRowsIndexName),
+      AttributeName(columns.partitionKeyColumnName),
+      AttributeName(columns.sortKeyColumnName),
+      AttributeName(columns.persistenceIdColumnName),
+      AttributeName(columns.sequenceNrColumnName),
+      AttributeName(columns.deletedColumnName),
+      AttributeName(columns.messageColumnName),
+      AttributeName(columns.orderingColumnName),
+      AttributeName(columns.tagsColumnName)
     )
-    schema.customWriteToken = Some(AttributeName(columns.writeTokenColumnName))
-    requireWriteTokenOfItsOwn(schema)
-  }
 
   /** Refuses a schema whose write-token column shares its name with another column, or has no name: such a schema would
-    * write the mark of a write over that column, or under a name that DynamoDB refuses. The check runs after the name
-    * is set, in the factory and in a copy, because a schema built directly from the column names still carries the
-    * default name while its columns are read. The names are compared as DynamoDB compares attribute names, with the
-    * case distinguished.
+    * write the mark of a write over that column, or under a name that DynamoDB refuses. The names are compared as
+    * DynamoDB compares attribute names, with the case distinguished.
     */
-  private def requireWriteTokenOfItsOwn(schema: JournalSchema): JournalSchema = {
-    val token = schema.writeToken.value
-    if (token.isEmpty) {
-      throw new IllegalArgumentException(
-        s"the ${JournalColumnsDefConfig.writeTokenColumnNameKey} is empty; " +
-        s"set ${JournalColumnsDefConfig.writeTokenColumnNameKey} to the name of a column of its own"
+  private def requireWriteTokenOfItsOwn(schema: JournalSchema): Unit =
+    JournalColumnsDefConfig.requireWriteTokenColumnOfItsOwn(
+      schema.writeToken.value,
+      Seq(
+        JournalColumnsDefConfig.partitionKeyColumnNameKey  -> schema.partitionKey.value,
+        JournalColumnsDefConfig.sortKeyColumnNameKey       -> schema.sortKey.value,
+        JournalColumnsDefConfig.persistenceIdColumnNameKey -> schema.persistenceId.value,
+        JournalColumnsDefConfig.sequenceNrColumnNameKey    -> schema.sequenceNr.value,
+        JournalColumnsDefConfig.deletedColumnNameKey       -> schema.deleted.value,
+        JournalColumnsDefConfig.messageColumnNameKey       -> schema.message.value,
+        JournalColumnsDefConfig.orderingColumnNameKey      -> schema.ordering.value,
+        JournalColumnsDefConfig.tagsColumnNameKey          -> schema.tags.value
       )
-    }
-    val others = Seq(
-      JournalColumnsDefConfig.partitionKeyColumnNameKey  -> schema.partitionKey.value,
-      JournalColumnsDefConfig.sortKeyColumnNameKey       -> schema.sortKey.value,
-      JournalColumnsDefConfig.persistenceIdColumnNameKey -> schema.persistenceId.value,
-      JournalColumnsDefConfig.sequenceNrColumnNameKey    -> schema.sequenceNr.value,
-      JournalColumnsDefConfig.deletedColumnNameKey       -> schema.deleted.value,
-      JournalColumnsDefConfig.messageColumnNameKey       -> schema.message.value,
-      JournalColumnsDefConfig.orderingColumnNameKey      -> schema.ordering.value,
-      JournalColumnsDefConfig.tagsColumnNameKey          -> schema.tags.value
     )
-    others.collectFirst { case (key, name) if name == token => key }.foreach { key =>
-      throw new IllegalArgumentException(
-        s"the column of $key and the column of ${JournalColumnsDefConfig.writeTokenColumnNameKey} have the same name " +
-        "\"" + token + "\"; set " +
-        s"${JournalColumnsDefConfig.writeTokenColumnNameKey} to another name"
-      )
-    }
-    schema
-  }
 
   def fromPluginConfig(config: JournalPluginConfig): JournalSchema =
     JournalSchema(config.tableName, config.getJournalRowsIndexName, config.columnsDefConfig)
