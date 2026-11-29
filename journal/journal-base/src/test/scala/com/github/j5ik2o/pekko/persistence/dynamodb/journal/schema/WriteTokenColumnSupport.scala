@@ -53,16 +53,17 @@ object WriteTokenColumnSupport {
 
   val defaultTokenName: String = defaultWriteTokenColumnName
 
-  /** The refusal of a column that shares its name with the write-token column, word for word as
-    * `requireWriteTokenOfItsOwn` writes it at b7454d0c; the design keeps the wording.
+  /** The refusal of a column that shares its name with the write-token column, with the keys as a user writes them
+    * under the journal config (`columns-def.<key>`), as decided for #1055.
     */
   def clashMessage(key: String, name: String): String =
-    s"the column of $key and the column of $writeTokenColumnNameKey have the same name " + "\"" + name + "\"; set " +
-    s"$writeTokenColumnNameKey to another name"
+    s"the column of columns-def.$key and the column of columns-def.$writeTokenColumnNameKey have the same name " +
+    "\"" + name + "\"; set " + s"columns-def.$writeTokenColumnNameKey to another name"
 
-  /** The refusal of an empty write-token column, word for word as `requireWriteTokenOfItsOwn` writes it at b7454d0c. */
+  /** The refusal of an empty write-token column, with the key as a user writes it (`columns-def.<key>`). */
   val emptyMessage: String =
-    s"the $writeTokenColumnNameKey is empty; set $writeTokenColumnNameKey to the name of a column of its own"
+    s"the columns-def.$writeTokenColumnNameKey is empty; " +
+    s"set columns-def.$writeTokenColumnNameKey to the name of a column of its own"
 
   val tableName: String = "Journal"
   val indexName: String = "GetJournalRowsIndex"

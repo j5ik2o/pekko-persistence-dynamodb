@@ -35,10 +35,10 @@ final class JournalColumnsDefPluginConfigSpec extends AnyFreeSpec with Matchers 
 
   private val tokenName = defaultWriteTokenColumnName
 
-  /** The refusal, word for word as `requireWriteTokenOfItsOwn` writes it at b7454d0c; the design keeps the wording. */
+  /** The refusal, with the keys as a user writes them (`columns-def.<key>`). */
   private def clashMessage(key: String, name: String): String =
-    s"the column of $key and the column of $writeTokenColumnNameKey have the same name " + "\"" + name + "\"; set " +
-    s"$writeTokenColumnNameKey to another name"
+    s"the column of columns-def.$key and the column of columns-def.$writeTokenColumnNameKey have the same name " +
+    "\"" + name + "\"; set " + s"columns-def.$writeTokenColumnNameKey to another name"
 
   private val otherColumnKeys: Seq[String] = Seq(
     partitionKeyColumnNameKey,
