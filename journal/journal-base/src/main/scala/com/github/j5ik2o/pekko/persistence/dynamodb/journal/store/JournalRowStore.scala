@@ -712,28 +712,52 @@ final class JournalRowStore(
     legacyKeyOf(row.persistenceId, row.sequenceNumber) match {
       // The size of the row depends on its key. When the current key and the key of a release up to 1.3.0 disagree
       // about the limit, the row is located first, and the size is checked with the key it is stored under.
-      case Some(legacyKey) if rowTooLarge(row, key).isDefined != rowTooLarge(row, legacyKey).isDefined =>
+      case Some(legacyKey)
+          if rowTooLarge(row, key, countWriteToken = true).isDefined != rowTooLarge(
+            row,
+            legacyKey,
+            countWriteToken = true
+          ).isDefined =>
         rowStateAt(row, key).flatMapConcat { case (storedKey, _) => checkedUpdate(head, row, storedKey) }
       case _ => checkedUpdate(head, row, key)
     }
   }
 
   private def checkedUpdate(head: HeadTable, row: JournalRow, key: RowKey): Source[Unit, NotUsed] =
-    rowTooLarge(row, key) match {
-      case Some(tooLarge) => Source.failed(tooLarge.toJournalHeadException)
-      case None           => updateAttempt(head, row, key, 1, None)
+    rowTooLarge(row, key, countWriteToken = true) match {
+      case None => updateAttempt(head, row, key, 1, None)
+      case Some(_) =>
+        storedRowTokenAt(row, key).flatMapConcat { case (storedKey, storedHasToken) =>
+          rowTooLarge(row, storedKey, countWriteToken = storedHasToken) match {
+            case Some(tooLarge) => Source.failed(tooLarge.toJournalHeadException)
+            case None           => updateAttempt(head, row, storedKey, 1, None)
+          }
+        }
     }
 
   /** The rejection when the journal row of `row` under `key` exceeds the DynamoDB item limit. */
-  private def rowTooLarge(row: JournalRow, key: RowKey): Option[WriteRejection.JournalRowTooLarge] = {
+  private def rowTooLarge(
+      row: JournalRow,
+      key: RowKey,
+      countWriteToken: Boolean
+  ): Option[WriteRejection.JournalRowTooLarge] = {
     def keyPart(name: AttributeName): String =
       key.values.get(name).collect { case DdbValue.Str(value) => value }.getOrElse("")
-    val size = DynamoDBItemSizeCalculator.journalItemSize(
-      row,
-      journalColumns,
-      keyPart(schema.partitionKey),
-      keyPart(schema.sortKey)
-    )
+    val size =
+      if (countWriteToken)
+        DynamoDBItemSizeCalculator.journalItemSize(
+          row,
+          journalColumns,
+          keyPart(schema.partitionKey),
+          keyPart(schema.sortKey)
+        )
+      else
+        DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(
+          row,
+          journalColumns,
+          keyPart(schema.partitionKey),
+          keyPart(schema.sortKey)
+        )
     if (size > JournalHeadLimits.MaxItemSizeBytes)
       Some(
         WriteRejection.JournalRowTooLarge(
@@ -871,14 +895,27 @@ final class JournalRowStore(
     * of another persistence id or sequence number.
     */
   private def readRowState(key: RowKey, row: JournalRow): Source[Option[Boolean], NotUsed] =
+    readStoredRow(key, row).map(_.map(_.get(schema.deleted).contains(DdbValue.Bool(true))))
+
+  private def storedRowTokenAt(row: JournalRow, key: RowKey): Source[(RowKey, Boolean), NotUsed] =
+    readStoredRow(key, row).flatMapConcat {
+      case Some(item) => Source.single(key -> item.contains(schema.writeToken))
+      case None if key == keyOf(row.persistenceId, row.sequenceNumber) =>
+        legacyKeyOf(row.persistenceId, row.sequenceNumber) match {
+          case None => Source.single(key -> false)
+          case Some(legacyKey) =>
+            readStoredRow(legacyKey, row).map(item => legacyKey -> item.exists(_.contains(schema.writeToken)))
+        }
+      case None => Source.single(key -> false)
+    }
+
+  private def readStoredRow(key: RowKey, row: JournalRow): Source[Option[AttributeMap], NotUsed] =
     run(Operation.Get(schema.table, key, consistentRead = true), readBackoffConfig).map {
       case OperationResult.Item(item) =>
-        item
-          .filter(values =>
-            values.get(schema.persistenceId).contains(DdbValue.Str(row.persistenceId.asString)) &&
-            values.get(schema.sequenceNr).contains(DdbValue.Num(BigDecimal(row.sequenceNumber.value)))
-          )
-          .map(_.get(schema.deleted).contains(DdbValue.Bool(true)))
+        item.filter(values =>
+          values.get(schema.persistenceId).contains(DdbValue.Str(row.persistenceId.asString)) &&
+          values.get(schema.sequenceNr).contains(DdbValue.Num(BigDecimal(row.sequenceNumber.value)))
+        )
       case other => throw new IllegalStateException(s"unexpected result for a journal row read: $other")
     }
 
