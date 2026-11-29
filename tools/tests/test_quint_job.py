@@ -1,6 +1,9 @@
 """Tests for the steps of ci.yml that select and run the quint job: the quint outputs
 of "Select PR checks", "Point out code that the specs describe", and
-"Fetch the Rust evaluator". Design: docs/design/quint-in-ci.md."""
+"Fetch the Rust evaluator". Design: docs/design/quint-in-ci.md.
+
+The quint_seed output of "Select PR checks" (#1038, R-12) follows the table of
+"性質（テスト）" in docs/design/quint-scheduled.md."""
 import hashlib
 import io
 import os
@@ -29,6 +32,21 @@ AGGREGATE = ("journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persis
 KEY_PARTS = "base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/model/PersistenceIdKeyParts.scala"
 SNAPSHOT_SORT_KEY = ("snapshot/snapshot-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/snapshot/"
                      "SortKeyResolver.scala")
+SCALA_ROOT = "src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb"
+# The ten places of quint_code in "Select PR checks", written out by hand; for a directory,
+# one file under it.
+QUINT_CODE = (
+    MIGRATION,
+    f"journal/journal-v2/{SCALA_ROOT}/journal/migration/JournalKeyMigration.scala",
+    f"snapshot/snapshot-v2/{SCALA_ROOT}/snapshot/migration/SnapshotKeyMigration.scala",
+    f"journal/journal-base/{SCALA_ROOT}/journal/store/JournalRowStore.scala",
+    AGGREGATE,
+    KEY_PARTS,
+    f"journal/journal-base/{SCALA_ROOT}/journal/PartitionKeyResolver.scala",
+    f"journal/journal-base/{SCALA_ROOT}/journal/SortKeyResolver.scala",
+    f"snapshot/snapshot-base/{SCALA_ROOT}/snapshot/PartitionKeyResolver.scala",
+    SNAPSHOT_SORT_KEY,
+)
 
 
 def step(job, name):
@@ -72,8 +90,7 @@ class Workdir:
                     **values)
 
 
-@unittest.skipUnless(HAVE_PYYAML, PYYAML_REASON)
-class SelectQuintTests(unittest.TestCase):
+class SelectChecks:
     def select(self, paths, event="pull_request"):
         work = Workdir(self)
         (work.root / "paths").write_bytes(b"".join(p.encode() + b"\0" for p in paths))
@@ -87,6 +104,9 @@ class SelectQuintTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return outputs(output.read_text())
 
+
+@unittest.skipUnless(HAVE_PYYAML, PYYAML_REASON)
+class SelectQuintTests(SelectChecks, unittest.TestCase):
     def test_selects_quint_alone_for_a_change_of_specs(self):
         out = self.select(["specs/key-migration/keyMigration.qnt"])
         self.assertEqual((out["scala"], out["tools"], out["quint"]), ("false", "false", "true"))
@@ -129,6 +149,43 @@ class SelectQuintTests(unittest.TestCase):
                 out = self.select([MIGRATION], event=event)
                 self.assertEqual((out["scala"], out["quint"]), ("true", "true"))
                 self.assertNotIn("quint_code_files", out)
+
+
+@unittest.skipUnless(HAVE_PYYAML, PYYAML_REASON)
+class SelectQuintSeedTests(SelectChecks, unittest.TestCase):
+    """R-12: the quint_seed output selects the second seed for specs/, the check tools and
+    ci.yml only, never for the code that the specs describe."""
+
+    def test_selects_the_second_seed_as_the_table_says(self):
+        specs = "specs/key-migration/keyMigration.qnt"
+        # paths: (quint, quint_seed, tools, quint_code_files)
+        table = [
+            ([specs], ("true", "true", "false", None)),
+            (["tools/quint-check-specs.sh"], ("true", "true", "true", None)),
+            (["tools/quint-scheduled-steps.sh"], ("false", "true", "true", None)),
+            (["package.json"], ("true", "true", "false", None)),
+            (["package-lock.json"], ("true", "true", "false", None)),
+            ([".github/workflows/ci.yml"], ("true", "true", "true", None)),
+            ([".github/workflows/quint-scheduled.yml"], ("false", "false", "true", None)),
+            *[([path], ("true", "false", "false", path)) for path in QUINT_CODE],
+            *[([specs, path], ("true", "true", "false", None)) for path in QUINT_CODE],
+            (["README.md"], ("false", "false", "false", None)),
+        ]
+        self.assertEqual(len(QUINT_CODE), 10)
+        for paths, expected in table:
+            with self.subTest(paths=paths):
+                out = self.select(paths)
+                self.assertEqual((out.get("quint"), out.get("quint_seed"), out.get("tools"),
+                                  out.get("quint_code_files")), expected)
+
+    def test_selects_the_second_seed_outside_a_pull_request(self):
+        for event in ("push", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.assertEqual(self.select(["README.md"], event=event).get("quint_seed"), "true")
+
+    def test_passes_the_selection_on_as_a_job_output(self):
+        changes = yaml.safe_load(CI.read_text())["jobs"]["changes"]
+        self.assertEqual(changes["outputs"].get("quint_seed"), "${{ steps.select.outputs.quint_seed }}")
 
 
 @unittest.skipUnless(HAVE_PYYAML, PYYAML_REASON)
