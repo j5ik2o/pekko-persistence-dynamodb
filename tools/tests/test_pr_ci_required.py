@@ -27,6 +27,11 @@ CI = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
 SCALA_LINES = ("2.12", "2.13", "3.6")
 MATRIX = [f"test ({jdk}, {scala})" for jdk in (11, 17, 19) for scala in SCALA_LINES]
 MIMA = [f"mima ({scala})" for scala in SCALA_LINES]
+AISLOP_STEP = "Check aislop"
+# The selections that the changes job can make: tools/ also selects Scala, and quint is independent of both.
+SELECTIONS = [(scala, tools, quint)
+              for scala, tools in (("true", "true"), ("true", "false"), ("false", "false"))
+              for quint in ("true", "false")]
 
 
 def job(name, step, status="completed", conclusion="success", step_conclusion="success"):
@@ -35,9 +40,24 @@ def job(name, step, status="completed", conclusion="success", step_conclusion="s
 
 
 def passed_jobs():
-    return [job("changes", "Select PR checks"), job("lint", "sbt lint")] + \
+    return [job("changes", "Select PR checks"), job("lint", "sbt lint"), job("aislop", AISLOP_STEP)] + \
         [job(name, "sbt mimaReportBinaryIssues") for name in MIMA] + \
         [job(name, "sbt test") for name in MATRIX]
+
+
+def selected(scala, tools, quint):
+    """The environment of the required step and the jobs of a run that passed with this selection."""
+    jobs = passed_jobs() if scala == "true" else \
+        [job("changes", "Select PR checks"), job("aislop", AISLOP_STEP)] + \
+        [job(name, "Validate CI selection") for name in MATRIX]
+    if tools == "true":
+        jobs.append(job("tools / tools-tests", "Check the test counts"))
+    if quint == "true":
+        jobs.append(job("quint", "Check the Quint specs"))
+    result = {"true": "success", "false": "skipped"}
+    env = {"RUN_SCALA": scala, "LINT_RESULT": result[scala], "MIMA_RESULT": result[scala],
+           "RUN_TOOLS": tools, "TOOLS_RESULT": result[tools], "RUN_QUINT": quint, "QUINT_RESULT": result[quint]}
+    return env, jobs
 
 
 def replaced(jobs, new):
@@ -83,7 +103,7 @@ class PrCiRequiredTests(unittest.TestCase):
                         CALLS=str(self.calls), READS=str(self.reads), GITHUB_REPOSITORY="owner/repo",
                         GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1", CHANGES_RESULT="success",
                         RUN_SCALA="true", LINT_RESULT="success", MIMA_RESULT="success",
-                        MATRIX_RESULT="success",
+                        MATRIX_RESULT="success", AISLOP_RESULT="success",
                         RUN_TOOLS="false", TOOLS_RESULT="skipped",
                         RUN_QUINT="false", QUINT_RESULT="skipped")
 
@@ -205,7 +225,7 @@ class PrCiRequiredTests(unittest.TestCase):
         self.assertEqual(reads, 6)
 
     def test_passes_without_lint_and_mima_when_scala_is_out_of_scope(self):
-        self.answer([job("changes", "Select PR checks")] +
+        self.answer([job("changes", "Select PR checks"), job("aislop", AISLOP_STEP)] +
                     [job(name, "Validate CI selection") for name in MATRIX])
         result, reads = self.run_step(RUN_SCALA="false", LINT_RESULT="skipped", MIMA_RESULT="skipped")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -224,7 +244,8 @@ class PrCiRequiredTests(unittest.TestCase):
         self.assertEqual(reads, 1)
 
     def test_passes_with_only_the_quint_job_when_scala_is_out_of_scope(self):
-        self.answer([job("changes", "Select PR checks"), job("quint", "Check the Quint specs")] +
+        self.answer([job("changes", "Select PR checks"), job("quint", "Check the Quint specs"),
+                     job("aislop", AISLOP_STEP)] +
                     [job(name, "Validate CI selection") for name in MATRIX])
         result, reads = self.run_step(RUN_SCALA="false", LINT_RESULT="skipped", MIMA_RESULT="skipped",
                                       RUN_QUINT="true", QUINT_RESULT="success")
@@ -265,6 +286,54 @@ class PrCiRequiredTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(reads, 6)
 
+    def run_afresh(self, jobs, **env):
+        self.calls.unlink(missing_ok=True)
+        self.answer(jobs)
+        return self.run_step(**env)
+
+    def test_passes_every_selection_when_the_aislop_job_passed(self):
+        for selection in SELECTIONS:
+            with self.subTest(scala_tools_quint=selection):
+                env, jobs = selected(*selection)
+                result, reads = self.run_afresh(jobs, **env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(reads, 1)
+
+    def test_fails_every_selection_without_reading_the_api_when_the_aislop_job_did_not_pass(self):
+        for selection in SELECTIONS:
+            for aislop in ("failure", "cancelled", "skipped", ""):
+                with self.subTest(scala_tools_quint=selection, aislop=aislop):
+                    env, jobs = selected(*selection)
+                    result, reads = self.run_afresh(jobs, AISLOP_RESULT=aislop, **env)
+                    self.assertEqual(result.returncode, 1,
+                                     f"required passed although needs.aislop.result is {aislop!r}")
+                    self.assertEqual(reads, 0)
+                    self.assertIn("::error::", result.stdout)
+
+    def test_fails_every_selection_when_the_aislop_job_is_missing(self):
+        for selection in SELECTIONS:
+            with self.subTest(scala_tools_quint=selection):
+                env, jobs = selected(*selection)
+                result, reads = self.run_afresh([j for j in jobs if j["name"] != "aislop"], **env)
+                self.assertEqual(result.returncode, 1, "required passed although the run has no aislop job")
+                self.assertEqual(reads, 6)
+                self.assertIn("::error::A required job or step did not succeed.", result.stdout)
+
+    def test_fails_when_the_aislop_job_or_its_check_step_did_not_succeed(self):
+        bad = {
+            "job failed": job("aislop", AISLOP_STEP, conclusion="failure"),
+            "job cancelled": job("aislop", AISLOP_STEP, conclusion="cancelled"),
+            "job still running": job("aislop", AISLOP_STEP, status="in_progress", conclusion=None),
+            "step failed": job("aislop", AISLOP_STEP, step_conclusion="failure"),
+            "step skipped": job("aislop", AISLOP_STEP, step_conclusion="skipped"),
+            "step missing": job("aislop", "npm ci"),
+        }
+        for case, aislop in bad.items():
+            with self.subTest(case=case):
+                result, reads = self.run_afresh(replaced(passed_jobs(), aislop))
+                self.assertEqual(result.returncode, 1, f"required passed although the {case}")
+                self.assertEqual(reads, 6)
+
 
 def expand(matrix):
     """The combinations that GitHub Actions builds from a strategy.matrix, with its rules for include and exclude.
@@ -296,6 +365,16 @@ def render(name, combo):
             raise AssertionError(f"{name!r} uses matrix.{key}, which the combination {combo} does not have")
         return str(combo[key])
     return re.sub(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", value, name)
+
+
+@unittest.skipUnless(HAVE_PYYAML, PYYAML_REASON)
+class CiRequiredNeedsTests(unittest.TestCase):
+    def test_needs_every_required_job_and_reads_the_result_of_the_aislop_job(self):
+        required = yaml.safe_load(CI.read_text())["jobs"]["required"]
+        self.assertEqual(sorted(required["needs"]),
+                         sorted(["changes", "lint", "mima", "test", "tools", "quint", "aislop"]),
+                         "required.needs is not the list of required jobs, which includes aislop")
+        self.assertEqual(required["env"].get("AISLOP_RESULT"), "${{ needs.aislop.result }}")
 
 
 @unittest.skipUnless(HAVE_PYYAML, PYYAML_REASON)
