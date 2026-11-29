@@ -21,21 +21,38 @@ pekko-persistence-dynamodb 1.5.0 pulls in Pekko 1.7.1. Align the other Pekko cor
 including the ones that other libraries pull in transitively, to 1.7.1. Projects with their own version
 numbers, such as Pekko HTTP and Pekko Connectors, need a release that is compatible with Pekko 1.7.1, not
 1.7.1 itself: Pekko has long refused to start an ActorSystem when components of different versions are
-present (pekko.fail-mixed-versions = on, already the default in 1.1.1), and that failure appears when the
+present (`pekko.fail-mixed-versions = on`, already the default in 1.1.1), and that failure appears when the
 ActorSystem starts, not at compile time. Users of Scala 2.13 need Scala 2.13.18 or later, whatever build
-tool they use. No migration of stored data is needed, the data format does not change, Java stays at 8 or
-later, and Scala stays at 2.12, 2.13, and 3.
+tool they use. Users of Scala 2.12 and Scala 3 can keep their Scala version. No migration of stored data is
+needed, and the data format does not change. Java stays at 8 or later, and Scala stays at 2.12, 2.13, and 3.
 ```
 
-- Pekko 1.7.1 and Scala 2.13.18 / 2.12.21: the library now builds and is tested against Pekko 1.7.1, with
+- Pekko 1.7.1 and Scala 2.13.18 / 2.12.21 (#1054): the library now builds and is tested against Pekko 1.7.1, with
   Scala 2.13.18, 2.12.21, and 3.6.4. The CI job names no longer carry the Scala patch version.
-- Pekko 1.7.1: `queue-overflow-strategy = "dropnew"` keeps working with the same meaning in 1.5.x and
-  2.0.0, and you do not need to change it. Pekko deprecates `OverflowStrategy.dropNew`, which this value uses in 1.x,
-  so the journal logs a notice that says so; 2.0.0 will use `Source.queue(n)`, which Pekko documents as having the
-  same semantics. The values are now compared in the root locale, so `"FAIL"` is also accepted under a Turkish or
-  Azerbaijani default locale, and a value with a dotted capital `İ`, which only those locales accepted, is now refused.
-- Changed: `replay-batch-size` of 0 or less now fails with an `IllegalArgumentException` when the journal or a migration tool reads its config; in 1.4.x, 0 made a replay never finish and a negative value could replay no events although events existed.
-- Changed: a journal whose `write-token-column-name` names the same column as another journal column, or names no column, now fails when the journal schema is built, before anything is written or read; a read-only service that builds the schema stops at its start in the same way. Set `write-token-column-name` to a name of its own.
+- Pekko 1.7.1 (#1054): `queue-overflow-strategy = "dropnew"` keeps working with the same meaning in
+  pekko-persistence-dynamodb 1.5.x and 2.0.0, and you do not need to change it. Pekko deprecates
+  `OverflowStrategy.dropNew`, which this value uses in 1.x, so the journal logs a notice that says so; 2.0.0 will use
+  `Source.queue(n)`, which Pekko documents as having the same semantics. The values are now compared in the root
+  locale, so `"FAIL"` is also accepted under a Turkish or Azerbaijani default locale, and a value with a dotted capital
+  `İ`, which only those locales accepted, is now refused.
+- Changed (#1054): `replay-batch-size` of 0 or less now fails with an `IllegalArgumentException` when the journal
+  actor is created, as it reads its config, and when a migration tool reads its config. Persistent actors that use the
+  journal then do not finish their recovery, and the log shows the exception. In 1.4.x, 0 made a replay never finish,
+  and a negative value could replay no events although events existed.
+- Changed (#1026): the journal now fails with an `IllegalArgumentException` when its journal actor is created, as it
+  reads its config, if `columns-def.write-token-column-name` (default `"write-token"`) is empty or equals the name of
+  one of the eight other journal columns (`partition-key-column-name`, `sort-key-column-name`,
+  `persistence-id-column-name`, `sequence-nr-column-name`, `deleted-column-name`, `message-column-name`,
+  `ordering-column-name`, `tags-column-name`), compared case-sensitively. This happens before anything is written or
+  read, also in a service that only replays events, and `JournalKeyMigration`, `JournalHeadMigration`, and
+  `JournalHeadPreflight` stop in the same way when they read the config. The defaults are not affected; only a
+  configuration that already names one of its journal columns `"write-token"`, or that sets an empty name, is refused.
+  A `JournalSchema` that you build yourself with the constructor or the `apply` of ten arguments, or a
+  `JournalColumnsDefConfig` that you build yourself, is refused in the same way when it is built. The message names
+  the keys under `j5ik2o.dynamo-db-journal`, for example `the column of columns-def.message-column-name and the column
+  of columns-def.write-token-column-name have the same name "write-token"; set columns-def.write-token-column-name to
+  another name`, or `the columns-def.write-token-column-name is empty; set columns-def.write-token-column-name to the
+  name of a column of its own`. Set `write-token-column-name` to a name that no other column uses.
 
 - Key migration tools (#1028): `--max-rate` must be a finite number of at least 0.001; a lower value made the rate
   limiter stop pacing after its first request, and `Infinity` did not limit at all. A row under an unknown key names

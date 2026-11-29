@@ -130,6 +130,8 @@ Read `.github/workflows/ci.yml` for the current matrix. At the time of writing i
 | sbt | the version in `project/build.properties` |
 | CI test jobs | 9, one per Java and Scala pair, after the lint job |
 
+The CI job names carry the Java version and the Scala binary version, not the Scala patch version: `test (11, 2.13)`, `mima (3.6)`.
+
 `ThisBuild / crossScalaVersions` in `build.sbt` lists the three Scala versions. `ThisBuild / scalaVersion` defaults to 2.13.18. Tests fork a JVM (`ThisBuild / Test / fork := true`) and run one at a time (`ThisBuild / Test / parallelExecution := false`).
 
 The README still claims Java 1.8+. CI tests Java 11, 17, and 19. Treat CI as the matrix that gates a merge.

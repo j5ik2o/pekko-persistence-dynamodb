@@ -89,6 +89,25 @@ ignores it. A soft delete rewrites the row without it. It is not a key and chang
 appears in the records of DynamoDB Streams and Kinesis Data Streams, and in the `persistence-id` index when the index
 projects all attributes, as the table definitions of this repository do. Do not depend on it outside the plugin.
 
+`write-token-column-name` must not be empty and must differ from the eight other names in `columns-def`, compared
+case-sensitively. Otherwise the journal fails with an `IllegalArgumentException` when its journal actor is created, as
+it reads its config, before anything is written or read. Pekko creates the journal actor when a persistent actor first
+uses the journal, or when the `ActorSystem` starts if `pekko.persistence.journal.auto-start-journals` lists it; a
+service that only replays events fails in the same way. `JournalKeyMigration`, `JournalHeadMigration`, and
+`JournalHeadPreflight` stop when they read the config. A `JournalSchema` or a `JournalColumnsDefConfig` that you build
+yourself, also with the constructor or the `apply` of ten arguments of `JournalSchema`, is refused when it is built.
+An empty name is refused first. Otherwise the message names the first of the eight columns, in the order of the block
+above, that shares the name. The messages name the keys under `j5ik2o.dynamo-db-journal`:
+
+```
+the column of columns-def.message-column-name and the column of columns-def.write-token-column-name have the same name "write-token"; set columns-def.write-token-column-name to another name
+the columns-def.write-token-column-name is empty; set columns-def.write-token-column-name to the name of a column of its own
+```
+
+The defaults are not refused. A configuration that already names one of its journal columns `"write-token"` is: set
+`write-token-column-name` to a name that no other column uses. A name that differs only in case, such as
+`"Write-Token"`, is accepted.
+
 ### Snapshot
 
 ```
@@ -205,8 +224,8 @@ write put there. A rewrite by a soft delete is never undone. The undo cannot rea
 - When a `DeleteItem` of the undo fails, or the node stops, rows of the call can stay. The failure of the `DeleteItem`
   is attached to the failure of the write as suppressed.
 - A `PutItem` that the client stopped waiting for after a timeout can still reach DynamoDB after the undo, and then its
-  row stays. This was reasoned from how DynamoDB and the AWS SDK behave, and was not measured. The timeouts below
-  narrow it.
+  row stays. This was reasoned from how DynamoDB and the AWS SDK behave, and was not measured (see
+  {ref}`what the condition does not close <journal-write-windows>`).
 
 In both cases, the rows that were stored before the write do not change. A row that stays is replayed as an event,
 although its write was reported as failed.
@@ -221,6 +240,8 @@ A write that succeeds sends the same requests as in 1.4.0. Each refused row cost
 (one read capacity unit per 4 KB), and each row of a failed write that is deleted again costs one conditional
 `DeleteItem`. The IAM policy needs `dynamodb:PutItem`, `dynamodb:DeleteItem`, and `dynamodb:GetItem` on the journal
 table, as from 1.3.0.
+
+(journal-write-call-timeout)=
 
 ### Keep one write shorter than `call-timeout`
 
@@ -268,6 +289,30 @@ With Cluster Sharding, stop a persistent actor with a stop message of your own (
 `Entity.withStopMessage` in the typed API) instead of the default, as Pekko recommends for persistent actors. The
 actor handles that message only after the write that it is waiting for completes, so a handoff does not start the actor
 on the new node during a write. A node that is downed is not covered by this.
+
+(journal-write-windows)=
+
+### What the condition does not close
+
+Two cases stay open with the condition and the undo. In both, the rows that were stored before the write do not change,
+and no row of another write is replaced or deleted: a `PutItem` writes only into a key that holds no row, and the undo
+deletes only the rows that carry the `write-token` of its own write.
+
+- A `PutItem` that the client stopped waiting for after a timeout can still reach DynamoDB after the undo. Its row then
+  stays. It carries the `write-token` of the failed write, so it is a row of that write and of no other. The actor
+  replays it as an event, although its write was reported as failed. When the write held several events, such a row can
+  stay without the events of the same write before it. This was reasoned from how DynamoDB and the AWS SDK behave, and
+  was not measured.
+- The actor stops while its write is still running and recovers on another node: after the write outlasts
+  `call-timeout` ({ref}`above <journal-write-call-timeout>`), after a handoff of Cluster Sharding with the default stop
+  message, or when its node is downed. The undo still deletes the rows of the failed write, but the other node can
+  replay them before that, and the events that it writes next stay above the gap that the undo leaves.
+
+Neither case is prevented. The second narrows when one write stays shorter than `call-timeout`: set the timeout of
+the client explicitly, as the table above shows (for `v2`, `dynamo-db-client.v2.api-call-timeout`), so that the
+longest `PutItem`, the longest `GetItem`, and the longest `DeleteItem` add up to less than
+`circuit-breaker.call-timeout`, and use a stop message of your own with Cluster Sharding. A shorter timeout of the
+client does not stop the first: a request that the client gave up on can still reach DynamoDB.
 
 ### Mixed versions and rollback
 
@@ -1288,14 +1333,16 @@ j5ik2o.dynamo-db-????? {
 
 ### `queue-overflow-strategy = "dropnew"`
 
-`dropnew` keeps the same meaning in 1.5.x and in 2.0.0, and you do not need to change this setting. Pekko
-deprecates `OverflowStrategy.dropNew`, which this value uses in 1.x, so the journal logs a notice that says so;
-2.0.0 will use `Source.queue(n)`, which Pekko documents as having the same semantics.
+`dropnew` keeps the same meaning in pekko-persistence-dynamodb 1.5.x and 2.0.0, and you do not need to change this
+setting. Pekko deprecates `OverflowStrategy.dropNew`, which this value uses in 1.x, so the journal logs a notice that
+says so; 2.0.0 will use `Source.queue(n)`, which Pekko documents as having the same semantics.
 
 ### `replay-batch-size`
 
-`replay-batch-size` is the upper bound of the number of events that one replay reads. In Pekko 2.0 the same
-value is also the width of the replay window that Pekko gives the journal, and one window is returned by one
-read. A value of 0 or less does not start the journal in 1.5.0: reading the config fails with an
-`IllegalArgumentException`. In 1.4.x, 0 made a replay never finish and a negative value could replay no events
-although events existed. Use a positive value (the default is 512).
+`replay-batch-size` is the largest number of events that the journal reads in one batch during a replay; a replay
+of more events reads several batches. In Pekko 2.0 the same value is also the width of the replay window that Pekko
+gives the journal, so the journal reads one window with one batch. A value of 0 or less does not start the journal in
+1.5.0: the journal actor fails with an `IllegalArgumentException` when it is created, as it reads its config.
+Persistent actors that use the journal then do not finish their recovery, and the log shows the exception. In 1.4.x, 0
+made a replay never finish and a negative value could replay no events although events existed. Use a positive value
+(the default is 512).
