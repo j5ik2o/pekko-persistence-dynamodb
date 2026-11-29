@@ -103,8 +103,7 @@ object JournalSchemaConcurrencySpec {
           case 1 =>
             W.factoryOf(configured(group)(mark)).copy(tags = {
                 pause(); AttributeName(s"labels-$i")
-              }
-              ).writeToken.value ==
+              }).writeToken.value ==
               token
           case 2 =>
             W.construct(W.baseNames).writeToken == JournalSchema.defaultWriteToken
