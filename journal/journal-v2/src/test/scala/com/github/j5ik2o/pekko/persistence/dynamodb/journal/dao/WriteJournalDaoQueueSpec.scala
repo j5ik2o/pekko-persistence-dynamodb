@@ -33,6 +33,7 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.freespec.AnyFreeSpec
 import org.scalatest.matchers.should.Matchers
 
+import java.util.concurrent.atomic.AtomicInteger
 import scala.annotation.tailrec
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise, TimeoutException }
@@ -53,6 +54,10 @@ object WriteJournalDaoQueueSpec {
   }
 
   class NoopJournalRowWriteDriver(actorSystem: ActorSystem) extends JournalRowWriteDriver {
+    private val deleteFlowCalls = new AtomicInteger()
+
+    def deleteFlowCallCount: Int = deleteFlowCalls.get()
+
     override def system: ActorSystem = actorSystem
     override def dispose(): Unit     = ()
 
@@ -84,11 +89,15 @@ object WriteJournalDaoQueueSpec {
 
     override def updateMessage(journalRow: JournalRow): Source[Unit, NotUsed] = Source.empty
 
-    override def singleDeleteJournalRowFlow: Flow[PersistenceIdWithSeqNr, Long, NotUsed] =
+    override def singleDeleteJournalRowFlow: Flow[PersistenceIdWithSeqNr, Long, NotUsed] = {
+      deleteFlowCalls.incrementAndGet()
       Flow[PersistenceIdWithSeqNr].map(_ => 1L)
+    }
 
-    override def multiDeleteJournalRowsFlow: Flow[Seq[PersistenceIdWithSeqNr], Long, NotUsed] =
+    override def multiDeleteJournalRowsFlow: Flow[Seq[PersistenceIdWithSeqNr], Long, NotUsed] = {
+      deleteFlowCalls.incrementAndGet()
       Flow[Seq[PersistenceIdWithSeqNr]].map(_.size.toLong)
+    }
   }
 
   /** Holds the single write of the queue in flight until the spec releases it, so the queue has no downstream demand.
@@ -126,7 +135,12 @@ final class WriteJournalDaoQueueSpec extends AnyFreeSpec with Matchers with Befo
     if (system != null) Await.result(system.terminate(), 30.seconds)
   }
 
-  private def pluginConfig(bufferSize: Int, overflowStrategy: Option[String]): JournalPluginConfig = {
+  private def pluginConfig(
+      bufferSize: Int,
+      overflowStrategy: Option[String],
+      queueEnabled: Boolean = true,
+      softDeleted: Boolean = true
+  ): JournalPluginConfig = {
     val overflowSetting = overflowStrategy.map(strategy => s"""queue-overflow-strategy = "$strategy"""").getOrElse("")
     val config = ConfigFactory
       .parseString(
@@ -136,7 +150,8 @@ final class WriteJournalDaoQueueSpec extends AnyFreeSpec with Matchers with Befo
            |    client-version = "v2"
            |    client-type = "sync"
            |  }
-           |  queue-enable = true
+           |  queue-enable = $queueEnabled
+           |  soft-delete = $softDeleted
            |  queue-buffer-size = $bufferSize
            |  $overflowSetting
            |  queue-parallelism = 1
@@ -157,16 +172,35 @@ final class WriteJournalDaoQueueSpec extends AnyFreeSpec with Matchers with Befo
       driver: JournalRowWriteDriver,
       bufferSize: Int,
       overflowStrategy: Option[String]
-  ): WriteJournalDaoImpl = {
-    val config        = pluginConfig(bufferSize, overflowStrategy)
-    val pluginContext = JournalPluginContext(system, config)
+  ): WriteJournalDaoImpl =
+    newDao(JournalPluginContext(system, pluginConfig(bufferSize, overflowStrategy)), driver)
+
+  private def newDao(pluginContext: JournalPluginContext, driver: JournalRowWriteDriver): WriteJournalDaoImpl = {
     val serializer = new ByteArrayJournalSerializer(
       SerializationExtension(system),
-      config.tagSeparator,
+      pluginContext.pluginConfig.tagSeparator,
       None,
       None
     )
     new WriteJournalDaoImpl(pluginContext, driver, serializer)(pluginContext.pluginExecutor, system)
+  }
+
+  for (queueEnabled <- Seq(true, false)) {
+    s"a hard delete succeeds without reaching the delete flows when the custom driver emits no rows (queue-enable = $queueEnabled)" in {
+      val config = pluginConfig(
+        bufferSize = 1,
+        overflowStrategy = None,
+        queueEnabled = queueEnabled,
+        softDeleted = false
+      )
+      val context = JournalPluginContext(system, config)
+      val driver  = context.journalRowWriteDriver.asInstanceOf[NoopJournalRowWriteDriver]
+      val dao     = newDao(context, driver)
+      try {
+        Await.result(dao.deleteMessages(persistenceId, SequenceNumber(1L)).runWith(Sink.head), 5.seconds) shouldBe 0L
+        driver.deleteFlowCallCount shouldBe 0
+      } finally dao.dispose()
+    }
   }
 
   /** Offers writes until the shut-down queue refuses one. A write accepted just before the queue completes is retried.
