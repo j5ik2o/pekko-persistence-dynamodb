@@ -84,7 +84,7 @@ ThisBuild / credentials += Credentials(Path.userHome / ".sbt" / "1.0" / "sonatyp
 // Set it to the new version after each release is on Maven Central (docs/src/sphinx/release-notes.md).
 // A fixed value, not the previous dynver tag, so that a tag whose artifacts are not yet on Maven Central
 // and a checkout without tags compare with the same, resolvable release.
-val mimaPreviousVersion = "1.4.0"
+val mimaPreviousVersion = "1.5.0"
 
 // Every published module uses these settings. Add an accepted incompatibility to
 // mimaBinaryIssueFilters of the module, with the comment that AGENTS.md requires.
@@ -195,13 +195,6 @@ lazy val `base-v2` = (project in file("base/base-v2"))
   .settings(
     publishedModuleSettings,
     name := "pekko-persistence-dynamodb-base-v2",
-    // #1044 (PR-B of #1028) removes KeyMigration.Occupant and its cases Free, SameRow, OtherRow, and OtherItem, the
-    // view of a target key of the dry-run that it replaces. They are private to object KeyMigration, so no code
-    // outside it can name them.
-    mimaBinaryIssueFilters ++= Seq("Occupant", "Free$", "SameRow$", "OtherRow", "OtherRow$", "OtherItem$").map { name =>
-      ProblemFilters
-        .exclude[MissingClassProblem](s"com.github.j5ik2o.pekko.persistence.dynamodb.migration.KeyMigration$$$name")
-    },
     libraryDependencies ++= Seq(
       slf4j.api,
       softwareamazon.dynamodb,

@@ -1,8 +1,8 @@
-"""Check the repository's adoption of the canonical aislop gate (j5ik2o/ci, tag aislop-check-v3).
+"""Check the repository's adoption of the canonical aislop gate (j5ik2o/ci, tag aislop-check-v6).
 
 The canonical checker and bootstrap live in j5ik2o/ci. This repository keeps
 only its own data (the accepted list) and a verbatim copy of the bootstrap.
-scripts/aislop-check-pin.json pins the two canonical files by ref and SHA-256;
+scripts/aislop-check-pin.json pins the canonical files by ref and SHA-256;
 the SHA-256 of the bootstrap copy is fixed by PINNED_BOOTSTRAP_SHA256 below. These
 tests read the checked-in adoption instead of the network, and run from the
 TAKT verify_tools step of the ppd-tools-change workflow.
@@ -20,10 +20,10 @@ PIN = SCRIPTS / "aislop-check-pin.json"
 ACCEPTED = SCRIPTS / "aislop-accepted.json"
 PACKAGE = ROOT / "package.json"
 
-PINNED_REF = "aislop-check-v3"
-PINNED_BOOTSTRAP_SHA256 = "04f58b167f7b94066f7afe294cd0289f160efa5a768818ef1aa343ab26ab54e5"
-PINNED_CHECKER_SHA256 = "c53e1b91dd45ead4bfdfd3dc4bbec794e2fd81b96857a90f7c5aaea414f8e30c"
-PINNED_TEST_SHA256 = "95dda876c46cea1ca3be454d82be31080ecf9ff1f387d0a06ea014e5bc1c9130"
+PINNED_REF = "aislop-check-v6"
+PINNED_BOOTSTRAP_SHA256 = "58a6946d3eb48733e8e2536ef0c5b9a91545c5fac5dd5a87114cc982b49c4ae5"
+PINNED_CHECKER_SHA256 = "1eaa5b36136bf79669264fd53e04c694278c91558f4148d89542dec5d3e84e82"
+PINNED_TEST_SHA256 = "f15430a1affbfba3bb96cd9a2fa5173f0eaf9849db1ed89fd2667c2436c9ac33"
 
 V2_HASHES = {
     "3cb6f3059008382927c73f10be2ea2cdede9c31ff4821f36c6cb074f9873453a",
@@ -51,9 +51,12 @@ class BootstrapCopyTest(unittest.TestCase):
     def test_bootstrap_is_not_the_v2_copy(self):
         self.assertNotIn(sha256(BOOTSTRAP), V2_HASHES)
 
-    def test_bootstrap_caches_under_node_modules(self):
+    def test_bootstrap_caches_outside_the_repository(self):
+        # aislop-check-v6 moved the cache out of node_modules: npm ci wipes
+        # node_modules, and a cache inside the repository would be scanned.
         text = BOOTSTRAP.read_text(encoding="utf-8")
-        self.assertIn('path.join(ROOT, "node_modules", ".aislop-check", pin.ref)', text)
+        self.assertIn("path.join(cacheRootDir(), pin.ref)", text)
+        self.assertIn("assertCacheDirOutsideRoot(cacheDir, ROOT)", text)
 
 
 class PinTest(unittest.TestCase):
@@ -74,22 +77,27 @@ class PinTest(unittest.TestCase):
             self.assertNotIn(value, joined)
         self.assertNotIn("aislop-check-v2", joined)
 
-    def test_pin_covers_exactly_the_two_canonical_files(self):
+    def test_pin_covers_exactly_the_canonical_files(self):
         self.assertEqual(sorted(self.pin), ["files", "ref"])
         self.assertEqual(
             sorted(self.pin["files"]),
-            ["check-aislop.mjs", "check-aislop.test.mjs"],
+            ["bootstrap.mjs", "check-aislop.mjs", "check-aislop.test.mjs"],
         )
+
+    def test_pin_records_the_checked_in_bootstrap_hash(self):
+        self.assertEqual(self.pin["files"]["bootstrap.mjs"], sha256(BOOTSTRAP))
+        self.assertEqual(self.pin["files"]["bootstrap.mjs"], PINNED_BOOTSTRAP_SHA256)
 
     def test_bootstrap_requested_names_are_keys_of_the_pin(self):
         # The bootstrap fetches each canonical file by name and verifies it against
         # the pin hash; a pin key the bootstrap does not request (or a missing key)
-        # breaks the check.
+        # breaks the check. The pin also records the bootstrap's own hash, which
+        # the bootstrap does not fetch.
         requested = set(
             re.findall(r'fetchWithinBudget\("([^"]+)"\)', self.bootstrap_source)
         )
         self.assertEqual(requested, {"check-aislop.mjs", "check-aislop.test.mjs"})
-        self.assertEqual(requested, set(self.pin["files"]))
+        self.assertLessEqual(requested, set(self.pin["files"]))
 
     def test_bootstrap_passes_pin_files_to_the_fetcher(self):
         # Each fetched file must be verified against the pin hash for that name.
@@ -104,7 +112,7 @@ class PinTest(unittest.TestCase):
         # The fetched URL and the cache path must both use pin.ref, so the pin's
         # ref stays the single source of which canonical revision is used.
         self.assertIn("${RAW_BASE}/${ref}/aislop/${name}", self.bootstrap_source)
-        self.assertIn('path.join(ROOT, "node_modules", ".aislop-check", pin.ref)', self.bootstrap_source)
+        self.assertIn("path.join(cacheRootDir(), pin.ref)", self.bootstrap_source)
         self.assertEqual(self.pin["ref"], PINNED_REF)
 
 
@@ -113,7 +121,7 @@ class PackageTest(unittest.TestCase):
         self.package = json.loads(PACKAGE.read_text(encoding="utf-8"))
 
     def test_aislop_is_pinned_exactly(self):
-        self.assertEqual(self.package["devDependencies"]["aislop"], "0.20.1")
+        self.assertEqual(self.package["devDependencies"]["aislop"], "0.22.2")
 
     def test_scripts_run_the_bootstrap(self):
         scripts = self.package["scripts"]
