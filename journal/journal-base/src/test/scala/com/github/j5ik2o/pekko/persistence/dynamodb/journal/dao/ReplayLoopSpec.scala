@@ -555,6 +555,14 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
       table.strongReads shouldBe empty
     }
 
+    "skip the tail scan when the last window delivers the remaining two of five events" in {
+      val table   = new FakeTable(live(1 to 5))
+      val outcome = run(table, Settings(110, window = Some(3), batch = 3, replayMax = 5))
+      outcome.result shouldBe Succeeded
+      outcome.delivered shouldBe (1L to 5L).toVector
+      table.strongReads shouldBe empty
+    }
+
     "count only live rows towards replayMax while waiting for a lagging row" in {
       val table   = new FakeTable(soft(1 to 3) ++ live(4 to 5) ++ live(6 to 6, visibleAfter = 3))
       val outcome = run(table, Settings(6, window = None, batch = 10, replayMax = 3))

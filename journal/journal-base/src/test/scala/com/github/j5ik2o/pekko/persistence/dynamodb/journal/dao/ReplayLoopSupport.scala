@@ -52,7 +52,7 @@ import scala.util.{ Failure, Success }
   *     `readRowStrongly(persistenceId, sequenceNumber): Source[StrongRowState, NotUsed]`;
   *   - `StrongRowState` with `Live`, `Absent`, and `Unknown` (design 5.4.1, rule 3);
   *   - `DaoSupport.getMessagesAsPersistentReprWithStrongReads(persistenceId, fromSequenceNr, toSequenceNr, batchSize,
-  *     refreshInterval, recoveryEventTimeout, strongRowReads)`, `private[dynamodb]` (design 5.4.1, rules 1 to 6);
+  *     refreshInterval, recoveryEventTimeout, strongRowReads, max)`, `private[dynamodb]` (design 5.4.1, rules 1 to 6);
   *   - `JournalRowStore.readRowStrongly(persistenceId, sequenceNumber)`, `private[dynamodb]` (rules 3 and 4).
   */
 object ReplayLoopSupport {
@@ -413,7 +413,8 @@ object ReplayLoopSupport {
           settings.batch,
           (settings.refresh, system.scheduler),
           settings.tau,
-          strong
+          strong,
+          max = max
         )
         .take(max)
         .mapAsync(1)(r => Future.fromTry(r))

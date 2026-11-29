@@ -62,11 +62,8 @@ object ReplayRefreshRecoverySpec extends DockerAssignedPort {
   /** An event that no serializer takes, so the journal rejects the write and the actor goes on (design 5.3, M1). */
   final class Unserializable
 
-  class Recorder(val persistenceId: String, probe: ActorRef, recoverTo: Long) extends PersistentActor {
+  class Recorder(val persistenceId: String, probe: ActorRef, override val recovery: Recovery) extends PersistentActor {
     private var events: Vector[(Long, String)] = Vector.empty
-
-    override def recovery: Recovery =
-      if (recoverTo == Long.MaxValue) Recovery() else Recovery(toSequenceNr = recoverTo)
 
     override def receiveRecover: Receive = {
       case event: String     => events :+= (lastSequenceNr -> event)
@@ -266,9 +263,9 @@ final class ReplayRefreshRecoverySpec extends AnyFreeSpec with Matchers with Dyn
 
   private def uniqueId(name: String): String = s"refresh-$name-${idCounter.incrementAndGet()}"
 
-  private def start(system: ActorSystem, persistenceId: String, recoverTo: Long = Long.MaxValue): Actor = {
+  private def start(system: ActorSystem, persistenceId: String, recovery: Recovery = Recovery()): Actor = {
     val probe = TestProbe()(system)
-    Actor(system.actorOf(Props(new Recorder(persistenceId, probe.ref, recoverTo))), probe)
+    Actor(system.actorOf(Props(new Recorder(persistenceId, probe.ref, recovery))), probe)
   }
 
   private def stop(system: ActorSystem, actor: Actor): Unit = {
@@ -280,8 +277,13 @@ final class ReplayRefreshRecoverySpec extends AnyFreeSpec with Matchers with Dyn
   }
 
   /** Recovers the actor and stops it; the recovery must end within `recoveryBound`. */
-  private def recover(system: ActorSystem, persistenceId: String, recoverTo: Long = Long.MaxValue): Recovered = {
-    val actor     = start(system, persistenceId, recoverTo)
+  private def recover(
+      system: ActorSystem,
+      persistenceId: String,
+      recoverTo: Long = Long.MaxValue,
+      replayMax: Long = Long.MaxValue
+  ): Recovered = {
+    val actor     = start(system, persistenceId, Recovery(toSequenceNr = recoverTo, replayMax = replayMax))
     val recovered = actor.probe.expectMsgType[Recovered](recoveryBound)
     stop(system, actor)
     recovered
@@ -412,6 +414,19 @@ final class ReplayRefreshRecoverySpec extends AnyFreeSpec with Matchers with Dyn
           write(system, id, persists(1 to 3) :+ DeleteTo(3L): _*)
           recover(system, id) shouldBe Recovered(Vector.empty, 3L)
         }
+      }
+    }
+
+    "a recovery that reaches replayMax skips strong reads of the lagging tail" in {
+      val id = uniqueId("replay-max")
+      withSystem(config(wrapper = true, countRequests = true)) { system =>
+        write(system, id, persists(1 to 5): _*)
+        lags.put(id, Lag(4L, new AtomicInteger(Int.MaxValue)))
+
+        val (recovered, requests) = RequestCounter.during(recover(system, id, replayMax = 3L))
+        recovered.events shouldBe events(1L, 2L, 3L)
+        requests.getOrElse("Query", 0L) should be > 0L
+        requests.getOrElse("GetItem", 0L) shouldBe 0L
       }
     }
 
