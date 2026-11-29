@@ -547,6 +547,30 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
 
   "the strong reads" - {
 
+    "skip the tail scan when the index has delivered replayMax live rows" in {
+      val table   = new FakeTable(live(1 to 3))
+      val outcome = run(table, Settings(110, window = None, batch = 20, replayMax = 3))
+      outcome.result shouldBe Succeeded
+      outcome.delivered shouldBe Vector(1L, 2L, 3L)
+      table.strongReads shouldBe empty
+    }
+
+    "count only live rows towards replayMax while waiting for a lagging row" in {
+      val table   = new FakeTable(soft(1 to 3) ++ live(4 to 5) ++ live(6 to 6, visibleAfter = 3))
+      val outcome = run(table, Settings(6, window = None, batch = 10, replayMax = 3))
+      outcome.result shouldBe Succeeded
+      outcome.delivered shouldBe Vector(4L, 5L, 6L)
+    }
+
+    "deliver the rows of the current batch before failing on recovery-event-timeout" in {
+      val table =
+        new FakeTable(live(1 to 5) ++ live(6 to 6, visibleAfter = NeverVisible), Timing(strongDelay = 600.millis))
+      val outcome = run(table, Settings(6, window = None, batch = 10, tau = Some(500.millis)))
+      outcome.result shouldBe a[Failed]
+      outcome.failure.getMessage should include("recovery-event-timeout")
+      outcome.delivered shouldBe (1L to 5L).toVector
+    }
+
     "go from the end of the call downwards, 16 numbers at a time, and stop at the first live number (rule 2)" in {
       // direct call over [1, 110]; 1-10 visible, 50 lags, every other number holds nothing
       val table   = new FakeTable(live(1 to 10) ++ live(50 to 50, visibleAfter = 3), Timing(strongDelay = 20.millis))

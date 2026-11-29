@@ -201,24 +201,25 @@ final class ReplayStrongReadsStartupSpec extends AnyFreeSpec with Matchers with 
     val appender = new Warnings
     appender.start()
     root.addAppender(appender)
-    val system = ActorSystem(s"strong-reads-startup-${counter.incrementAndGet()}", config(clientVersion, settings))
     try {
-      val collected = new ConcurrentLinkedQueue[Logging.Error]()
-      val collector = system.actorOf(Props(new org.apache.pekko.actor.Actor {
-        override def receive: Receive = { case error: Logging.Error => collected.add(error); () }
-      }))
-      system.eventStream.subscribe(collector, classOf[Logging.Error])
-      val journal = JournalProtocolAccess.journalOf(system)
-      body(
-        Started(
-          system,
-          journal,
-          () => collected.asScala.toVector,
-          () => appender.messages.asScala.toVector
+      val system = ActorSystem(s"strong-reads-startup-${counter.incrementAndGet()}", config(clientVersion, settings))
+      try {
+        val collected = new ConcurrentLinkedQueue[Logging.Error]()
+        val collector = system.actorOf(Props(new org.apache.pekko.actor.Actor {
+          override def receive: Receive = { case error: Logging.Error => collected.add(error); () }
+        }))
+        system.eventStream.subscribe(collector, classOf[Logging.Error])
+        val journal = JournalProtocolAccess.journalOf(system)
+        body(
+          Started(
+            system,
+            journal,
+            () => collected.asScala.toVector,
+            () => appender.messages.asScala.toVector
+          )
         )
-      )
+      } finally Await.result(system.terminate(), 30.seconds)
     } finally {
-      Await.result(system.terminate(), 30.seconds)
       root.detachAppender(appender)
       appender.stop()
     }

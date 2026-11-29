@@ -244,8 +244,10 @@ object ReplayLoopSupport {
       Source
         .lazySource { () =>
           table.strongReadStarted()
-          val answer = later(table.timing.strongDelay)(table.strongRead(sequenceNumber.value))
-          answer.onComplete(_ => table.strongReadFinished())
+          val answer = later(table.timing.strongDelay) {
+            try table.strongRead(sequenceNumber.value)
+            finally table.strongReadFinished()
+          }
           Source.future(answer).map {
             case Answer.Present => StrongRowState.Live: StrongRowState
             case Answer.Missing => StrongRowState.Absent: StrongRowState

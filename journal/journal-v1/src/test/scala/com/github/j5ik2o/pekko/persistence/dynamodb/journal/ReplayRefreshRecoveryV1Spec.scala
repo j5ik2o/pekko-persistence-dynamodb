@@ -88,7 +88,7 @@ object ReplayRefreshRecoveryV1Spec extends DockerAssignedPort {
   }
 
   /** Hides from the replay index reads of one persistence id the rows from `from` on, for the next `reads` reads. */
-  final case class Lag(from: Long, reads: AtomicInteger)
+  final case class Lag(from: Long, reads: AtomicInteger, hidden: AtomicInteger)
 
   val lags: ConcurrentHashMap[String, Lag] = new ConcurrentHashMap()
 }
@@ -121,11 +121,16 @@ final class LaggingIndexV1DriverWrapper(pluginContext: JournalPluginContext) ext
   ): Source[JournalRow, NotUsed] =
     Source
       .lazySource { () =>
-        val hiddenFrom =
-          Option(lags.get(persistenceId.asString)).filter(_.reads.getAndDecrement() > 0).map(_.from)
+        val lag = Option(lags.get(persistenceId.asString)).filter(_.reads.getAndDecrement() > 0)
         underlying
           .getJournalRows(persistenceId, fromSequenceNr, toSequenceNr, max, deleted)
-          .filter(row => hiddenFrom.forall(row.sequenceNumber.value < _))
+          .filterNot(row =>
+            lag.exists { active =>
+              val hide = row.sequenceNumber.value >= active.from
+              if (hide) active.hidden.incrementAndGet()
+              hide
+            }
+          )
       }.mapMaterializedValue(_ => NotUsed)
 
   override def highestSequenceNr(
@@ -267,8 +272,10 @@ final class ReplayRefreshRecoveryV1Spec extends AnyFreeSpec with Matchers with D
       val id = uniqueId("lag")
       withSystem(wrapper = true) { system =>
         write(system, id, persists(1 to 5): _*)
-        lags.put(id, Lag(4L, new AtomicInteger(4)))
+        val lag = Lag(4L, new AtomicInteger(4), new AtomicInteger(0))
+        lags.put(id, lag)
         recover(system, id) shouldBe Recovered(events(1L, 2L, 3L, 4L, 5L), 5L)
+        lag.hidden.get() should be > 0
       }
     }
   }

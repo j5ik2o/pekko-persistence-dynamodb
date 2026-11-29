@@ -433,7 +433,8 @@ final class ReplayRefreshRecoverySpec extends AnyFreeSpec with Matchers with Dyn
             JournalProtocolAccess.recoverySuccess(5L) == message
           }
 
-          JournalProtocolAccess.replayFailure(reply) should not be empty
+          val cause = JournalProtocolAccess.replayFailure(reply).getOrElse(fail(s"expected replay failure, got $reply"))
+          cause.getMessage should include("recovery-event-timeout")
           (System.nanoTime() - started).nanos should be >= 2.seconds
           Thread.sleep(500)
           val after = readsOf(id).size
@@ -448,8 +449,13 @@ final class ReplayRefreshRecoverySpec extends AnyFreeSpec with Matchers with Dyn
           write(system, id, persists(1 to 5): _*)
           lags.put(id, Lag(4L, new AtomicInteger(Int.MaxValue)))
 
-          val actor = start(system, id)
+          indexReads.remove(id)
+          val actor   = start(system, id)
+          val watcher = TestProbe()(system)
+          watcher.watch(actor.ref)
           actor.probe.expectMsg(15.seconds, RecoveryFailed)
+          watcher.expectTerminated(actor.ref, 15.seconds)
+          readsOf(id).size should be > 0
           Thread.sleep(3000)
           val after = readsOf(id).size
           Thread.sleep(1500)
