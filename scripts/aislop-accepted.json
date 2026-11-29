@@ -1,7 +1,8 @@
 {
   "engines": ["format", "code-quality", "ai-slop", "security"],
   "missingToolsAllowed": {
-    "ruff": "Python のファイルも aislop の走査対象に含まれる（tools/ と tools/tests/ に .py がある）が、このリポジトリは ruff を導入しないため、format エンジンの Python の整形は実行されない。ruff で整形しない方針なので、その欠落を許可する。"
+    "ruff": "Python のファイルも aislop の走査対象に含まれる（tools/ と tools/tests/ に .py がある）が、このリポジトリは ruff を導入しないため、format エンジンの Python の整形は実行されない。ruff で整形しない方針なので、その欠落を許可する。",
+    "scalafmt": "整形は sbt の scalafmtCheck・scalafmtAll で行い、aislop から見える scalafmt の実行ファイルは置かない。aislop 0.22.2 で Scala が走査の対象に含まれ、format エンジンが scalafmt を探すようになったため、その欠落を許可する。"
   },
   "accepted": [
     {
@@ -18,6 +19,92 @@
           "rule": "ai-slop/unused-css",
           "file": "docs/src/sphinx/static/css/my_theme.css",
           "message": "CSS class '.wy-table-responsive' is defined but never referenced in the codebase"
+        }
+      ]
+    },
+    {
+      "reason": "scripts/aislop-check-bootstrap.mjs は j5ik2o/ci の aislop-check-v6 の aislop/bootstrap.mjs の写しで、scripts/aislop-check-pin.json の SHA-256 で中身を固定している。ここでは分けられないため、理由付きで受け入れる。上流で bootstrap が 400 行以下になるか検査の対象から外れたら、このエントリを削除する。解消は https://github.com/j5ik2o/takt-dash/issues/476 で追う。",
+      "findings": [
+        {
+          "engine": "code-quality",
+          "rule": "complexity/file-too-large",
+          "file": "scripts/aislop-check-bootstrap.mjs",
+          "message": "File too large (limit: 400, flagged above 441 lines)"
+        }
+      ]
+    },
+    {
+      "reason": "aislop 0.22.2 で Scala が検査の対象になって初めて見えた指摘。直すか受け入れたままにするかを https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1061 で決める。JournalRowStore.scala（841 行）、JournalHeadMigration.scala（564 行）、PublicApiSurface.scala（470 行）が、いずれも 400 行の上限を超えている。",
+      "findings": [
+        {
+          "engine": "code-quality",
+          "rule": "complexity/file-too-large",
+          "file": "journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/store/JournalRowStore.scala",
+          "message": "File too large (limit: 400, flagged above 441 lines)"
+        },
+        {
+          "engine": "code-quality",
+          "rule": "complexity/file-too-large",
+          "file": "journal/journal-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/head/JournalHeadMigration.scala",
+          "message": "File too large (limit: 400, flagged above 441 lines)"
+        },
+        {
+          "engine": "code-quality",
+          "rule": "complexity/file-too-large",
+          "file": "schema-check/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/schemacheck/PublicApiSurface.scala",
+          "message": "File too large (limit: 400, flagged above 441 lines)"
+        }
+      ]
+    },
+    {
+      "reason": "aislop 0.22.2 で Scala が検査の対象になって初めて見えた指摘。直すか受け入れたままにするかを https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1061 で決める。KeyMigration.scala の 705・806・910・1025 行にある「// --- 見出し ---…」の装飾的な区切りのコメントを拾っている。",
+      "findings": [
+        {
+          "engine": "ai-slop",
+          "rule": "ai-slop/narrative-comment",
+          "file": "base/base-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/migration/KeyMigration.scala",
+          "message": "Narrative comment block (decorative separator)"
+        },
+        {
+          "engine": "ai-slop",
+          "rule": "ai-slop/narrative-comment",
+          "file": "base/base-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/migration/KeyMigration.scala",
+          "message": "Narrative comment block (decorative separator)"
+        },
+        {
+          "engine": "ai-slop",
+          "rule": "ai-slop/narrative-comment",
+          "file": "base/base-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/migration/KeyMigration.scala",
+          "message": "Narrative comment block (decorative separator)"
+        },
+        {
+          "engine": "ai-slop",
+          "rule": "ai-slop/narrative-comment",
+          "file": "base/base-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/migration/KeyMigration.scala",
+          "message": "Narrative comment block (decorative separator)"
+        }
+      ]
+    },
+    {
+      "reason": "aislop 0.22.2 で Scala が検査の対象になって初めて見えた指摘。直すか受け入れたままにするかを https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1061 で決める。進捗の通知（progress の callback）の失敗で移行や検査を止めないための形で、KeyMigration.scala・KeyVerification.scala・JournalHeadMigration.scala の各 emit が NonFatal を捨てている。",
+      "findings": [
+        {
+          "engine": "ai-slop",
+          "rule": "ai-slop/swallowed-exception",
+          "file": "base/base-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/migration/KeyMigration.scala",
+          "message": "Catch clause discards an exception and carries on"
+        },
+        {
+          "engine": "ai-slop",
+          "rule": "ai-slop/swallowed-exception",
+          "file": "base/base-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/migration/KeyVerification.scala",
+          "message": "Catch clause discards an exception and carries on"
+        },
+        {
+          "engine": "ai-slop",
+          "rule": "ai-slop/swallowed-exception",
+          "file": "journal/journal-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/head/JournalHeadMigration.scala",
+          "message": "Catch clause discards an exception and carries on"
         }
       ]
     }
