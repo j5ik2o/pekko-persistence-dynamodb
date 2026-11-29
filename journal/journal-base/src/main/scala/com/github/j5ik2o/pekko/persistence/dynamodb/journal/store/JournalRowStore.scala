@@ -310,36 +310,31 @@ final class JournalRowStore(
       } else {
         // Every request is built before the first one is sent: an encoding failure is the `Failed` outcome of its
         // row, not a failure of the merge, which would cancel the other rows (design (a-3b), J1 (iii)).
-        val prepared: Vector[Either[RowOutcome, (WriteEntry, Operation)]] = entries.map { entry =>
-          Try(
-            Operation.Put(
-              schema.table,
-              rowCodec.encode(entry.row, entry.key, entry.writeToken),
-              Some(writeCondition(entry.row))
-            )
-          ) match {
-            case Success(operation) => Right(entry -> operation)
-            case Failure(cause)     => Left(RowOutcome.Failed(entry, cause))
-          }
-        }
-        Source(prepared)
+        Source(entries)
           .flatMapMerge(
             batchWriteLimit,
-            {
-              case Left(outcome) => Source.single(outcome)
-              case Right((entry, operation)) =>
-                run(operation, writeBackoffConfig)
-                  .map {
-                    case OperationResult.Written(_)           => RowOutcome.Written(entry): RowOutcome
-                    case OperationResult.ConditionRejected(_) => RowOutcome.Rejected(entry): RowOutcome
-                    case other =>
-                      RowOutcome.Failed(
-                        entry,
-                        new IllegalStateException(s"unexpected result for a write: $other")
-                      ): RowOutcome
-                  }
-                  .recover { case NonFatal(cause) => RowOutcome.Failed(entry, cause) }
-            }
+            entry =>
+              Try(
+                Operation.Put(
+                  schema.table,
+                  rowCodec.encode(entry.row, entry.key, entry.writeToken),
+                  Some(writeCondition(entry.row))
+                )
+              ) match {
+                case Success(operation) =>
+                  run(operation, writeBackoffConfig)
+                    .map {
+                      case OperationResult.Written(_)           => RowOutcome.Written(entry): RowOutcome
+                      case OperationResult.ConditionRejected(_) => RowOutcome.Rejected(entry): RowOutcome
+                      case other =>
+                        RowOutcome.Failed(
+                          entry,
+                          new IllegalStateException(s"unexpected result for a write: $other")
+                        ): RowOutcome
+                    }
+                    .recover { case NonFatal(cause) => RowOutcome.Failed(entry, cause) }
+                case Failure(cause) => Source.single(RowOutcome.Failed(entry, cause))
+              }
           )
           .fold(Vector.empty[RowOutcome])(_ :+ _)
           .flatMapConcat { outcomes =>
