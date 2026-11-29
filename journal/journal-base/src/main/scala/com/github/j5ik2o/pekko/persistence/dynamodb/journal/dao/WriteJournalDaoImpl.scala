@@ -21,6 +21,7 @@ import org.apache.pekko.stream._
 import org.apache.pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, SourceQueueWithComplete }
 import org.apache.pekko.{ Done, NotUsed }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal._
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.QueueOverflowStrategy
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head.JournalHeadWriteRequest
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.serialization.FlowPersistentReprSerializer
 import com.github.j5ik2o.pekko.persistence.dynamodb.metrics.MetricsReporter
@@ -57,6 +58,29 @@ final class WriteJournalDaoImpl(
   )
 
   private val queueOverflowStrategy = pluginConfig.queueOverflowStrategy
+
+  private trait OfferQueue[A] {
+    def offer(a: A): Future[QueueOfferResult]
+  }
+
+  private final class SourceQueueOfferQueue[A](queue: SourceQueueWithComplete[A]) extends OfferQueue[A] {
+    override def offer(a: A): Future[QueueOfferResult] = queue.offer(a)
+  }
+
+  private def createQueue[A](process: A => Future[Done]): (OfferQueue[A], UniqueKillSwitch) = {
+    val pekkoStrategy = queueOverflowStrategy match {
+      case QueueOverflowStrategy.DropNew => QueueOverflowStrategy.DropNew.pekkoDropNew
+      case other                         => other.toPekko.get
+    }
+    val result = Source
+      .queue[A](queueBufferSize, pekkoStrategy)
+      .viaMat(KillSwitches.single)(Keep.both)
+      .mapAsync(writeParallelism)(process)
+      .toMat(Sink.ignore)(Keep.both)
+      .withAttributes(logLevels)
+      .run()
+    (new SourceQueueOfferQueue(result._1._1), result._1._2)
+  }
 
   /** A put request of the journal rows. `withHead` is false when the rows are rewritten by a soft delete. */
   private final case class PutJournalRowsRequest(promise: Promise[Long], rows: Seq[JournalRow], withHead: Boolean)
@@ -95,26 +119,18 @@ final class WriteJournalDaoImpl(
       .runWith(Sink.ignore)
   }
 
-  private def putQueue: (SourceQueueWithComplete[PutJournalRowsRequest], UniqueKillSwitch) = {
-    val result = Source
-      .queue[PutJournalRowsRequest](queueBufferSize, queueOverflowStrategy)
-      .viaMat(KillSwitches.single)(Keep.both)
-      .mapAsync(writeParallelism) { request =>
-        internalPutStream(request)
-      }
-      .toMat(Sink.ignore)(Keep.both)
-      .withAttributes(logLevels)
-      .run()
-    (result._1._1, result._1._2)
-  }
+  private def putQueue: (OfferQueue[PutJournalRowsRequest], UniqueKillSwitch) =
+    createQueue[PutJournalRowsRequest] { request =>
+      internalPutStream(request)
+    }
 
-  private val putQueues: Seq[(SourceQueueWithComplete[PutJournalRowsRequest], UniqueKillSwitch)] =
+  private val putQueues: Seq[(OfferQueue[PutJournalRowsRequest], UniqueKillSwitch)] =
     for (_ <- 1 to queueParallelism)
       yield putQueue
 
   private def queueIdFrom(persistenceId: PersistenceId): Int = Math.abs(persistenceId.asString.##) % queueParallelism
 
-  private def selectPutQueue(persistenceId: PersistenceId): SourceQueueWithComplete[PutJournalRowsRequest] =
+  private def selectPutQueue(persistenceId: PersistenceId): OfferQueue[PutJournalRowsRequest] =
     putQueues(queueIdFrom(persistenceId))._1
 
   private def internalDeleteStream(promise: Promise[Long], rows: Seq[PersistenceIdWithSeqNr]) = {
@@ -142,21 +158,12 @@ final class WriteJournalDaoImpl(
       .runWith(Sink.ignore)
   }
 
-  private def deleteQueue: (SourceQueueWithComplete[(Promise[Long], Seq[PersistenceIdWithSeqNr])], UniqueKillSwitch) = {
-    val result = Source
-      .queue[(Promise[Long], Seq[PersistenceIdWithSeqNr])](queueBufferSize, queueOverflowStrategy)
-      .viaMat(KillSwitches.single)(Keep.both)
-      .mapAsync(writeParallelism) { case (promise, rows) =>
-        internalDeleteStream(promise, rows)
-      }
-      .toMat(Sink.ignore)(Keep.both)
-      .withAttributes(logLevels)
-      .run()
-    (result._1._1, result._1._2)
-  }
+  private def deleteQueue: (OfferQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])], UniqueKillSwitch) =
+    createQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])] { case (promise, rows) =>
+      internalDeleteStream(promise, rows)
+    }
 
-  private val deleteQueues
-      : Seq[(SourceQueueWithComplete[(Promise[Long], Seq[PersistenceIdWithSeqNr])], UniqueKillSwitch)] =
+  private val deleteQueues: Seq[(OfferQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])], UniqueKillSwitch)] =
     for (_ <- 1 to queueParallelism) yield deleteQueue
 
   override def dispose(): Unit = {
@@ -166,7 +173,7 @@ final class WriteJournalDaoImpl(
 
   private def selectDeleteQueue(
       persistenceId: PersistenceId
-  ): SourceQueueWithComplete[(Promise[Long], Seq[PersistenceIdWithSeqNr])] = deleteQueues(queueIdFrom(persistenceId))._1
+  ): OfferQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])] = deleteQueues(queueIdFrom(persistenceId))._1
 
   override def updateMessage(journalRow: JournalRow): Source[Unit, NotUsed] = {
     journalRowDriver.updateMessage(journalRow)
@@ -227,7 +234,7 @@ final class WriteJournalDaoImpl(
     * `IllegalStateException`. Each carries the reason a write was refused, so the typed failures keep it as their
     * cause.
     */
-  private def enqueue[A](queue: SourceQueueWithComplete[A], request: A, promise: Promise[Long]): Future[Long] =
+  private def enqueue[A](queue: OfferQueue[A], request: A, promise: Promise[Long]): Future[Long] =
     queue
       .offer(request)
       .recoverWith {
