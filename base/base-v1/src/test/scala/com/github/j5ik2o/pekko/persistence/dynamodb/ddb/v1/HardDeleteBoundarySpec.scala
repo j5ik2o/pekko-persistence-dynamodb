@@ -191,7 +191,10 @@ final class HardDeleteBoundarySpec extends AnyFreeSpec with Matchers with Before
     val keys   = Vector.tabulate(11)(i => key(i + 1))
     val body   = DdbValue.Bin(Vector.fill(390 * 1024)(1.toByte))
     val images = keys.map(k => k -> Some(live(k).updated(message, body)))
-    HardDeletePlan.prepare(table, columns, "a", 7L, keys, images).isLeft shouldBe true
+    HardDeletePlan.prepare(table, columns, "a", 7L, keys, keys.map(k => k -> Some(live(k)))).isRight shouldBe true
+    HardDeletePlan.prepare(table, columns, "a", 7L, keys, images).swap.toOption.get.getMessage should include(
+      "transaction size limit"
+    )
   }
 
   "reject 101 distinct absent slots during plan construction" in {

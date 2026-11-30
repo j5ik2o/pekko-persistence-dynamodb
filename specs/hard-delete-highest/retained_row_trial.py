@@ -4,6 +4,7 @@ Run with boto3 installed: python retained_row_trial.py PORT
 The only table created/deleted is the uniquely named table for this invocation.
 """
 import argparse
+import time
 import uuid
 
 import boto3
@@ -314,11 +315,21 @@ def lower_retry_trial(db, table, guarded):
     moved = key("-moved")
     put(dict(get(key(3)), **moved))
     db.delete_item(TableName=table, Key=key(3))
+    expected = [(key(2), {"N": "2"}), (moved, {"N": "3"}), (key(4), {"N": "4"})]
+    deadline = time.monotonic() + 10
+    while page() != expected:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the moved lower key did not appear in the index")
+        time.sleep(0.05)
     attempts.clear()
-    assert request(False) and attempts == [key(2), moved] and page() == [(key(4), {"N": "4"})]
+    assert request(False) and attempts == [key(2), moved]
+    assert get(key(2)) is None and get(key(3)) is None and get(moved) is None
+    assert get(key(4))["body"] == {"B": b""}
 
 
 def main(port):
+    if not __debug__:
+        raise RuntimeError("the trial requires Python assertions")
     credential = "".join(("lo", "cal"))
     db = boto3.client("dynamodb", endpoint_url=f"http://127.0.0.1:{port}", region_name="us-east-1",
                       aws_access_key_id=credential, aws_secret_access_key=credential)

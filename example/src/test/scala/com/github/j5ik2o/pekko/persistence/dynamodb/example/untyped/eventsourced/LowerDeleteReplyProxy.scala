@@ -1,0 +1,73 @@
+package com.github.j5ik2o.pekko.persistence.dynamodb.example.untyped.eventsourced
+
+import com.sun.net.httpserver.{ HttpExchange, HttpServer }
+import com.typesafe.config.ConfigFactory
+
+import java.net.{ InetSocketAddress, URI }
+import java.net.http.{ HttpClient, HttpRequest, HttpResponse }
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.jdk.CollectionConverters._
+
+/** Forwards only to this suite's loopback DynamoDB Local. Drop the response after Local commits a chosen Delete. */
+private[eventsourced] final class LowerDeleteReplyProxy(localPort: Int) extends AutoCloseable {
+  private val server             = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+  private val local              = URI.create(s"http://127.0.0.1:$localPort/")
+  private val client             = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()
+  private val dropped            = new AtomicBoolean()
+  @volatile private var selected = Option.empty[(String, String)]
+  final case class Transmission(
+      operation: String,
+      key: Option[(String, String)],
+      status: Int,
+      invocation: Option[String],
+      attempt: Option[String]
+  )
+  private val completed                        = new ConcurrentLinkedQueue[Transmission]()
+  def trace: Vector[Transmission]              = completed.asScala.toVector
+  def arm(key: Option[(String, String)]): Unit = { completed.clear(); selected = key }
+  def lost: Boolean                            = dropped.get()
+  def port: Int                                = server.getAddress.getPort
+
+  private def relay(exchange: HttpExchange): Unit = try {
+    val bytes   = exchange.getRequestBody.readAllBytes()
+    val req     = HttpRequest.newBuilder(local).POST(HttpRequest.BodyPublishers.ofByteArray(bytes))
+    val headers = exchange.getRequestHeaders
+    headers.asScala.foreach { case (k, values) =>
+      if (
+        !Set("host", "content-length", "connection", "expect", "transfer-encoding", "upgrade").contains(
+          k.toLowerCase(java.util.Locale.ROOT)
+        )
+      )
+        values.asScala.foreach(v => req.header(k, v))
+    }
+    val op = headers.getFirst("X-Amz-Target").split("\\.").last
+    val key = if (op == "DeleteItem") {
+      val item = ConfigFactory.parseString(new String(bytes, StandardCharsets.UTF_8)).getConfig("Key")
+      Some(item.getString("pkey.S") -> item.getString("skey.S"))
+    } else None
+    val result = client.send(req.build(), HttpResponse.BodyHandlers.ofByteArray())
+    completed.add(
+      Transmission(
+        op,
+        key,
+        result.statusCode(),
+        Option(headers.getFirst("amz-sdk-invocation-id")),
+        Option(headers.getFirst("amz-sdk-request"))
+      )
+    )
+    if (!(key.nonEmpty && key == selected && result.statusCode() == 200 && dropped.compareAndSet(false, true))) {
+      result.headers().map().asScala.foreach { case (k, values) =>
+        if (!Set("content-length", "transfer-encoding", "connection").contains(k.toLowerCase(java.util.Locale.ROOT)))
+          values.asScala.foreach(v => exchange.getResponseHeaders.add(k, v))
+      }
+      exchange.sendResponseHeaders(result.statusCode(), result.body().length.toLong)
+      exchange.getResponseBody.write(result.body())
+    }
+  } finally exchange.close()
+
+  server.createContext("/", exchange => relay(exchange))
+  server.start()
+  override def close(): Unit = server.stop(0)
+}

@@ -54,16 +54,19 @@ final class HardDeletePublicApiSpec extends AnyFreeSpec {
   }
 
   "the ordinary v1 adapter has no arbitrary hard-delete transaction entry" in {
+    assertTypeError("def access(a: V1ClientAdapter) = a.forHardDelete")
     assertTypeError("def send(a: V1ClientAdapter, items: Vector[TransactItem]) = a.runHardDeleteTransactWrite(items)")
   }
 
   "the ordinary v2 adapter has no arbitrary hard-delete transaction entry" in {
+    assertTypeError("def access(a: V2ClientAdapter) = a.forHardDelete")
     assertTypeError("def send(a: V2ClientAdapter, items: Vector[TransactItem]) = a.runHardDeleteTransactWrite(items)")
   }
 
   "a consumer cannot construct the private check-only action" in {
     assertTypeError("def check(k: RowKey, c: Condition) = TransactItem.ConditionCheck(k, c)")
     assertTypeError("classOf[com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.HardDeleteSlot]")
+    assertTypeError("classOf[com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.HardDeleteTransport]")
     assertTypeError("classOf[com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.HardDeletePlan]")
   }
 

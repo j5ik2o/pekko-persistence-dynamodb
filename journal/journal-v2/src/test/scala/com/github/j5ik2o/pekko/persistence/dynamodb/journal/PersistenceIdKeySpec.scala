@@ -417,29 +417,33 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
 
   // --- the tables --------------------------------------------------------------------------------------------------
 
-  private def storedRows(table: String, persistenceId: String): Vector[StoredRow] =
-    dynamoDBClient
-      .scan(
-        new ScanRequest()
-          .withTableName(table)
-          .withConsistentRead(true)
-          .withFilterExpression("#pid = :pid")
-          .withExpressionAttributeNames(Map("#pid" -> "persistence-id").asJava)
-          .withExpressionAttributeValues(Map(":pid" -> new AttributeValue().withS(persistenceId)).asJava)
+  private def storedRows(table: String, persistenceId: String, pageLimit: Option[Int] = None): Vector[StoredRow] = {
+    val request = new ScanRequest()
+      .withTableName(table)
+      .withConsistentRead(true)
+      .withFilterExpression("#pid = :pid")
+      .withExpressionAttributeNames(Map("#pid" -> "persistence-id").asJava)
+      .withExpressionAttributeValues(Map(":pid" -> new AttributeValue().withS(persistenceId)).asJava)
+    pageLimit.foreach(limit => request.setLimit(limit))
+    val items = Vector.newBuilder[java.util.Map[String, AttributeValue]]
+    var page  = dynamoDBClient.scan(request)
+    items ++= page.getItems.asScala
+    while (Option(page.getLastEvaluatedKey).exists(!_.isEmpty)) {
+      page = dynamoDBClient.scan(request.withExclusiveStartKey(page.getLastEvaluatedKey))
+      items ++= page.getItems.asScala
+    }
+    items.result()
+  }
+    .map(_.asScala)
+    .map(item =>
+      StoredRow(
+        item("pkey").getS,
+        item("skey").getS,
+        item("sequence-nr").getN.toLong,
+        item.get("deleted").map(_.getBOOL.booleanValue())
       )
-      .getItems
-      .asScala
-      .toVector
-      .map(_.asScala)
-      .map(item =>
-        StoredRow(
-          item("pkey").getS,
-          item("skey").getS,
-          item("sequence-nr").getN.toLong,
-          item.get("deleted").map(_.getBOOL.booleanValue())
-        )
-      )
-      .sortBy(row => (row.sequenceNr, row.skey))
+    )
+    .sortBy(row => (row.sequenceNr, row.skey))
 
   /** Moves the row under `from` to `to`, as a release before 1.3.0 did when it overwrote the row of another id that
     * shared the key.
@@ -1338,6 +1342,9 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
         command(mode, id, DeleteSnapshotAt(3))
         recover(mode, id).snapshot shouldBe Some(2L -> "s2")
         command(mode.copy(softDelete = false), id, DeleteTo(2))
+        val tomb = readJournalItem(journalKey(mode, id, 2)).get
+        tomb.get("deleted").getBOOL shouldBe true
+        tomb.get("message").getB.remaining() shouldBe 0
         command(mode, id, DeleteSnapshotsTo(3))
         val recovered = recover(mode, id)
         (
@@ -1378,9 +1385,12 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       recovered.snapshot shouldBe Some(4L -> "s4")
       recovered.lastSequenceNr shouldBe 4L
       command(fixedHard, id, DeleteTo(3))
+      val tomb = readJournalItem(journalKey(fixed, id, 3)).get
+      tomb.get("deleted").getBOOL shouldBe true
+      tomb.get("message").getB.remaining() shouldBe 0
       persistOk(fixed, id, "e5")
       events(recover(fixed, id)) shouldBe Vector(5L -> "e5")
-      storedRows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(3L, 4L, 5L)
+      storedRows(journalTableName, id, Some(1)).map(_.sequenceNr) shouldBe Vector(3L, 4L, 5L)
     }
   }
 

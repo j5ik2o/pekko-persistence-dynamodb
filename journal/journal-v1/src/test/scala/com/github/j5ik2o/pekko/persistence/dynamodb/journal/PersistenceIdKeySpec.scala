@@ -630,6 +630,213 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
       (1L to 3L).map(journalKey(before, id, _)) ++ (4L to 5L).map(journalKey(fixed, id, _))
     }
 
+    // Observe the DAO's Long before the Pekko plugin maps it to Unit.
+    def deleteCount(mode: Mode, id: String): scala.util.Try[Long] = {
+      implicit val sys: ActorSystem = system(mode)
+      val ctx                       = context(mode)
+      val serializer =
+        new com.github.j5ik2o.pekko.persistence.dynamodb.journal.serialization.ByteArrayJournalSerializer(
+          org.apache.pekko.serialization.SerializationExtension(sys),
+          ctx.pluginConfig.tagSeparator,
+          ctx.metricsReporter,
+          ctx.traceReporter
+        )
+      val writer = new dao.WriteJournalDaoImpl(ctx, ctx.journalRowWriteDriver, serializer)(ctx.pluginExecutor, sys)
+      try
+        scala.util.Try(
+          Await.result(writer.deleteMessages(PersistenceId(id), SequenceNumber(10)).runWith(Sink.head), timeout)
+        )
+      finally writer.dispose()
+    }
+
+    def seedRange(mode: Mode, id: String, lower: Set[Int]): Unit = {
+      persistOk(mode, id, (1 to 10).map(i => s"e$i"): _*)
+      (1 to 9)
+        .filterNot(lower).foreach(i => dynamoDBClient.deleteItem(journalTableName, keyMap(journalKey(mode, id, i))))
+    }
+
+    for (kind <- Seq("live copy", "initially absent", "soft copy")) {
+      s"settle every known lower key when the GSI omits a $kind" in {
+        val mode    = fixedHard.copy(observeRequests = true)
+        val id      = changedId("Omitted")
+        val current = journalKey(mode, id, 5)
+        val legacy  = journalKey(before, id, 5)
+        val high    = journalKey(mode, id, 10)
+        seedRange(mode, id, Set(5))
+        val copy = new java.util.HashMap[String, AttributeValue](readJournalItem(current).get)
+        copy.putAll(keyMap(legacy))
+        copy.put("marker", new AttributeValue().withS("retained"))
+        if (kind == "soft copy") copy.put("deleted", new AttributeValue().withBOOL(true))
+        if (kind != "initially absent") dynamoDBClient.putItem(journalTableName, copy)
+        val requests = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+        val result = observe(
+          { case r => requests.add(r.getClass.getSimpleName); () },
+          page = page => page.setItems(page.getItems.asScala.filterNot(item => physicalKey(item) == legacy).asJava)
+        ) { deleteCount(mode, id) }
+        val observed  = readJournalItem(legacy)
+        val finalHigh = readJournalItem(high)
+        info(
+          s"lower-key kind=$kind result=$result currentPresent=${readJournalItem(current).isDefined} legacyPresent=${observed.isDefined} highPresent=${finalHigh.isDefined} requests=${requests.asScala.toVector}"
+        )
+        result.isSuccess shouldBe true
+        readJournalItem(current) shouldBe None
+        observed shouldBe (if (kind == "soft copy") Some(copy) else None)
+        finalHigh.get.get("deleted").getBOOL shouldBe true
+        finalHigh.get.get("message").getB.remaining() shouldBe 0
+        requests.asScala.count(_ == "QueryRequest") shouldBe 1
+      }
+    }
+
+    "delete a repeated non-resolver lower index key once before the next number" in {
+      val mode = fixedHard.copy(legacyKeys = false, observeRequests = true)
+      val id   = changedId("RepeatedKey")
+      seedRange(mode, id, Set(5, 6))
+      val current = journalKey(mode, id, 5)
+      val indexed = current._1 + "-moved" -> current._2
+      val next    = journalKey(mode, id, 6)
+      moveRow(journalTableName, current, indexed)
+      val sent       = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
+      val duplicated = new java.util.concurrent.atomic.AtomicBoolean()
+      val result = observe(
+        { case d: sdk.DeleteItemRequest => sent.add(physicalKey(d.getKey)); () },
+        page = page => {
+          val rows = page.getItems.asScala.toVector
+          rows.find(row => physicalKey(row) == indexed).foreach { row =>
+            page.setItems((rows ++ Vector.fill(256)(row)).asJava)
+            duplicated.set(true)
+          }
+        }
+      ) { deleteCount(mode, id) }
+      duplicated.get() shouldBe true
+      result.isSuccess shouldBe true
+      val order = sent.asScala.toVector
+      order.count(_ == indexed) shouldBe 1
+      order.count(_ == next) shouldBe 1
+      order.indexOf(indexed) should be < order.indexOf(next)
+      readJournalItem(indexed) shouldBe None
+      readJournalItem(next) shouldBe None
+      readJournalItem(journalKey(mode, id, 10)).get.get("message").getB.remaining() shouldBe 0
+    }
+
+    for (invalid <- Seq("foreign pid", "wrong number", "malformed body")) {
+      s"stop before the next number when a derived lower key holds a $invalid" in {
+        val mode = fixedHard.copy(observeRequests = true)
+        val id   = changedId("InvalidLower")
+        seedRange(mode, id, Set(5, 6))
+        val key   = journalKey(before, id, 5)
+        val image = new java.util.HashMap[String, AttributeValue](readJournalItem(journalKey(mode, id, 5)).get)
+        image.putAll(keyMap(key))
+        invalid match {
+          case "foreign pid"  => image.put("persistence-id", new AttributeValue().withS(id + "-foreign"))
+          case "wrong number" => image.put("sequence-nr", new AttributeValue().withN("99"))
+          case _              => image.remove("message")
+        }
+        dynamoDBClient.putItem(journalTableName, image)
+        val next     = journalKey(mode, id, 6)
+        val original = readJournalItem(next).get
+        val deletes  = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
+        val result = observe(
+          { case d: sdk.DeleteItemRequest => deletes.add(physicalKey(d.getKey)); () },
+          page = page => page.setItems(page.getItems.asScala.filterNot(row => physicalKey(row) == key).asJava)
+        ) {
+          deleteCount(mode, id)
+        }
+        val high = readJournalItem(journalKey(mode, id, 10))
+        info(
+          s"invalid-lower kind=$invalid result=$result protected=${readJournalItem(key).contains(image)} nextPresent=${readJournalItem(next).isDefined} sends=${deletes.asScala.toVector}"
+        )
+        result.isFailure shouldBe true
+        readJournalItem(key) shouldBe Some(image)
+        readJournalItem(next) shouldBe Some(original)
+        deletes.asScala.toVector should not contain next
+        high.get.get("message").getB.remaining() shouldBe 0
+      }
+    }
+
+    for (kind <- Seq("live", "absent", "soft")) {
+      s"classify a previously indexed lower row that is $kind before deletion" in {
+        val mode = fixedHard.copy(legacyKeys = false, observeRequests = true)
+        val id   = changedId("LowerClass")
+        seedRange(mode, id, Set(5))
+        val key  = journalKey(mode, id, 5)
+        val high = journalKey(mode, id, 10)
+        val soft = new java.util.HashMap[String, AttributeValue](readJournalItem(key).get)
+        soft.put("deleted", new AttributeValue().withBOOL(true))
+        soft.put("marker", new AttributeValue().withS("keep"))
+        val seen     = new java.util.concurrent.atomic.AtomicBoolean()
+        val requests = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+        val count = observe(
+          { case r => requests.add(r.getClass.getSimpleName); () },
+          page = page => {
+            if (page.getItems.asScala.exists(row => physicalKey(row) == key) && seen.compareAndSet(false, true)) {
+              if (kind == "absent") dynamoDBClient.deleteItem(journalTableName, keyMap(key))
+              if (kind == "soft") dynamoDBClient.putItem(journalTableName, soft)
+            }
+          }
+        ) { deleteCount(mode, id) }
+        val row = readJournalItem(key)
+        info(
+          s"lower-class kind=$kind result=$count lowerPresent=${row.isDefined} highPresent=${readJournalItem(high).isDefined} requests=${requests.asScala.toVector}"
+        )
+        seen.get() shouldBe true
+        count.isSuccess shouldBe true
+        row shouldBe (if (kind == "soft") Some(soft) else None)
+        readJournalItem(high).get.get("message").getB.remaining() shouldBe 0
+      }
+    }
+
+    for {
+      queued <- Seq(false, true)
+      actorEntry <- Seq(false, true)
+    } {
+      s"stop lower deletes after a committed reply is lost with write backoff (queue=$queued actor=$actorEntry)" in {
+        val mode = fixedHard.copy(legacyKeys = false, backoff = true, queued = queued, observeRequests = true)
+        val id   = changedId("Ambiguous")
+        seedRange(mode, id, Set(5, 6))
+        val first    = journalKey(mode, id, 5)
+        val next     = journalKey(mode, id, 6)
+        val high     = journalKey(mode, id, 10)
+        val original = readJournalItem(next).get
+        val dropped  = new java.util.concurrent.atomic.AtomicBoolean()
+        val sends    = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
+        val requests = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+        def invokeDelete(): scala.util.Try[String] =
+          if (actorEntry)
+            tryCommand(mode, id, DeleteTo(10)).fold(scala.util.Failure(_), _ => scala.util.Success("actor completed"))
+          else deleteCount(mode, id).map(_.toString)
+        val result = observe(
+          { case r =>
+            requests.add(r.getClass.getSimpleName)
+            r match {
+              case d: sdk.DeleteItemRequest => sends.add(physicalKey(d.getKey)); ()
+              case _                        => ()
+            }
+          },
+          {
+            case d: sdk.DeleteItemRequest if physicalKey(d.getKey) == first && dropped.compareAndSet(false, true) =>
+              throw new IllegalStateException("lower committed reply lost")
+          }
+        ) { invokeDelete() }
+        val afterFirst    = readJournalItem(first)
+        val afterNext     = readJournalItem(next)
+        val afterHigh     = readJournalItem(high)
+        val retryRequests = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+        val retry         = observe { case r => retryRequests.add(r.getClass.getSimpleName); () } { invokeDelete() }
+        info(
+          s"lower-loss queue=$queued actor=$actorEntry result=$result retry=$retry firstPresent=${afterFirst.isDefined} nextPresent=${afterNext.isDefined} highPresent=${afterHigh.isDefined} sends=${sends.asScala.toVector} requests=${requests.asScala.toVector} retryRequests=${retryRequests.asScala.toVector}"
+        )
+        dropped.get() shouldBe true
+        result.failed.map(rootCause).map(_.getMessage).toOption shouldBe Some("lower committed reply lost")
+        sends.asScala.toVector shouldBe Vector(first)
+        afterFirst shouldBe None
+        afterNext shouldBe Some(original)
+        afterHigh.get.get("deleted").getBOOL shouldBe true
+        retry.isSuccess shouldBe true
+        readJournalItem(next) shouldBe None
+        readJournalItem(high) shouldBe afterHigh
+      }
+    }
+
     for (async <- Seq(false, true)) {
       s"confirm a single known key before lower deletion (async=$async)" in {
         val mode = fixedHard.copy(async = async, legacyKeys = false, observeRequests = true)

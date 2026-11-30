@@ -82,7 +82,7 @@ module indexedDelete {
       if (observed == absent) now == absent
       else same(observed, j) and same(now, j) and ((soft(observed) and soft(now)) or (eligible(observed) and eligible(now)))
     }))
-    val kept = if (GUARDED and soft(r)) r else mark(if (r == absent) live(k) else r)
+    val kept = if (GUARDED and (soft(r) or (r.kind == "tomb" and eligible(r)))) r else mark(if (r == absent) live(k) else r)
     val atomicCopy = GUARDED and soft(kept) and eligible(copy)
     val separateCopy = same(copy, other) and (not(GUARDED) or eligible(copy)) and not(atomicCopy)
     val remaining = if (atomicCopy) absent else copy
@@ -128,7 +128,7 @@ module indexedDelete {
       s' = { ...s, before: s.base, op: if (valid) "rest" else "fail",
         phase: if (valid) "done" else "failed",
         base: if (valid and onlyLow and r == absent) s.base.set(2, mark(live(2)))
-              else if (valid and remove) s.base.set(2, if (onlyLow) mark(r) else absent) else s.base }
+              else if (valid and remove) s.base.set(2, if (onlyLow and GUARDED and r.kind == "tomb") r else if (onlyLow) mark(r) else absent) else s.base }
     }
   }
   action step = any {

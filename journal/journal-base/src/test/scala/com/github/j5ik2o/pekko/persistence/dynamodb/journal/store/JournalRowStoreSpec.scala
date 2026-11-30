@@ -1556,7 +1556,8 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
         val initial   = storedAt(table, "k-account-1", 1).get.removed(schema.message)
         val malformed = payload.fold(initial)(value => initial.updated(schema.message, value))
         table.seed(schema.table, malformed)
-        intercept[Exception](run(store.writeTombstone(accountX, seq, Seq(current))))
+        val failure = intercept[IllegalStateException](run(store.writeTombstone(accountX, seq, Seq(current))))
+        failure.getMessage should include("cannot be classified")
         storedAt(table, "k-account-1", 1) shouldBe Some(malformed)
         storedAt(table, "k-account-", 1) shouldBe None
       }
@@ -1571,13 +1572,29 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
       storedAt(table, "k-account-1", 1) shouldBe initial
     }
 
+    "stores distinct composite keys even when their printed values collide" in {
+      val table = newFixture().adapter
+      val p     = schema.partitionKey
+      val s     = schema.sortKey
+      val a     = AttributeMap.of(p -> DdbValue.Str("a)&" + s.value + "=Str(b"), s -> DdbValue.Str("c"))
+      val b     = AttributeMap.of(p -> DdbValue.Str("a"), s -> DdbValue.Str("b)&" + s.value + "=Str(c"))
+      val request =
+        Operation.TransactWrite(Vector(TransactItem.Put(schema.table, a), TransactItem.Put(schema.table, b)))
+      run(table.run(request))
+      for (row <- Seq(a, b)) {
+        run(table.run(Operation.Get(schema.table, RowKey(schema.table, row), consistentRead = true))) shouldBe
+        Vector(OperationResult.Item(Some(row)))
+      }
+    }
+
     for (scenario <- Seq("read fails", "put races", "put always refused", "update fails", "put fails")) {
       scenario in {
         val table = newFixture().adapter
         val reads = new java.util.concurrent.ConcurrentLinkedQueue[Operation.Get]()
         val puts  = new AtomicInteger()
 
-        val injected = new IllegalStateException(scenario)
+        var verifiedReads = 0
+        val injected      = new IllegalStateException(scenario)
         val adapter = new DdbClientAdapter with HardDeleteTransport {
           override val capabilities: CapabilityProfile                                 = table.capabilities
           override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = table.queryAll(query)
@@ -1590,6 +1607,11 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
           }
 
           override private[dynamodb] def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed] = {
+            val allReads     = reads.toArray(Array.empty[Operation.Get]).toVector
+            val attemptReads = allReads.drop(verifiedReads)
+            attemptReads.map(_.key) should contain theSameElementsAs Seq(current, old, indexed)
+            all(attemptReads.map(_.consistentRead)) shouldBe true
+            verifiedReads = allReads.size
             val put = plan.slots.zipWithIndex.collectFirst { case (HardDeleteSlot.PutTombstone(item), slot) =>
               item -> slot
             }

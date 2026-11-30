@@ -2,6 +2,9 @@ module indexedDelete_test {
   import indexedDelete(GUARDED = true).* from "./indexedDelete"
   pure def logical(k: int): Row = { ...live(k), kind: "soft" }
 
+  run preserveTombAttrsTest = start(false).then(capture).then(change(0, {...mark(live(0)), attrs:99}))
+    .then(inspect).then(highest).expect(assert(safe and s.base.get(0)=={...mark(live(0)),attrs:99}))
+
   run staleHighestTest = start(false).then(capture).then(change(0, logical(0)))
     .then(inspect).then(highest).then(rest)
     .expect(assert(safe and s.base.get(0) == logical(0) and s.base.get(1) == absent and s.phase == "done"))
