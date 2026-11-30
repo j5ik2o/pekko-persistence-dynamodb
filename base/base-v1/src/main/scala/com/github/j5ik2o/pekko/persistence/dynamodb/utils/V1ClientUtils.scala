@@ -15,6 +15,8 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.utils
 
+import com.amazonaws.ClientConfiguration
+import com.amazonaws.retry.PredefinedRetryPolicies
 import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
 import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
 
@@ -22,6 +24,42 @@ object V1ClientUtils extends LoggingSupport {
 
   def createV1AsyncClient(pluginContext: PluginContext): AmazonDynamoDBAsync = {
     V1ClientBuilderUtils.setupAsync(pluginContext).build()
+  }
+
+  /** The client configuration of a dedicated one-attempt client: the configured configuration with every automatic
+    * resend disabled, so that a committed request whose response is lost surfaces as a failure instead of being sent
+    * again. Endpoint, region, credentials and HTTP settings are inherited unchanged.
+    */
+  private def oneAttemptClientConfiguration(pluginContext: PluginContext): ClientConfiguration = {
+    val result = V1ClientConfigurationUtils.setup(pluginContext)
+    result.setRetryPolicy(PredefinedRetryPolicies.NO_RETRY_POLICY)
+    result.setMaxErrorRetry(0)
+    result.setUseThrottleRetries(false)
+    result
+  }
+
+  /** A dedicated client for the lower deletes of a journal hard delete, owned by the standard binding. It is built from
+    * the same configuration as the ordinary client, with automatic resends disabled.
+    */
+  private[dynamodb] def createV1SyncClientOneAttempt(
+      pluginContext: PluginContext,
+      configRootPath: String
+  ): AmazonDynamoDB = {
+    if (pluginContext.pluginConfig.clientConfig.v1ClientConfig.dispatcherName.isEmpty)
+      logger.warn(
+        s"Please set a dispatcher name defined by you to `${configRootPath}.dynamo-db-client.v1.dispatcher-name` if you are using the AWS-SDK API for blocking I/O"
+      )
+    V1ClientBuilderUtils
+      .setupSync(pluginContext)
+      .withClientConfiguration(oneAttemptClientConfiguration(pluginContext))
+      .build()
+  }
+
+  private[dynamodb] def createV1AsyncClientOneAttempt(pluginContext: PluginContext): AmazonDynamoDBAsync = {
+    V1ClientBuilderUtils
+      .setupAsync(pluginContext)
+      .withClientConfiguration(oneAttemptClientConfiguration(pluginContext))
+      .build()
   }
 
   def createV1SyncClient(

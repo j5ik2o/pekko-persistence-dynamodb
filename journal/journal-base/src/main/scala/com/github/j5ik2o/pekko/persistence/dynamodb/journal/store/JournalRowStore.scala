@@ -73,6 +73,12 @@ final class JournalRowStore(
     headConfig: Option[JournalHeadConfig]
 ) {
 
+  /** The dedicated one-attempt transport of the lower deletes of a hard delete, installed by the standard binding's
+    * drivers before the store is used. It stays empty for a binding whose journal client comes from a custom factory,
+    * whose automatic resends cannot be proven suppressed (the lower-delete decision of PR #1077).
+    */
+  private[dynamodb] var lowerDeleteAdapter: Option[DdbClientAdapter] = None
+
   private val UpdateAttempts: Int = 3
 
   // The columns are rebuilt from the schema; the write-token name is handed over through the source config, so the
@@ -206,6 +212,26 @@ final class JournalRowStore(
       .fold(Vector.empty[(JournalRow, RowKey)])(_ :+ _)
       .map(_.sortBy(_._1.sequenceNumber.value))
 
+  /** Reads every journal row up to `toSequenceNr` in one paginated traversal of the index, whatever its deleted state,
+    * together with the base table key the index returned for it. A hard delete classifies the rows itself: live rows
+    * and empty tombstones are its candidates, a body-carrying soft-deleted row is not (design 5.8 of PPD 2.0.0, and the
+    * lower-delete decision of PR #1077).
+    */
+  private[dynamodb] def readAllRowsWithKeys(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber
+  ): Source[Seq[(JournalRow, RowKey)], NotUsed] =
+    queryPages(readQuery(persistenceId, None, toSequenceNr, None), None)
+      .map { item =>
+        val key = schema.tableSpec.keyOf(item) match {
+          case Right(rowKey) => rowKey
+          case Left(error)   => throw new IllegalArgumentException(s"cannot build the journal row key: $error")
+        }
+        decodeOrThrow(item) -> key
+      }
+      .fold(Vector.empty[(JournalRow, RowKey)])(_ :+ _)
+      .map(_.sortBy(_._1.sequenceNumber.value))
+
   /** Keeps a tombstone at the highest sequence number of a hard delete (design 5.8 and rule M11 of PPD 2.0.0). The
     * known keys of the event are the union of the keys handed in, the current key and the legacy key; the physical
     * state of every known key comes from a strong read of the journal table, and the one mutation that keeps the
@@ -284,6 +310,122 @@ final class JournalRowStore(
       }
     }
 
+  /** Whether the lower rows of a hard delete can be sent through the dedicated one-attempt transport whose automatic
+    * resends are suppressed. Without it a hard delete that knows lower rows is refused before its first mutation (the
+    * lower-delete decision of PR #1077).
+    */
+  private[dynamodb] def oneAttemptLowerDeleteSupported: Boolean = lowerDeleteAdapter.isDefined
+
+  /** Deletes the copies of one lower event of a hard delete, after the highest row has been confirmed. The keys are the
+    * union of the keys the index traversal returned for the number, the current key and the derivable legacy key,
+    * deduplicated by physical identity (table plus canonical key attributes) and sent in a deterministic physical
+    * order. Every Delete is conditional on the persistence id, the sequence number and the row being live or an empty
+    * tombstone, and goes through the dedicated one-attempt adapter: neither the plugin write backoff nor an SDK/HTTP
+    * automatic resend may turn a committed-but-unacknowledged delete into a success and let the next key be sent. A key
+    * the traversal itself returned is deleted directly. A key only the resolvers produce is read strongly first:
+    * absence and a same-event body-carrying soft row are settled without a delete, a live row or an empty tombstone is
+    * then deleted under the same atomic condition, and a foreign, misnumbered or unclassifiable image fails. A refused
+    * delete is classified by a strong read of the base table: only absence and a same-event body-carrying soft row are
+    * settled; anything else fails and stops the remaining keys. The result counts the copies actually deleted.
+    */
+  private[dynamodb] def deleteLowerRow(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      indexedKeys: Seq[RowKey]
+  ): Source[Long, NotUsed] = {
+    def physical(key: RowKey): (TableName, AttributeMap) = key.table -> key.values.sorted
+    val expanded = (
+      indexedKeys.toVector ++
+        Vector(keyOf(persistenceId, sequenceNumber)) ++
+        legacyKeyOf(persistenceId, sequenceNumber).toVector
+    ).foldLeft(Vector.empty[RowKey]) { (keys, key) =>
+      if (keys.exists(k => physical(k) == physical(key))) keys else keys :+ key
+    }
+    val ordered = expanded.sortBy(key =>
+      physical(key)._2.entries.map { case (name, value) => s"${name.value}=$value" }.mkString("&")
+    )
+    Source(ordered)
+      .flatMapConcat(key =>
+        deleteLowerKey(
+          persistenceId,
+          sequenceNumber,
+          key,
+          observed = indexedKeys.exists(k => physical(k) == physical(key))
+        )
+      )
+      .fold(0L)(_ + _)
+  }
+
+  private def deleteLowerKey(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey,
+      observed: Boolean
+  ): Source[Long, NotUsed] =
+    if (key.table != schema.table) {
+      Source.failed(
+        new IllegalArgumentException(
+          s"the row key of $persistenceId at $sequenceNumber belongs to table '${key.table.value}', not '${schema.table.value}'"
+        )
+      )
+    } else if (lowerDeleteAdapter.isEmpty) {
+      Source.failed(
+        new UnsupportedOperationException(
+          s"the journal client of $persistenceId cannot suppress automatic resends of a lower hard delete; " +
+          "refusing to delete the row at " + sequenceNumber
+        )
+      )
+    } else if (observed) {
+      // The traversal saw a live row or an empty tombstone under this key; the conditional delete rechecks
+      // the state atomically.
+      sendLowerDelete(persistenceId, sequenceNumber, key)
+    } else {
+      // A key that only the resolvers produce: the traversal did not see a row under it, so a strong read
+      // first establishes whether a copy of the event is there at all. Absence and a same-event body-carrying
+      // soft row are settled without a delete; the read never replaces the atomic condition of the delete
+      // itself, and a foreign, misnumbered or unclassifiable image fails here (the classification throws).
+      classifyHighestRow(persistenceId, sequenceNumber, key).flatMapConcat {
+        case HighestAbsent | _: HighestSoft => Source.single(0L)
+        case _: HighestLive | _: HighestTombstone =>
+          sendLowerDelete(persistenceId, sequenceNumber, key)
+      }
+    }
+
+  private def sendLowerDelete(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey
+  ): Source[Long, NotUsed] =
+    lowerDeleteAdapter match {
+      case None =>
+        Source.failed(
+          new UnsupportedOperationException(
+            s"the journal client of $persistenceId cannot suppress automatic resends of a lower hard delete; " +
+            "refusing to delete the row at " + sequenceNumber
+          )
+        )
+      case Some(transport) =>
+        transport
+          .run(Operation.Delete(schema.table, key, Some(liveOrTombstoneCondition(persistenceId, sequenceNumber))))
+          .flatMapConcat {
+            case OperationResult.Written(_) => Source.single(1L)
+            case OperationResult.ConditionRejected(_) =>
+              classifyHighestRow(persistenceId, sequenceNumber, key).map {
+                case HighestAbsent | _: HighestSoft => 0L
+                case _ =>
+                  throw new IllegalStateException(
+                    s"the row of $persistenceId at $sequenceNumber is still present after its conditional delete was refused"
+                  )
+              }
+            case other =>
+              Source.failed(
+                new IllegalStateException(
+                  s"unexpected result while deleting the row of $persistenceId at $sequenceNumber: $other"
+                )
+              )
+          }
+    }
+
   private sealed trait HighestRowClass {
     def stored: Option[AttributeMap]
   }
@@ -333,7 +475,7 @@ final class JournalRowStore(
                   s"the live row of $persistenceId at $sequenceNumber carries an empty message"
                 )
             }
-          case (Some(_), Some(number), _, _) =>
+          case (Some(_), Some(number), _, _) if number != BigDecimal(sequenceNumber.value) =>
             throw new IllegalStateException(
               s"the key of $persistenceId at $sequenceNumber holds the row of sequence number $number"
             )

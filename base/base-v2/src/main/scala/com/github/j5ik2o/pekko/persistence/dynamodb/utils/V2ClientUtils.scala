@@ -15,11 +15,20 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.utils
 
+import com.github.j5ik2o.pekko.persistence.dynamodb.client.v2.AwsCredentialsProviderProvider
 import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
+import software.amazon.awssdk.auth.credentials.{ AwsBasicCredentials, StaticCredentialsProvider }
+import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration
+import software.amazon.awssdk.core.retry.RetryPolicy
+import software.amazon.awssdk.http.SdkHttpClient
+import software.amazon.awssdk.http.async.SdkAsyncHttpClient
+import software.amazon.awssdk.regions.Region
 import software.amazon.awssdk.services.dynamodb.{
   DynamoDbAsyncClient => JavaDynamoDbAsyncClient,
   DynamoDbClient => JavaDynamoDbSyncClient
 }
+
+import java.net.URI
 
 object V2ClientUtils extends LoggingSupport {
 
@@ -44,6 +53,80 @@ object V2ClientUtils extends LoggingSupport {
       .setupAsync(pluginContext)
       .build()
     javaAsyncClientV2
+  }
+
+  /** The override configuration of a dedicated one-attempt client: the configured configuration with the retry policy
+    * replaced by one that never retries, so that a committed request whose response is lost surfaces as a failure
+    * instead of being sent again.
+    */
+  private def oneAttemptOverrideConfiguration(pluginContext: PluginContext): ClientOverrideConfiguration =
+    V2ClientOverrideConfigurationBuilderUtils
+      .setup(pluginContext)
+      .retryPolicy(RetryPolicy.builder().numRetries(0).build())
+      .build()
+
+  /** A dedicated client for the lower deletes of a journal hard delete, owned by the standard binding. It is built from
+    * the same configuration as the ordinary client (endpoint, region, credentials and HTTP settings), with automatic
+    * resends disabled. The HTTP client it was built with is returned with it: the SDK does not close a supplied HTTP
+    * client, so the owner closes both.
+    */
+  private[dynamodb] def createV2SyncClientOneAttempt(
+      pluginContext: PluginContext,
+      configRootPath: String
+  ): (JavaDynamoDbSyncClient, SdkHttpClient) = {
+    if (pluginContext.pluginConfig.clientConfig.v2ClientConfig.dispatcherName.isEmpty)
+      logger.warn(
+        s"Please set a dispatcher name defined by you to `${configRootPath}.dynamo-db-client.v2.dispatcher-name` if you are using the AWS-SDK API for blocking I/O"
+      )
+    import pluginContext._
+    val httpClient: SdkHttpClient = V2HttpClientBuilderUtils.setupSync(pluginConfig).build()
+    val builder = JavaDynamoDbSyncClient
+      .builder().httpClient(httpClient).overrideConfiguration(oneAttemptOverrideConfiguration(pluginContext))
+    (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
+      case (Some(a), Some(s)) =>
+        builder.credentialsProvider(
+          StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
+        )
+      case _ =>
+        val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
+        awsCredentialsProviderProvider.create.foreach { cp =>
+          builder.credentialsProvider(cp)
+        }
+    }
+    pluginConfig.clientConfig.endpoint.foreach { ep =>
+      builder.endpointOverride(URI.create(ep))
+    }
+    pluginConfig.clientConfig.region.foreach { r =>
+      builder.region(Region.of(r))
+    }
+    (builder.build(), httpClient)
+  }
+
+  private[dynamodb] def createV2AsyncClientOneAttempt(
+      pluginContext: PluginContext
+  ): (JavaDynamoDbAsyncClient, SdkAsyncHttpClient) = {
+    import pluginContext._
+    val httpClient: SdkAsyncHttpClient = V2HttpClientBuilderUtils.setupAsync(pluginConfig).build()
+    val builder = JavaDynamoDbAsyncClient
+      .builder().httpClient(httpClient).overrideConfiguration(oneAttemptOverrideConfiguration(pluginContext))
+    (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
+      case (Some(a), Some(s)) =>
+        builder.credentialsProvider(
+          StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
+        )
+      case _ =>
+        val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
+        awsCredentialsProviderProvider.create.foreach { cp =>
+          builder.credentialsProvider(cp)
+        }
+    }
+    pluginConfig.clientConfig.endpoint.foreach { ep =>
+      builder.endpointOverride(URI.create(ep))
+    }
+    pluginConfig.clientConfig.region.foreach { r =>
+      builder.region(Region.of(r))
+    }
+    (builder.build(), httpClient)
   }
 
   def createV2DaxSyncClient(

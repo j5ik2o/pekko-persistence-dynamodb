@@ -42,6 +42,15 @@ private[dynamodb] trait HardDeleteTombstone {
       deleted: Boolean
   ): Source[Seq[KeyedJournalRow], NotUsed]
 
+  /** Reads every row up to `toSequenceNr` in one index traversal, whatever its deleted state, so that a hard delete
+    * observes its candidates (live rows and empty tombstones) and the lower keys from the same pages (the lower-delete
+    * decision of PR #1077).
+    */
+  private[dynamodb] def getJournalRowsWithKeys(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber
+  ): Source[Seq[KeyedJournalRow], NotUsed]
+
   private[dynamodb] def writeTombstone(
       persistenceId: PersistenceId,
       sequenceNumber: SequenceNumber,
@@ -60,6 +69,25 @@ private[dynamodb] trait HardDeleteTombstone {
       persistenceId: PersistenceId,
       sequenceNumber: SequenceNumber,
       key: RowKey
+  ): Source[Long, NotUsed]
+
+  /** Whether the lower rows of a hard delete can be sent with automatic resends suppressed (neither the plugin write
+    * backoff nor an SDK/HTTP resend). A driver whose journal client comes from a custom factory cannot prove that
+    * suppression, so it answers false and a hard delete with known lower rows is refused before its first mutation (the
+    * lower-delete decision of PR #1077).
+    */
+  private[dynamodb] def oneAttemptLowerDeleteSupported: Boolean
+
+  /** Deletes the copies of one lower event under every known key (the keys the index traversal returned, the current
+    * key and the derivable legacy key), in a deterministic physical order, after the highest row has been confirmed.
+    * Each delete is conditional on the persistence id, the sequence number and a live or empty-tombstone state, and is
+    * sent once: a refusal is classified by a strong read, and anything but absence or a same-event body-carrying soft
+    * row fails and stops the remaining keys. The result counts the copies actually deleted.
+    */
+  private[dynamodb] def deleteLowerRow(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      indexedKeys: Seq[RowKey]
   ): Source[Long, NotUsed]
 }
 

@@ -23,7 +23,9 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.client.Backoff
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.v2.StreamWriteClient
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v2.{ V2ClientAdapter, V2OperationRenderer, V2RenderedOperation }
+import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.ClientType
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal._
+import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ V2AsyncClientFactory, V2ClientUtils, V2SyncClientFactory }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
   HardDeleteTombstone,
   JournalRowWriteDriver,
@@ -36,6 +38,8 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head._
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.{ CancellationCodes, JournalRowStore }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.write.WriteRejection
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
+import software.amazon.awssdk.http.SdkHttpClient
+import software.amazon.awssdk.http.async.SdkAsyncHttpClient
 import software.amazon.awssdk.services.dynamodb.model.{ TransactWriteItemsRequest, TransactionCanceledException }
 import software.amazon.awssdk.services.dynamodb.{
   DynamoDbAsyncClient => JavaDynamoDbAsyncClient,
@@ -83,10 +87,40 @@ final class V2JournalRowWriteDriver(
         )
       )
 
+  // The dedicated one-attempt client of the lower deletes is owned by the standard binding: it is created
+  // here, from the same configuration as the ordinary client, only when the configured client factory is the
+  // default one. A client that a custom factory supplied is never replaced; without the dedicated client the
+  // lower deletes of a hard delete are refused before any mutation (the lower-delete decision of PR #1077).
+  // The SDK does not close a supplied HTTP client, so the driver keeps the HTTP clients the dedicated
+  // clients were built with and closes them on dispose.
+  private val oneAttemptClients: (
+      Option[JavaDynamoDbAsyncClient],
+      Option[JavaDynamoDbSyncClient],
+      Option[SdkAsyncHttpClient],
+      Option[SdkHttpClient]
+  ) =
+    pluginConfig.clientConfig.clientType match {
+      case ClientType.Sync
+          if pluginConfig.v2SyncClientFactoryClassName == classOf[V2SyncClientFactory.Default].getName =>
+        val (client, httpClient) =
+          V2ClientUtils.createV2SyncClientOneAttempt(pluginContext, pluginConfig.configRootPath)
+        (None, Some(client), None, Some(httpClient))
+      case ClientType.Async
+          if pluginConfig.v2AsyncClientFactoryClassName == classOf[V2AsyncClientFactory.Default].getName =>
+        val (client, httpClient) = V2ClientUtils.createV2AsyncClientOneAttempt(pluginContext)
+        (Some(client), None, Some(httpClient), None)
+      case _ => (None, None, None, None)
+    }
+
   private val store = JournalRowStore.fromPluginContext(
     pluginContext,
     new V2ClientAdapter(clientVariant, asyncClient, syncClient, pluginExecutor).forHardDelete
   )
+
+  store.lowerDeleteAdapter =
+    if (oneAttemptClients._1.isDefined || oneAttemptClients._2.isDefined)
+      Some(new V2ClientAdapter(clientVariant, oneAttemptClients._1, oneAttemptClients._2, pluginExecutor))
+    else None
 
   private val readDriver: V2JournalRowReadDriver = new V2JournalRowReadDriver(
     pluginContext,
@@ -109,6 +143,15 @@ final class V2JournalRowWriteDriver(
         KeyedJournalRow(row, key)
       })
 
+  override private[dynamodb] def getJournalRowsWithKeys(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber
+  ): Source[Seq[KeyedJournalRow], NotUsed] =
+    store
+      .readAllRowsWithKeys(persistenceId, toSequenceNr).map(_.map { case (row, key) =>
+        KeyedJournalRow(row, key)
+      })
+
   override private[dynamodb] def writeTombstone(
       persistenceId: PersistenceId,
       sequenceNumber: SequenceNumber,
@@ -125,7 +168,22 @@ final class V2JournalRowWriteDriver(
       key: RowKey
   ): Source[Long, NotUsed] = store.deleteRowByKey(persistenceId, sequenceNumber, key)
 
+  override private[dynamodb] def oneAttemptLowerDeleteSupported: Boolean = store.oneAttemptLowerDeleteSupported
+
+  override private[dynamodb] def deleteLowerRow(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      indexedKeys: Seq[RowKey]
+  ): Source[Long, NotUsed] = store.deleteLowerRow(persistenceId, sequenceNumber, indexedKeys)
+
   override def dispose(): Unit = {
+    (oneAttemptClients._1, oneAttemptClients._2) match {
+      case (Some(a), _) => a.close()
+      case (_, Some(s)) => s.close()
+      case _            =>
+    }
+    oneAttemptClients._3.foreach(_.close())
+    oneAttemptClients._4.foreach(_.close())
     (asyncClient, syncClient) match {
       case (Some(a), _) => a.close()
       case (_, Some(s)) => s.close()

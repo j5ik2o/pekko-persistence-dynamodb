@@ -204,23 +204,21 @@ final class WriteJournalDaoImpl(
     if (!pluginConfig.softDeleted) {
       hardDeleteCapability match {
         case Some(capability) =>
-          // The rows to delete are read through the driver that the factory made, before any wrapper, together with
-          // the base table keys that the index returned for them (design 5.8 of PPD 2.0.0, stage 4b-1).
+          // The rows to delete are read through the driver that the factory made, before any wrapper, in one
+          // paginated traversal of the index, together with the base table keys that the index returned for
+          // them (design 5.8 of PPD 2.0.0, stage 4b-1; the lower-delete decision of PR #1077).
           return capability
-            .getJournalRowsWithKeys(persistenceId, toSequenceNr, deleted = false)
-            .flatMapConcat { liveRows =>
-              capability
-                .getJournalRowsWithKeys(persistenceId, toSequenceNr, deleted = true)
-                .flatMapConcat { deletedRows =>
-                  // A body-carrying soft-deleted row is not part of a hard delete; an empty tombstone that an
-                  // earlier hard delete left is, so that the delete converges on the one tombstone of the highest
-                  // sequence number (design 5.8 of PPD 2.0.0, M11).
-                  val rows = liveRows ++ deletedRows.filter(_.row.message.isEmpty)
-                  if (rows.isEmpty)
-                    Source.single(0L)
-                  else
-                    hardDeleteBy(capability, persistenceId, rows)
-                }
+            .getJournalRowsWithKeys(persistenceId, toSequenceNr)
+            .flatMapConcat { observed =>
+              // A body-carrying soft-deleted row is not part of a hard delete and does not make its number
+              // observed; an empty tombstone that an earlier hard delete left is a candidate, so that the
+              // delete converges on the one tombstone of the highest sequence number (design 5.8 of PPD 2.0.0,
+              // M11).
+              val rows = observed.filter(keyed => !keyed.row.deleted || keyed.row.message.isEmpty)
+              if (rows.isEmpty)
+                Source.single(0L)
+              else
+                hardDeleteBy(capability, persistenceId, rows)
             }.withAttributes(logLevels)
         case None =>
       }
@@ -262,8 +260,8 @@ final class WriteJournalDaoImpl(
 
   /** Runs one hard delete request as its own stream, so a stopped queue stream does not stop a request that is already
     * running. The request first keeps the tombstone at the highest sequence number through the capability, and only
-    * then deletes the rows below it, one by one in ascending sequence order under the exact keys the index returned
-    * (design 5.8 of PPD 2.0.0, M11 and M13).
+    * then deletes the rows below it, number by number in ascending sequence order, each under every known key (design
+    * 5.8 of PPD 2.0.0, M11 and M13; the lower-delete decision of PR #1077).
     */
   private def internalHardDeleteStream(request: HardDeleteRequest): Future[Done] = {
     // The request is materialized once, as its own stream (design 5.8 of PPD 2.0.0, M8 and L21).
@@ -272,22 +270,37 @@ final class WriteJournalDaoImpl(
       .filter(_.row.sequenceNumber.value == highest)
       .map(_.key)
       .distinct
-    val lowerRows = request.rows
+    // The lower numbers keep every key the traversal returned for them; the store adds the current and the
+    // derivable legacy key of each number and deduplicates by physical identity (the lower-delete decision of
+    // PR #1077).
+    val lowerGroups = request.rows
       .filter(_.row.sequenceNumber.value < highest)
-      .foldLeft(Vector.empty[KeyedJournalRow]) { (rows, keyed) =>
-        if (rows.exists(_.key == keyed.key)) rows else rows :+ keyed
+      .groupBy(_.row.sequenceNumber.value)
+      .toVector
+      .sortBy(_._1)
+      .map { case (number, keyedRows) =>
+        SequenceNumber(number) -> keyedRows.map(_.key).distinct
       }
-      .sortBy(keyed => (keyed.row.sequenceNumber.value, keyed.key.toString))
-    val s = request.capability
-      .writeTombstone(request.persistenceId, SequenceNumber(highest), highestKeys)
+    // A binding that cannot suppress the automatic resends of a lower delete (a custom client factory) refuses
+    // the request before its first mutation when lower rows are known.
+    val preflight: Source[Unit, NotUsed] =
+      if (lowerGroups.nonEmpty && !request.capability.oneAttemptLowerDeleteSupported)
+        Source.failed(
+          new UnsupportedOperationException(
+            s"the journal client cannot suppress automatic resends of the lower deletes of " +
+            s"${request.persistenceId}; refusing the hard delete before any mutation"
+          )
+        )
+      else Source.single(())
+    val s = preflight
       .flatMapConcat { _ =>
-        Source(lowerRows)
-          .flatMapConcat { keyed =>
-            request.capability.deleteJournalRowByKey(
-              request.persistenceId,
-              keyed.row.sequenceNumber,
-              keyed.key
-            )
+        request.capability
+          .writeTombstone(request.persistenceId, SequenceNumber(highest), highestKeys)
+      }
+      .flatMapConcat { _ =>
+        Source(lowerGroups)
+          .flatMapConcat { case (sequenceNumber, keys) =>
+            request.capability.deleteLowerRow(request.persistenceId, sequenceNumber, keys)
           }
           .fold(0L)(_ + _)
       }
