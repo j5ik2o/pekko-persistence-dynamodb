@@ -86,7 +86,9 @@ object V2HttpClientBuilderUtils {
     http2Builder.initialWindowSize(http2InitialWindowSize)
     http2HealthCheckPingPeriod.foreach(v => http2Builder.healthCheckPingPeriod(JavaDuration.ofMillis(v.toMillis)))
     result.http2Configuration(http2Builder.build())
-    threadsOfEventLoopGroup.foreach(v => result.eventLoopGroup(SdkEventLoopGroup.builder().numberOfThreads(v).build()))
+    // The group builder is handed to the HTTP client, not a built group: construction and lifecycle of the
+    // group then belong to the HTTP client, and closing the HTTP client stops the group it built.
+    threadsOfEventLoopGroup.foreach(v => result.eventLoopGroupBuilder(SdkEventLoopGroup.builder().numberOfThreads(v)))
     result
 
   }

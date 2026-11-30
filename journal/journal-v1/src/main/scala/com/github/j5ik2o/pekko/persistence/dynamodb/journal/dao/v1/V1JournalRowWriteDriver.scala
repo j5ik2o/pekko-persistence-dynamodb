@@ -19,9 +19,8 @@ import org.apache.pekko.NotUsed
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.stream.scaladsl.{ Flow, Source }
 import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
-import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.ClientType
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.ClientVariant
-import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ V1AsyncClientFactory, V1ClientUtils, V1SyncClientFactory }
+import com.github.j5ik2o.pekko.persistence.dynamodb.utils.V1ClientUtils
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1.V1ClientAdapter
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal._
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.RowKey
@@ -29,6 +28,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
   HardDeleteTombstone,
   JournalRowWriteDriver,
   KeyedJournalRow,
+  OneAttemptLowerDelete,
   PersistenceIdWithSeqNr,
   StrongRowReads,
   StrongRowState
@@ -67,33 +67,28 @@ final class V1JournalRowWriteDriver(
         )
       )
 
-  // The dedicated one-attempt client of the lower deletes is owned by the standard binding: it is created
-  // here, from the same configuration as the ordinary client, only when the configured client factory is the
-  // default one. A client that a custom factory supplied is never replaced; without the dedicated client the
-  // lower deletes of a hard delete are refused before any mutation (the lower-delete decision of PR #1077).
-  private val oneAttemptClients: (Option[AmazonDynamoDBAsync], Option[AmazonDynamoDB]) =
-    pluginConfig.clientConfig.clientType match {
-      case ClientType.Sync
-          if pluginConfig.v1SyncClientFactoryClassName == classOf[V1SyncClientFactory.Default].getName =>
-        (
-          None,
-          Some(V1ClientUtils.createV1SyncClientOneAttempt(pluginContext, pluginConfig.configRootPath))
-        )
-      case ClientType.Async
-          if pluginConfig.v1AsyncClientFactoryClassName == classOf[V1AsyncClientFactory.Default].getName =>
-        (Some(V1ClientUtils.createV1AsyncClientOneAttempt(pluginContext)), None)
-      case _ => (None, None)
-    }
+  // The dedicated one-attempt transport of the lower deletes, acquired lazily on the first lower delete.
+  // Only the standard driver factory arranges it, and only when it created the ordinary client through the
+  // default client factory: that is the one construction path that proves this binding owns the client it
+  // created. A driver that the public constructor or a DAX factory made is never arranged, so its hard deletes
+  // refuse known lower rows before any mutation instead of replacing a client it does not own (the
+  // lower-delete decision of PR #1077).
+  private val oneAttemptLowerDelete = new OneAttemptLowerDelete(() =>
+    V1ClientUtils.createV1OneAttemptAdapter(
+      pluginContext,
+      clientVariant,
+      pluginExecutor,
+      pluginConfig.configRootPath
+    )
+  )
 
   private val store = JournalRowStore.fromPluginContext(
     pluginContext,
     new V1ClientAdapter(clientVariant, asyncClient, syncClient, pluginExecutor).forHardDelete
   )
 
-  store.lowerDeleteAdapter =
-    if (oneAttemptClients._1.isDefined || oneAttemptClients._2.isDefined)
-      Some(new V1ClientAdapter(clientVariant, oneAttemptClients._1, oneAttemptClients._2, pluginExecutor))
-    else None
+  private[dynamodb] def arrangeOneAttemptLowerDelete(): Unit =
+    store.lowerDeleteAdapter = Some(oneAttemptLowerDelete)
 
   private val readDriver = new V1JournalRowReadDriver(
     pluginContext,
@@ -149,18 +144,12 @@ final class V1JournalRowWriteDriver(
       indexedKeys: Seq[RowKey]
   ): Source[Long, NotUsed] = store.deleteLowerRow(persistenceId, sequenceNumber, indexedKeys)
 
-  override def dispose(): Unit = {
-    (oneAttemptClients._1, oneAttemptClients._2) match {
-      case (Some(a), _) => a.shutdown()
-      case (_, Some(s)) => s.shutdown()
-      case _            =>
-    }
-    (asyncClient, syncClient) match {
-      case (Some(a), _) => a.shutdown()
-      case (_, Some(s)) => s.shutdown()
-      case _            =>
-    }
-  }
+  override def dispose(): Unit =
+    OneAttemptLowerDelete.closeAll(
+      () => oneAttemptLowerDelete.closeAcquired(),
+      () => asyncClient.foreach(_.shutdown()),
+      () => syncClient.foreach(_.shutdown())
+    )
 
   override def getJournalRows(
       persistenceId: PersistenceId,
