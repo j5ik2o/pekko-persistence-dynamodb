@@ -23,7 +23,7 @@ affect DAO and actor callers differently. Before upgrading a role that uses mult
 keys, apply the {ref}`journal table IAM change <hard-delete-highest-iam>`.
 
 The following comparisons use identical inputs on DynamoDB Local. The baseline is `e7e173aa`,
-the reviewed PR revision is `533a0b69`, and the measured product candidate is `f58756c1`. Counts of physical deletes exclude the highest row
+the reviewed PR revision is `533a0b69`, and the measured product candidate is `38e471f6`. Counts of physical deletes exclude the highest row
 when it becomes an empty tombstone. Requests include the DAO's reads and mutations and exclude
 test setup and independent observations. Billed read and write units were not measured.
 
@@ -60,11 +60,16 @@ A highest-only request and ordinary Put and Query calls can still use that facto
 journal-row-driver wrapper uses the existing legacy delete flow and its startup warning. Its own
 delete operation provides no single-attempt guarantee.
 
-These measurements do not qualify the candidate for deployment. Its standard driver class also
-serves DAX and can be constructed with a caller-supplied SDK client. Selecting a dedicated client
-from the configured ordinary factory name alone does not establish ownership on those paths.
-The private HTTP and event loop resources, construction failure handling, and deterministic
-ordering of distinct lower keys still require review.
+The candidate also refused a lower delete when the driver received an application-supplied SDK client or
+used the DAX configuration with a Local test transport. Each request issued one successful Query,
+preserved both rows and created no dedicated client. With only the highest row at one known key,
+the same eight paths returned zero and retained the tombstone.
+
+Two resource-ownership findings remain open for this candidate. When a configured v2 credentials
+provider succeeded for the ordinary SDK but failed after the dedicated HTTP client was acquired, the ordinary client
+remained usable and the lower rows stayed intact. The new HTTP client remained open. In a separate
+v2 synchronous test, a queued lower delete resumed after driver disposal, created a dedicated client
+and completed its Delete. MiMa also reported seven missing JVM classes in journal-v2 against 1.5.0 on all three Scala versions. These findings remain open for the 2.0 release decision.
 
 The wire comparison covered ordinary v1 and v2 sync and async clients on Local. Live AWS authorization,
 billing, DAX, other SDK retry configurations, keys outside the observed or derivable set, and migration
