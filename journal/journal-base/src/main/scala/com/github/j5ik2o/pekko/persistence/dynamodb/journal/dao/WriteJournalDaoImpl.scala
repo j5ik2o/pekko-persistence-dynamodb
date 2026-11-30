@@ -219,17 +219,23 @@ final class WriteJournalDaoImpl(
         case None =>
       }
     }
-    journalRowDriver
-      .getJournalRows(persistenceId, toSequenceNr, deleted = false)
-      .flatMapConcat { journalRows =>
-        if (pluginConfig.softDeleted) {
+    val journalRows = journalRowDriver.getJournalRows(persistenceId, toSequenceNr, deleted = false)
+    if (pluginConfig.softDeleted) {
+      journalRows
+        .flatMapConcat { rows =>
           // A soft delete rewrites existing journal rows. It must not go through the JournalHead path: the journal
           // condition (the row must not exist yet) would fail, and the head must not move on a delete.
-          putJournalRows(journalRows.map(_.withDeleted), withHead = false)
-        } else {
-          deleteBy(persistenceId, journalRows.map(_.sequenceNumber))
-        }
-      }.withAttributes(logLevels)
+          putJournalRows(rows.map(_.withDeleted), withHead = false)
+        }.withAttributes(logLevels)
+    } else {
+      // A driver may answer the read with a source that completes without any element (Source.empty) instead of
+      // one empty sequence. The hard delete of an empty range still counts 0 and succeeds, without calling a
+      // delete flow (design 5.8 of PPD 2.0.0, L1).
+      journalRows
+        .flatMapConcat(rows => deleteBy(persistenceId, rows.map(_.sequenceNumber)))
+        .orElse(Source.single(0L))
+        .withAttributes(logLevels)
+    }
   }
 
   /** The hard delete capability of the driver that the factory made, when a hard delete may use it: no wrapper is
