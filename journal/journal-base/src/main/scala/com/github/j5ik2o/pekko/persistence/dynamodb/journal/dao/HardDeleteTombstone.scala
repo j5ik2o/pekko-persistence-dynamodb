@@ -66,10 +66,9 @@ private[dynamodb] object HardDeleteTombstone {
       None
     } else if (pluginConfig.journalRowDriverWrapperClassName.isDefined) {
       Some(
-        "soft-delete = false is set together with journal-row-driver-wrapper-class-name: while a wrapper is set, " +
-        "a hard delete goes through the wrapper as in 1.x and does not keep the highest sequence number of a " +
-        "persistence id whose events are all hard deleted (the fix of G1 does not apply). " +
-        "Remove journal-row-driver-wrapper-class-name to keep it."
+        "soft-delete = false is set together with journal-row-driver-wrapper-class-name: a hard delete goes " +
+        "through the wrapper as in 1.x. With JournalHead disabled, when every event of a persistence id is " +
+        "hard deleted, its highest sequence number can fall and new events can reuse old sequence numbers."
       )
     } else {
       driver match {
@@ -83,10 +82,9 @@ private[dynamodb] object HardDeleteTombstone {
           }
           Some(
             s"soft-delete = false, but the journal row driver ${driver.getClass.getName} made by " +
-            s"$factoryKey cannot keep the tombstone of a hard delete. When every event of a " +
-            "persistence id is hard deleted, its highest sequence number can fall (to 0, or to a tombstone that the " +
-            "standard driver left) and new events reuse old sequence numbers. " +
-            "Use the driver factory of pekko-persistence-dynamodb to keep the highest sequence number."
+            s"$factoryKey cannot keep the tombstone of a hard delete. With JournalHead disabled, when every " +
+            "event of a persistence id is hard deleted, its highest sequence number can fall (to 0, or to a " +
+            "tombstone that the standard driver left) and new events can reuse old sequence numbers."
           )
       }
     }
