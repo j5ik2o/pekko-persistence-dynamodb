@@ -139,6 +139,8 @@ class LowerOwnershipSpec
   // Release fixtures only after taking the observation, including intentionally leaked baseline resources.
   private def cleanObservation(): Unit = {
     OwnershipAgent.failPrivateBuild = false
+    OwnershipAgent.failPrivateClose = false
+    OwnershipAgent.countComponents = false
     resources.reverse.foreach { r =>
       if (r.closes == 0 && (r.kind == "sdk" || r.kind == "http")) r.instance match {
         case c: AutoCloseable  => c.close()
@@ -152,6 +154,14 @@ class LowerOwnershipSpec
     }
     OwnershipAgent.reset()
   }
+  private def containsFault(error: Throwable, message: String): Boolean = {
+    val visited = scala.collection.mutable.Set.empty[Throwable]
+    def matches(t: Throwable): Boolean = visited.add(t) && (
+      t.getMessage == message || Option(t.getCause).exists(matches) || t.getSuppressed.exists(matches)
+    )
+    matches(error)
+  }
+
   private def checkAgent(): Unit = {
     assert(OwnershipAgent.installed)
     OwnershipAgent.reset()
@@ -169,14 +179,19 @@ class LowerOwnershipSpec
     val batch = keys.map(keyValue)
     proxy.arm(None)
     OwnershipAgent.keyWork.set(0)
-    val capability = ctx.journalRowWriteDriver.asInstanceOf[HardDeleteTombstone]
-    val source     = capability.deleteLowerRow(PersistenceId(id), SequenceNumber(5), batch)
-    val assembled  = OwnershipAgent.keyWork.get()
-    val count      = Await.result(source.runWith(Sink.head), deadline)
-    val work       = OwnershipAgent.keyWork.get()
-    val sent       = proxy.trace.filter(_.operation == "DeleteItem").flatMap(_.key)
+    OwnershipAgent.componentWork.set(0)
+    OwnershipAgent.countComponents = true
+    val capability     = ctx.journalRowWriteDriver.asInstanceOf[HardDeleteTombstone]
+    val source         = capability.deleteLowerRow(PersistenceId(id), SequenceNumber(5), batch)
+    val assembled      = OwnershipAgent.keyWork.get()
+    val componentSetup = OwnershipAgent.componentWork.get()
+    val count          = Await.result(source.runWith(Sink.head), deadline)
+    val work           = OwnershipAgent.keyWork.get()
+    OwnershipAgent.countComponents = false
+    val componentTotal = OwnershipAgent.componentWork.get()
+    val sent           = proxy.trace.filter(_.operation == "DeleteItem").flatMap(_.key)
     assert(count == keys.size && sent.size == keys.size && sent.toSet == keys.toSet, sent)
-    (sent, assembled, work)
+    (sent, assembled, work, componentSetup, componentTotal)
   }
 
   for (ordering <- Seq(true, false)) {
@@ -195,9 +210,14 @@ class LowerOwnershipSpec
             assert(first == second, s"original=$first reversed=$second")
           } else {
             def measure(n: Int) = lowerKeys(ctx, proxy, Vector.tabulate(n)(i => f"copy-$i%04d" -> "5"))
-            val (_, setupA, a)  = measure(48)
-            val (_, setupB, b)  = measure(96)
+            val (_, setupA, a, builtA, comparisonsA) = measure(48)
+            val (_, setupB, b, builtB, comparisonsB) = measure(96)
             info(s"48 keys: assembly=$setupA total=$a; 96 keys: assembly=$setupB total=$b")
+            info(s"actual key components: 48 assembly=$builtA all=$comparisonsA, 96 assembly=$builtB all=$comparisonsB")
+            assert(builtA > 0 && comparisonsA >= builtA && builtB > 0)
+            val sendA = comparisonsA - builtA
+            val sendB = comparisonsB - builtB
+            assert(builtB <= 3 * builtA + 32 && sendB <= 3 * sendA + 32 && comparisonsB <= 3 * comparisonsA + 32)
             // The separate set control verifies the observer even if a later algorithm needs no projections here.
             assert(b <= 3 * a + 32, s"key work grew from $a to $b")
           }
@@ -221,6 +241,48 @@ class LowerOwnershipSpec
     assert(small >= 96 && large >= 192 && large <= 3 * small + 32)
   }
 
+  "ownership probe deletes both distinct normalized keys with the same hash" in {
+    val proxy = new LowerDeleteReplyProxy(dynamoDBPort)
+    checkAgent()
+    try {
+      val ctx = context(config("v2", "sync", proxy.port))
+      try {
+        val keys      = Vector("Aa" -> "5", "BB" -> "5")
+        val canonical = keys.map(keyValue).map(k => k.table -> k.values.sorted)
+        assert(canonical.distinct.size == 2 && canonical.map(_.hashCode()).distinct.size == 1)
+        val sends = lowerKeys(ctx, proxy, keys)._1
+        assert(sends.toSet == keys.toSet && keys.forall(k => image(k).isEmpty))
+      } finally ctx.journalRowWriteDriver.dispose()
+    } finally { cleanObservation(); proxy.close() }
+  }
+
+  "ownership probe distinguishes rescanning normalized tuples from set membership" in {
+    checkAgent()
+    def measure(n: Int, rescan: Boolean): Long = {
+      // Every key is normalized before measurement. Only component comparisons/hashes can distinguish these paths.
+      val input = Vector.tabulate(n)(i => keyValue(f"copy-$i%04d" -> "5")).map(k => k.table -> k.values.sorted)
+      OwnershipAgent.componentWork.set(0)
+      OwnershipAgent.countComponents = true
+      try {
+        if (rescan) {
+          val unique = input.foldLeft(Vector.empty[(TableName, AttributeMap)])((keys, k) =>
+            if (keys.contains(k)) keys else keys :+ k
+          )
+          assert(unique.size == n && input.forall(unique.contains))
+        } else {
+          val unique = input.toSet
+          assert(unique.size == n && input.forall(unique.contains))
+        }
+        OwnershipAgent.componentWork.get()
+      } finally OwnershipAgent.countComponents = false
+    }
+    val set   = Vector(48, 96).map(measure(_, false))
+    val scans = Vector(48, 96).map(measure(_, true))
+    info(s"normalized component work: set=$set repeated scans=$scans")
+    assert(set.head > 0 && set.last <= 3 * set.head + 32)
+    assert(scans.head > 0 && scans.last > 3 * scans.head + 32)
+  }
+
   val localFactories = Map(
     ("v1", "sync")  -> classOf[LocalV1Sync],
     ("v1", "async") -> classOf[LocalV1Async],
@@ -231,8 +293,9 @@ class LowerOwnershipSpec
     version <- Seq("v1", "v2")
     mode <- Seq("sync", "async")
     dax <- Seq(true, false)
+    lower <- Seq(true, false)
   } {
-    s"ownership probe before mutation on $version/$mode dax=$dax supplied=${!dax}" in {
+    s"ownership probe before mutation on $version/$mode dax=$dax supplied=${!dax} lower=$lower" in {
       val proxy = new LowerDeleteReplyProxy(dynamoDBPort)
       checkAgent()
       try {
@@ -242,9 +305,10 @@ class LowerOwnershipSpec
           else (s"$version-journal-row-write-driver-factory-class-name", classOf[SuppliedDriver])
         val ctx = context(base.withValue(setting, ConfigValueFactory.fromAnyRef(factory.getName)))
         try {
-          val id   = s"ownership-$version-$mode-$dax"
-          val keys = Vector(5, 10).map(n => resolved(ctx, id, n))
-          keys.zip(Vector(5, 10)).foreach { case (key, n) => seed(id, n, key) }
+          val id      = s"ownership-$version-$mode-$dax-$lower"
+          val numbers = if (lower) Vector(5, 10) else Vector(10)
+          val keys    = numbers.map(n => resolved(ctx, id, n))
+          keys.zip(numbers).foreach { case (key, n) => seed(id, n, key) }
           val before = keys.map(image)
           assert(before.forall(_.isDefined))
           proxy.arm(None)
@@ -255,10 +319,18 @@ class LowerOwnershipSpec
           val privateBuilt = sdks.count(!_.ordinary)
           info(s"result=$result writes=$sends privateSDKs=$privateBuilt unchanged=${before == after}")
           assert(sdks.count(_.ordinary) == 1)
-          assert(
-            result.isFailure && before == after && privateBuilt == 0 &&
-            sends.nonEmpty && sends.forall(op => op == "Query" || op == "GetItem")
-          )
+          assert(proxy.trace.exists(t => t.operation == "Query" && t.status == 200))
+          if (lower) {
+            assert(result.failed.toOption.exists(_.isInstanceOf[UnsupportedOperationException]), result)
+            assert(before == after && sends.forall(op => op == "Query" || op == "GetItem"))
+          } else {
+            assert(result.toOption.contains(0L), result)
+            val row = after.head.get
+            assert(row.get("deleted").getBOOL && row.get("message").getB.remaining() == 0)
+            assert(row.get("extra") == before.head.get.get("extra"))
+            assert(sends == Vector("Query", "GetItem", "UpdateItem") && proxy.trace.forall(_.status == 200))
+          }
+          assert(privateBuilt == 0 && resources.forall(_.ordinary))
         } finally {
           ctx.journalRowWriteDriver.dispose()
           if (!dax && version == "v2") {
@@ -325,11 +397,30 @@ class LowerOwnershipSpec
         .withValue("dynamo-db-client.v2.async.threads-of-event-loop-group", ConfigValueFactory.fromAnyRef(Int.box(1)))
       try {
         OwnershipAgent.failPrivateBuild = inject
-        val result = Try {
-          val ctx = context(cfg)
+        val started = Try(context(cfg))
+        val result = started.flatMap { ctx =>
           try {
             Vector(5, 10).foreach(n => seed(id, n, resolved(ctx, id, n)))
-            daoDelete(ctx, id)
+            val deletion = Try(daoDelete(ctx, id))
+            if (inject && deletion.isFailure) {
+              assert(resources.filter(r => !r.ordinary && r.kind == "http").forall(_.closes == 1))
+              assert(
+                resources
+                  .filter(r => !r.ordinary && r.kind == "group").forall(
+                    _.instance.asInstanceOf[SdkEventLoopGroup].eventLoopGroup().isShuttingDown
+                  )
+              )
+              assert(resources.filter(r => r.ordinary && r.kind == "sdk").forall(_.closes == 0))
+              proxy.arm(None)
+              Await.result(
+                ctx.journalRowWriteDriver
+                  .getJournalRows(PersistenceId(id), SequenceNumber(10), false)
+                  .runWith(Sink.seq),
+                deadline
+              )
+              assert(proxy.trace.exists(t => t.operation == "Query" && t.status == 200))
+            }
+            deletion
           } finally ctx.journalRowWriteDriver.dispose()
         }
         val owned     = resources.filterNot(_.ordinary)
@@ -342,6 +433,12 @@ class LowerOwnershipSpec
           s"result=$result resources(kind,ordinary,closes)=$ownership privateGroupsStopping=${groups.map(_.isShuttingDown)}"
         )
         assert(borrowed.count(_.kind == "sdk") == 1)
+        assert(http.size == 1)
+        if (mode == "async")
+          assert(
+            groups.size == 1 &&
+            groups.head.asInstanceOf[io.netty.util.concurrent.MultithreadEventExecutorGroup].executorCount() == 1
+          )
         if (inject) {
           val causes =
             result.failed.toOption.toList.flatMap(t => Iterator.iterate(t)(_.getCause).takeWhile(_ != null).toList)
@@ -364,4 +461,45 @@ class LowerOwnershipSpec
       } finally { cleanObservation(); proxy.close() }
     }
   }
+  for (mode <- Seq("sync", "async")) {
+    s"ownership probe closes remaining resources after one private close fails on v2/$mode" in {
+      val proxy = new LowerDeleteReplyProxy(dynamoDBPort)
+      checkAgent()
+      try {
+        val cfg = config("v2", mode, proxy.port)
+          .withValue("dynamo-db-client.v2.async.threads-of-event-loop-group", ConfigValueFactory.fromAnyRef(Int.box(1)))
+        val ctx = context(cfg)
+        val id  = s"close-fault-$mode"
+        val closed =
+          try {
+            Vector(5, 10).foreach(n => seed(id, n, resolved(ctx, id, n)))
+            assert(daoDelete(ctx, id) == 1L)
+            OwnershipAgent.failPrivateClose = true
+            Try(ctx.journalRowWriteDriver.dispose())
+          } finally OwnershipAgent.failPrivateClose = false
+        val privateOwned = resources.filterNot(_.ordinary)
+        val ordinary     = resources.filter(_.ordinary)
+        val groups =
+          privateOwned.filter(_.kind == "group").map(_.instance.asInstanceOf[SdkEventLoopGroup].eventLoopGroup())
+        info(
+          s"close fault=$closed resources=${resources.map(r => (r.kind, r.ordinary, r.closes))} " +
+          s"privateGroupsStopping=${groups.map(_.isShuttingDown)}"
+        )
+        assert(OwnershipAgent.closeFaults == 1)
+        assert(closed.failed.toOption.forall(containsFault(_, "injected after dedicated SDK close")))
+        assert(privateOwned.count(r => r.kind == "sdk" && r.closes == 1) == 1)
+        assert(privateOwned.count(r => r.kind == "http" && r.closes == 1) == 1)
+        if (mode == "async") assert(groups.size == 1 && groups.head.isShuttingDown)
+        assert(ordinary.count(r => r.kind == "sdk" && r.closes == 1) == 1)
+        assert(ordinary.filter(_.kind == "http").forall(_.closes == 0))
+        assert(
+          ordinary
+            .filter(_.kind == "group").forall(
+              !_.instance.asInstanceOf[SdkEventLoopGroup].eventLoopGroup().isShuttingDown
+            )
+        )
+      } finally { cleanObservation(); proxy.close() }
+    }
+  }
+
 }

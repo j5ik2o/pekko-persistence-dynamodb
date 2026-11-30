@@ -30,11 +30,19 @@ public final class OwnershipAgent {
     private static final String SELF = "ownership/OwnershipAgent";
     private static final List<Resource> resources = new ArrayList<>();
     public static final AtomicLong keyWork = new AtomicLong();
+    public static final AtomicLong componentWork = new AtomicLong();
+    public static volatile boolean countComponents;
     public static volatile boolean failPrivateBuild;
+    public static volatile boolean failPrivateClose;
+    public static int closeFaults;
     public static boolean installed;
 
     public static synchronized void reset() {
         resources.clear();
+        failPrivateClose = false;
+        closeFaults = 0;
+        countComponents = false;
+        componentWork.set(0);
         failPrivateBuild = false;
         keyWork.set(0);
     }
@@ -58,7 +66,30 @@ public final class OwnershipAgent {
         }
     }
 
-    public static void beforeBuild() {
+    public static synchronized void afterClose(Object instance) {
+        if (!failPrivateClose) return;
+        for (Resource r : resources) {
+            if (r.instance == instance && !r.ordinary && r.kind.equals("sdk")) {
+                failPrivateClose = false;
+                closeFaults++;
+                throw new IllegalStateException("injected after dedicated SDK close");
+            }
+        }
+    }
+
+    private static boolean marked(Object component) {
+        return component instanceof String && ((String) component).startsWith("copy-");
+    }
+
+    public static void compareComponents(Object left, Object right) {
+        if (countComponents && (marked(left) || marked(right))) componentWork.incrementAndGet();
+    }
+
+    public static void hashComponent(Object component) {
+        if (countComponents && marked(component)) componentWork.incrementAndGet();
+    }
+
+    public static void afterConfiguration() {
         if (failPrivateBuild && !ordinaryFactory()) {
             failPrivateBuild = false;
             throw new IllegalStateException("injected dedicated SDK build failure");
@@ -77,7 +108,8 @@ public final class OwnershipAgent {
                                     ProtectionDomain protection, byte[] bytes) {
                 if (name == null) return null;
                 String kind = kindOf(name);
-                if (kind == null) return null;
+                boolean keys = KeyWorkVisitor.inKeyPath(name);
+                if (kind == null && !keys) return null;
                 ClassReader reader = new ClassReader(bytes);
                 ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
                 reader.accept(new ClassVisitor(Opcodes.ASM7, writer) {
@@ -85,8 +117,9 @@ public final class OwnershipAgent {
                     public MethodVisitor visitMethod(int access, String method, String descriptor,
                                                      String signature, String[] exceptions) {
                         MethodVisitor original = super.visitMethod(access, method, descriptor, signature, exceptions);
-                        if ((access & Opcodes.ACC_BRIDGE) != 0) return original;
-                        return observe(original, kind, method);
+                        MethodVisitor sites = keys ? new KeyWorkVisitor(original) : original;
+                        if (kind == null || (access & Opcodes.ACC_BRIDGE) != 0) return sites;
+                        return observe(sites, kind, method);
                     }
                 }, 0);
                 return writer.toByteArray();
@@ -122,7 +155,6 @@ public final class OwnershipAgent {
             @Override
             public void visitCode() {
                 super.visitCode();
-                if (sdk) super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF, "beforeBuild", "()V", false);
                 if (key) super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF, "keyOperation", "()V", false);
                 if (close) {
                     super.visitVarInsn(Opcodes.ALOAD, 0);
@@ -131,7 +163,19 @@ public final class OwnershipAgent {
             }
 
             @Override
+            public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
+                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                if (sdk && (name.equals("syncClientConfiguration") || name.equals("asyncClientConfiguration"))) {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF, "afterConfiguration", "()V", false);
+                }
+            }
+
+            @Override
             public void visitInsn(int opcode) {
+                if (close && opcode == Opcodes.RETURN) {
+                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF, "afterClose", "(Ljava/lang/Object;)V", false);
+                }
                 if (constructed && opcode == Opcodes.ARETURN) {
                     super.visitInsn(Opcodes.DUP);
                     super.visitLdcInsn(kind);
