@@ -5,6 +5,8 @@ import java.lang.instrument.Instrumentation;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import jdk.internal.org.objectweb.asm.ClassReader;
 import jdk.internal.org.objectweb.asm.ClassVisitor;
@@ -27,6 +29,38 @@ public final class OwnershipAgent {
         }
     }
 
+    /** Suspends one already admitted operation before the private transport checks or acquires its SDK. */
+    public static final class AdmissionGate {
+        private final CountDownLatch arrived = new CountDownLatch(1);
+        private final CountDownLatch resume = new CountDownLatch(1);
+
+        public boolean awaitArrival() throws InterruptedException {
+            return arrived.await(30, TimeUnit.SECONDS);
+        }
+
+        public void release() {
+            resume.countDown();
+        }
+    }
+
+    private static volatile AdmissionGate admissionGate;
+
+    public static AdmissionGate armAdmission() {
+        AdmissionGate gate = new AdmissionGate();
+        admissionGate = gate;
+        return gate;
+    }
+
+    public static void beforeAcquire() throws InterruptedException {
+        AdmissionGate gate = admissionGate;
+        if (gate != null) {
+            gate.arrived.countDown();
+            if (!gate.resume.await(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("ownership probe timed out before releasing the admitted operation");
+            }
+        }
+    }
+
     private static final String SELF = "ownership/OwnershipAgent";
     private static final List<Resource> resources = new ArrayList<>();
     public static final AtomicLong keyWork = new AtomicLong();
@@ -38,6 +72,9 @@ public final class OwnershipAgent {
     public static boolean installed;
 
     public static synchronized void reset() {
+        AdmissionGate gate = admissionGate;
+        admissionGate = null;
+        if (gate != null) gate.release();
         resources.clear();
         failPrivateClose = false;
         closeFaults = 0;
@@ -128,6 +165,7 @@ public final class OwnershipAgent {
     }
 
     private static String kindOf(String name) {
+        if (name.equals("com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/OneAttemptLowerDelete")) return "admission";
         if (name.equals("com/github/j5ik2o/pekko/persistence/dynamodb/ddb/AttributeMap")) return "key";
         if (name.startsWith("com/amazonaws/services/dynamodbv2/AmazonDynamoDB") && name.endsWith("ClientBuilder"))
             return "sdk";
@@ -150,11 +188,13 @@ public final class OwnershipAgent {
                                   || (kind.equals("group") && method.equals("build"));
         boolean close = (kind.equals("close") && method.equals("close"))
                      || (kind.equals("v1 shutdown") && method.equals("shutdown"));
-        if (!key && !constructed && !close) return output;
+        boolean admission = kind.equals("admission") && method.equals("run");
+        if (!key && !constructed && !close && !admission) return output;
         return new MethodVisitor(Opcodes.ASM7, output) {
             @Override
             public void visitCode() {
                 super.visitCode();
+                if (admission) super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF, "beforeAcquire", "()V", false);
                 if (key) super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF, "keyOperation", "()V", false);
                 if (close) {
                     super.visitVarInsn(Opcodes.ALOAD, 0);

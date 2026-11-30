@@ -86,33 +86,38 @@ object V2ClientUtils extends LoggingSupport {
       )
     import pluginContext._
     val httpClient: SdkHttpClient = V2HttpClientBuilderUtils.setupSync(pluginConfig).build()
-    val builder = JavaDynamoDbSyncClient
-      .builder().httpClient(httpClient).overrideConfiguration(oneAttemptOverrideConfiguration(pluginContext))
-    (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
-      case (Some(a), Some(s)) =>
-        builder.credentialsProvider(
-          StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
-        )
-      case _ =>
-        val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
-        awsCredentialsProviderProvider.create.foreach { cp =>
-          builder.credentialsProvider(cp)
-        }
+    buildUnwinding(httpClient) {
+      val builder = JavaDynamoDbSyncClient
+        .builder().httpClient(httpClient).overrideConfiguration(oneAttemptOverrideConfiguration(pluginContext))
+      (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
+        case (Some(a), Some(s)) =>
+          builder.credentialsProvider(
+            StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
+          )
+        case _ =>
+          val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
+          awsCredentialsProviderProvider.create.foreach { cp =>
+            builder.credentialsProvider(cp)
+          }
+      }
+      pluginConfig.clientConfig.endpoint.foreach { ep =>
+        builder.endpointOverride(URI.create(ep))
+      }
+      pluginConfig.clientConfig.region.foreach { r =>
+        builder.region(Region.of(r))
+      }
+      (builder.build(), httpClient)
     }
-    pluginConfig.clientConfig.endpoint.foreach { ep =>
-      builder.endpointOverride(URI.create(ep))
-    }
-    pluginConfig.clientConfig.region.foreach { r =>
-      builder.region(Region.of(r))
-    }
-    (buildUnwinding(builder.build(), httpClient), httpClient)
   }
 
-  /** Builds the dedicated SDK client; when the build fails after the HTTP client was built, the HTTP client is closed
-    * before the failure propagates, so a partially acquired dedicated path leaves nothing behind. With the event loop
-    * group handed to the HTTP client as a builder, closing the HTTP client also stops the group it built.
+  /** Runs the construction of a dedicated client after its HTTP client was built. The rollback scope starts at the HTTP
+    * acquisition and covers every following step: extension callbacks such as the credentials provider, the remaining
+    * configuration and the SDK build. When any of them fails, the HTTP client is closed before the failure propagates,
+    * so a partially acquired dedicated path leaves nothing behind, while the ordinary client of the live driver and
+    * borrowed resources stay untouched. With the event loop group handed to the HTTP client as a builder, closing the
+    * HTTP client also stops the group it built.
     */
-  private def buildUnwinding[A](build: => A, httpClient: SdkHttpClient): A =
+  private def buildUnwinding[A](httpClient: SdkHttpClient)(build: => A): A =
     try build
     catch {
       case failure: Throwable =>
@@ -121,7 +126,7 @@ object V2ClientUtils extends LoggingSupport {
         throw failure
     }
 
-  private def buildUnwinding[A](build: => A, httpClient: SdkAsyncHttpClient): A =
+  private def buildUnwinding[A](httpClient: SdkAsyncHttpClient)(build: => A): A =
     try build
     catch {
       case failure: Throwable =>
@@ -135,26 +140,28 @@ object V2ClientUtils extends LoggingSupport {
   ): (JavaDynamoDbAsyncClient, SdkAsyncHttpClient) = {
     import pluginContext._
     val httpClient: SdkAsyncHttpClient = V2HttpClientBuilderUtils.setupAsync(pluginConfig).build()
-    val builder = JavaDynamoDbAsyncClient
-      .builder().httpClient(httpClient).overrideConfiguration(oneAttemptOverrideConfiguration(pluginContext))
-    (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
-      case (Some(a), Some(s)) =>
-        builder.credentialsProvider(
-          StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
-        )
-      case _ =>
-        val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
-        awsCredentialsProviderProvider.create.foreach { cp =>
-          builder.credentialsProvider(cp)
-        }
+    buildUnwinding(httpClient) {
+      val builder = JavaDynamoDbAsyncClient
+        .builder().httpClient(httpClient).overrideConfiguration(oneAttemptOverrideConfiguration(pluginContext))
+      (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
+        case (Some(a), Some(s)) =>
+          builder.credentialsProvider(
+            StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
+          )
+        case _ =>
+          val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
+          awsCredentialsProviderProvider.create.foreach { cp =>
+            builder.credentialsProvider(cp)
+          }
+      }
+      pluginConfig.clientConfig.endpoint.foreach { ep =>
+        builder.endpointOverride(URI.create(ep))
+      }
+      pluginConfig.clientConfig.region.foreach { r =>
+        builder.region(Region.of(r))
+      }
+      (builder.build(), httpClient)
     }
-    pluginConfig.clientConfig.endpoint.foreach { ep =>
-      builder.endpointOverride(URI.create(ep))
-    }
-    pluginConfig.clientConfig.region.foreach { r =>
-      builder.region(Region.of(r))
-    }
-    (buildUnwinding(builder.build(), httpClient), httpClient)
   }
 
   /** Builds the dedicated one-attempt transport of the lower deletes of a hard delete: an adapter over a dedicated

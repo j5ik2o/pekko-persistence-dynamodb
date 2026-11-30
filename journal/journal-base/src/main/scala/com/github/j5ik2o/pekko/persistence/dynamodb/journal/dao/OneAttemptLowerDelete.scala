@@ -32,13 +32,22 @@ import scala.util.control.NonFatal
   * creation function unwinds whatever it had acquired before it throws, and the next lower delete tries again. Only a
   * standard binding that owns the ordinary client it created arranges this transport, through the internal construction
   * path of its driver factory; the public driver constructor cannot establish that provenance and never installs it.
+  * Acquisition and closure are resolved under the same synchronization boundary: the transport distinguishes never
+  * acquired, acquired and permanently closed. A lower delete that was admitted before disposal but reaches the
+  * acquisition only after it fails instead of building a new client, and an acquisition that won the race is released
+  * exactly once.
   */
 private[dynamodb] final class OneAttemptLowerDelete(create: () => (DdbClientAdapter, () => Unit))
     extends DdbClientAdapter {
 
   private var acquired: Option[(DdbClientAdapter, () => Unit)] = None
+  private var closed                                           = false
 
   private def underlying: DdbClientAdapter = synchronized {
+    if (closed)
+      throw new IllegalStateException(
+        "the dedicated one-attempt transport of the lower deletes is already closed"
+      )
     acquired match {
       case Some((adapter, _)) => adapter
       case None =>
@@ -60,13 +69,19 @@ private[dynamodb] final class OneAttemptLowerDelete(create: () => (DdbClientAdap
 
   override def close(): Unit = closeAcquired()
 
-  /** Closes the resources the dedicated client owns, if it was built. A transport that was never used closes nothing.
+  /** Closes the resources the dedicated client owns, if it was built, and closes the transport permanently: a first
+    * acquisition or a reacquisition after this point fails instead of building a new client. A transport that was never
+    * used closes nothing, and closing twice releases nothing the second time.
     */
   def closeAcquired(): Unit = {
     val pair = synchronized {
-      val current = acquired
-      acquired = None
-      current
+      if (closed) None
+      else {
+        closed = true
+        val current = acquired
+        acquired = None
+        current
+      }
     }
     pair.foreach { case (_, release) => release() }
   }

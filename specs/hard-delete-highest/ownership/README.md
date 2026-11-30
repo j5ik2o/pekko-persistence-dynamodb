@@ -32,3 +32,10 @@ The expanded suite runs 31 cases against the same product. Seven pass and 24 fai
 - In a separate pair of v2 tests the agent throws once **after** the real private SDK close returns. The ordinary SDK and private HTTP receive no close on the pinned product; the async private group also stays live. A corrected owner must still release the other private resources and dispose the ordinary SDK according to its existing contract. The test records the actual injected failure independently of whether disposal reports or handles it.
 
 The tracked Scala fixture is `LowerOwnershipSpec.scala.in`. The runner materializes it in `target/lower-ownership-probe/` for the isolated example test fork. The module-boundary scanner continues to check repository Scala sources with its original rules. Run the unmodified `schema-check/test` and `checkModuleBoundaries` alongside the probe.
+
+## Partial construction and shutdown on 38e471f6
+
+The previously fixed 31 cases pass on this product. Two other acquisition failures are measured by the same runner:
+
+- A configured v2 credentials provider successfully supplies credentials for the ordinary SDK. On its second invocation it records the live private HTTP (also a one-thread group in async mode), then throws during the extension callback. Both tests require immediate private cleanup, untouched lower images, the committed highest tombstone, a successful subsequent ordinary Query and normal SDK shutdown.
+- The v2 sync fixture starts a real queued DAO delete. A latch at entry to the private transport's run method pauses that request before acquiring the SDK. The fixture disposes the DAO and driver in journal shutdown order, releases the request, then observes the call result, HTTP trace, both row images and resource identities. It runs once with no private client and once with a previously acquired one. No application request starts after disposal. When the private client already exists, its SDK and HTTP pool must close exactly once before the latch is released.

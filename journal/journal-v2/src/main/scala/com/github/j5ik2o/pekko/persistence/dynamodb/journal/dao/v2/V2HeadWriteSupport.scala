@@ -18,15 +18,15 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.v2
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.Backoff
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.RowKey
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{ JournalPluginContext, JournalRow }
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head.JournalHeadException
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.JournalRowStore
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.write.WriteRejection
 
 import scala.concurrent.duration.FiniteDuration
 
 /** The SDK-free support of the v2 write driver's transactional JournalHead write, kept apart from the driver so the
-  * driver stays within its size bound: the row keys of a write, the retry bound and delay of the write backoff, and the
-  * classification of a cancelled transaction.
+  * driver stays within its size bound: the row keys of a write, and the retry bound and delay of the write backoff. The
+  * classification of a cancelled transaction stays in the driver, whose nested cancellation types are part of the
+  * published binary surface.
   */
 private[dynamodb] final class V2HeadWriteSupport(pluginContext: JournalPluginContext, store: JournalRowStore) {
 
@@ -47,15 +47,4 @@ private[dynamodb] final class V2HeadWriteSupport(pluginContext: JournalPluginCon
           s"cannot build the journal row key: $error"
         )
       )
-}
-
-private[dynamodb] object V2HeadWriteSupport {
-
-  /** The cancellations DynamoDB can report for the head transaction, as the write acts on them. */
-  sealed trait TransactionCancellation
-  object TransactionCancellation {
-    final case class Rejected(exception: JournalHeadException) extends TransactionCancellation
-    final case class Retryable(reason: String) extends TransactionCancellation
-    case object Unclassified extends TransactionCancellation
-  }
 }

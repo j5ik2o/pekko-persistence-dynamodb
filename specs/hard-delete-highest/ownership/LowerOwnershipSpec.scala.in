@@ -89,6 +89,30 @@ final class SuppliedDriver(ctx: JournalPluginContext) extends JournalRowWriteDri
   }
 }
 
+object LowerCredentialsFault {
+  val calls              = new java.util.concurrent.atomic.AtomicInteger
+  @volatile var acquired = Vector.empty[(String, Int)]
+
+  def reset(): Unit = {
+    calls.set(0)
+    acquired = Vector.empty
+  }
+}
+
+final class FailingLowerCredentials(ctx: PluginContext)
+    extends com.github.j5ik2o.pekko.persistence.dynamodb.client.v2.AwsCredentialsProviderProvider {
+  override def create: Option[software.amazon.awssdk.auth.credentials.AwsCredentialsProvider] = {
+    if (LowerCredentialsFault.calls.incrementAndGet() == 2) {
+      LowerCredentialsFault.acquired = OwnershipAgent
+        .snapshot().asScala.toVector
+        .filterNot(_.ordinary).map(r => r.kind -> r.closes)
+      throw new IllegalStateException("second credentials provider acquisition refused")
+    }
+    val part = "x"
+    Some(StaticCredentialsProvider.create(AwsBasicCredentials.create(part, part + part)))
+  }
+}
+
 object LowerOwnershipSpec extends DockerAssignedPort
 class LowerOwnershipSpec
     extends BaseCounterSpec(LowerOwnershipSpec.dynamoDBPort, softDelete = false, ClientVersion.V2, ClientType.Async) {
@@ -502,4 +526,145 @@ class LowerOwnershipSpec
     }
   }
 
+  for (mode <- Seq("sync", "async")) {
+    s"ownership probe releases private HTTP when the second credentials provider fails on v2/$mode" in {
+      val proxy = new LowerDeleteReplyProxy(dynamoDBPort)
+      checkAgent()
+      LowerCredentialsFault.reset()
+      try {
+        val cfg = config("v2", mode, proxy.port)
+          .withValue("dynamo-db-client.access-key-id", ConfigValueFactory.fromAnyRef(null))
+          .withValue("dynamo-db-client.secret-access-key", ConfigValueFactory.fromAnyRef(null))
+          .withValue(
+            "dynamo-db-client.v2.aws-credentials-provider-provider-class-name",
+            ConfigValueFactory.fromAnyRef(classOf[FailingLowerCredentials].getName)
+          )
+          .withValue("dynamo-db-client.v2.async.threads-of-event-loop-group", ConfigValueFactory.fromAnyRef(Int.box(1)))
+        val ctx = context(cfg)
+        val id  = "provider-failure-" + mode
+        val (httpImmediately, groupsImmediately) =
+          try {
+            assert(LowerCredentialsFault.calls.get == 1)
+            val keys = Vector(5, 6, 10).map(n => resolved(ctx, id, n))
+            keys.zip(Vector(5, 6, 10)).foreach { case (key, n) => seed(id, n, key) }
+            val before = keys.map(k => image(k).get)
+            proxy.arm(None)
+            val attempt          = Try(daoDelete(ctx, id))
+            val trace            = proxy.trace.map(t => t.operation -> t.status)
+            val privateResources = resources.filterNot(_.ordinary)
+            val http             = privateResources.filter(_.kind == "http").map(_.closes)
+            val groups = privateResources
+              .filter(_.kind == "group")
+              .map(_.instance.asInstanceOf[SdkEventLoopGroup].eventLoopGroup())
+            val stopping = groups.map(_.isShuttingDown)
+            val acquired = LowerCredentialsFault.acquired
+            info(
+              s"v2/$mode acquired at provider failure=$acquired immediate HTTP closes=$http groups stopping=$stopping " +
+              s"DAO=$attempt trace=$trace"
+            )
+            assert(attempt.failed.toOption.exists(containsFault(_, "second credentials provider acquisition refused")))
+            assert(LowerCredentialsFault.calls.get == 2 && acquired.count(_ == ("http" -> 0)) == 1)
+            assert(privateResources.forall(_.kind != "sdk"))
+            if (mode == "async") {
+              assert(acquired.count(_ == ("group" -> 0)) == 1 && groups.size == 1)
+              assert(
+                groups.head.asInstanceOf[io.netty.util.concurrent.MultithreadEventExecutorGroup].executorCount() == 1
+              )
+            } else assert(groups.isEmpty)
+            assert(trace == Vector("Query" -> 200, "GetItem" -> 200, "UpdateItem" -> 200))
+            assert(keys.take(2).map(k => image(k).get) == before.take(2))
+            val highest = image(keys.last).get
+            assert(highest.get("deleted").getBOOL && highest.get("message").getB.remaining() == 0)
+            assert(highest.get("extra") == before.last.get("extra"))
+            assert(resources.filter(r => r.ordinary && r.kind == "sdk").map(_.closes) == Vector(0))
+            proxy.arm(None)
+            val rows = Await.result(
+              ctx.journalRowWriteDriver
+                .getJournalRows(PersistenceId(id), SequenceNumber(10), false)
+                .runWith(Sink.seq),
+              deadline
+            )
+            assert(rows.flatten.map(_.sequenceNumber.value).toSet == Set(5L, 6L))
+            assert(proxy.trace.exists(t => t.operation == "Query" && t.status == 200))
+            (http, stopping)
+          } finally ctx.journalRowWriteDriver.dispose()
+        val ordinary = resources.filter(_.ordinary)
+        info(s"v2/$mode ordinary Query succeeded, after disposal=${resources.map(r => (r.kind, r.ordinary, r.closes))}")
+        assert(ordinary.filter(_.kind == "sdk").map(_.closes) == Vector(1))
+        assert(ordinary.filter(_.kind == "http").map(_.closes) == Vector(0))
+        assert(
+          ordinary
+            .filter(_.kind == "group").forall(
+              !_.instance.asInstanceOf[SdkEventLoopGroup].eventLoopGroup().isShuttingDown
+            )
+        )
+        assert(httpImmediately == Vector(1) && groupsImmediately.forall(identity))
+        assert(resources.filter(r => !r.ordinary && r.kind == "http").map(_.closes) == Vector(1))
+      } finally { cleanObservation(); proxy.close() }
+    }
+  }
+
+  for (previouslyAcquired <- Seq(false, true)) {
+    s"ownership probe rejects an admitted lower delete after disposal, previously acquired=$previouslyAcquired" in {
+      val proxy = new LowerDeleteReplyProxy(dynamoDBPort)
+      checkAgent()
+      try {
+        val cfg =
+          config("v2", "sync", proxy.port).withValue("queue-enable", ConfigValueFactory.fromAnyRef(Boolean.box(true)))
+        val ctx = context(cfg)
+        if (previouslyAcquired) {
+          val warm = "already-acquired"
+          Vector(5, 10).foreach(n => seed(warm, n, resolved(ctx, warm, n)))
+          assert(daoDelete(ctx, warm) == 1L)
+        }
+        val id   = s"admitted-$previouslyAcquired"
+        val low  = resolved(ctx, id, 5)
+        val high = resolved(ctx, id, 10)
+        seed(id, 5, low)
+        seed(id, 10, high)
+        val lowerBefore = image(low).get
+        val serializer = new ByteArrayJournalSerializer(
+          SerializationExtension(system),
+          ctx.pluginConfig.tagSeparator,
+          ctx.metricsReporter,
+          ctx.traceReporter
+        )
+        val dao = new WriteJournalDaoImpl(ctx, ctx.journalRowWriteDriver, serializer)(ctx.pluginExecutor, system)
+        proxy.arm(None)
+        val gate   = OwnershipAgent.armAdmission()
+        val future = dao.deleteMessages(PersistenceId(id), SequenceNumber(10)).runWith(Sink.head)
+        try {
+          assert(gate.awaitArrival(), "admitted Delete did not enter the one-attempt transport")
+          assert(
+            proxy.trace
+              .map(t => t.operation -> t.status) == Vector("Query" -> 200, "GetItem" -> 200, "UpdateItem" -> 200)
+          )
+          val retained = image(high).get
+          assert(retained.get("deleted").getBOOL && retained.get("message").getB.remaining() == 0)
+          val owned = resources.filterNot(_.ordinary)
+          assert(owned.count(_.kind == "sdk") == (if (previouslyAcquired) 1 else 0))
+          assert(owned.count(_.kind == "http") == owned.count(_.kind == "sdk") && owned.forall(_.closes == 0))
+          // Same shutdown order as DynamoDBJournal.postStop, while the accepted operation is still inside run.
+          dao.dispose()
+          ctx.journalRowWriteDriver.dispose()
+          assert(resources.filter(r => r.ordinary && r.kind == "sdk").map(_.closes) == Vector(1))
+          assert(owned.forall(_.closes == 1))
+          gate.release()
+          val result      = Await.ready(future, deadline).value.get
+          val sends       = proxy.trace.map(t => t.operation -> t.status)
+          val ownersAfter = resources.filterNot(_.ordinary)
+          val untouched   = image(low).contains(lowerBefore)
+          info(
+            s"previouslyAcquired=$previouslyAcquired result=$result trace=$sends lowerUnchanged=$untouched " +
+            s"resources=${resources.map(r => (r.kind, r.ordinary, r.closes))}"
+          )
+          assert(image(high).contains(retained))
+          assert(
+            result.isFailure && ownersAfter == owned && ownersAfter.forall(_.closes == 1) &&
+            untouched && !sends.exists(_._1 == "DeleteItem")
+          )
+        } finally gate.release()
+      } finally { cleanObservation(); proxy.close() }
+    }
+  }
 }
