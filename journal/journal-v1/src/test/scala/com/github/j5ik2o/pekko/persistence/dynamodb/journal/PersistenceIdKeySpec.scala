@@ -655,6 +655,82 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
         .filterNot(lower).foreach(i => dynamoDBClient.deleteItem(journalTableName, keyMap(journalKey(mode, id, i))))
     }
 
+    for (scenario <- Seq("indexed", "derivable", "soft only", "three keys")) {
+      s"keep the indexed soft highest image through DAO deletion ($scenario)" in {
+        val mode = fixedHard.copy(legacyKeys = scenario == "derivable" || scenario == "three keys", observeRequests = true)
+        val id = changedId("IndexedSoft")
+        val current = journalKey(mode, id, 10)
+        val legacy = journalKey(before, id, 10)
+        val soft = if (scenario == "derivable") legacy else (current._1 + "-indexed", current._2)
+        if (scenario != "derivable") Set(current, legacy, soft).size shouldBe 3
+        val hasLower = scenario != "soft only"
+        val lower = if (hasLower) Vector(5, 6).map(n => journalKey(mode, id, n)) else Vector.empty
+        seedRange(mode, id, if (hasLower) Set(5, 6) else Set.empty)
+        val image = readJournalItem(current).get
+        image.putAll(keyMap(soft))
+        image.put("deleted", new AttributeValue().withBOOL(true))
+        image.put("unknown-attribute", new AttributeValue().withS("keep the indexed soft image"))
+        image.put("write-token", new AttributeValue().withB(java.nio.ByteBuffer.wrap(Array.fill[Byte](16)(7))))
+        dynamoDBClient.putItem(journalTableName, image)
+        if (!hasLower) {
+          val other = readJournalItem(current).get
+          other.put("deleted", new AttributeValue().withBOOL(true))
+          dynamoDBClient.putItem(journalTableName, other)
+        }
+        val indexedKeys = (lower ++ Vector(current, soft)).toSet
+        val beforeImages = (indexedKeys + legacy).map(k => k -> readJournalItem(k)).toMap
+        val query = new sdk.QueryRequest()
+          .withTableName(journalTableName).withIndexName(context(mode).pluginConfig.getJournalRowsIndexName)
+          .withKeyConditionExpression("#pid = :pid")
+          .withExpressionAttributeNames(Map("#pid" -> "persistence-id").asJava)
+          .withExpressionAttributeValues(Map(":pid" -> new AttributeValue().withS(id)).asJava)
+        TestProbe()(system(mode)).awaitAssert({
+          val visible = dynamoDBClient.query(query).getItems.asScala.toVector
+          visible.map(physicalKey).toSet shouldBe indexedKeys
+          visible.find(row => physicalKey(row) == soft).get.get("deleted").getBOOL shouldBe true
+        }, timeout, 100.millis)
+        val observed = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
+        val reads = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
+        val writes = new java.util.concurrent.ConcurrentLinkedQueue[com.amazonaws.AmazonWebServiceRequest]()
+        val order = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+        val result = observe({
+          case get: sdk.GetItemRequest if get.getConsistentRead == java.lang.Boolean.TRUE =>
+            reads.add(physicalKey(get.getKey)); ()
+          case r if mutation(r) =>
+            writes.add(r)
+            r match {
+              case d: sdk.DeleteItemRequest => order.add("lower " + physicalKey(d.getKey)); ()
+              case _ => order.add(r.getClass.getSimpleName); ()
+            }
+        }, { case _: sdk.TransactWriteItemsRequest => order.add("committed"); () },
+        page = page => page.getItems.asScala.foreach(row => observed.add(physicalKey(row)))) { deleteCount(mode, id) }
+        val afterImages = beforeImages.keys.map(k => k -> readJournalItem(k)).toMap
+        info(s"indexed-soft $scenario result=$result reads=${reads.asScala.toVector} order=${order.asScala.toVector} current=${afterImages(current).map(_.get("message").getB.remaining())} softIntact=${afterImages(soft).contains(image)}")
+        observed.asScala.toSet shouldBe indexedKeys
+        afterImages(soft) shouldBe Some(image)
+        if (!hasLower || scenario == "three keys") {
+          if (!hasLower) result.get shouldBe 0L
+          else result.failed.get.getMessage should include("3")
+          writes.asScala shouldBe empty
+          afterImages shouldBe beforeImages
+        } else {
+          result.get shouldBe 2L
+          reads.asScala.filter(k => k == current || k == soft).toVector should contain theSameElementsAs Seq(current, soft)
+          order.asScala.toVector shouldBe Vector("TransactWriteItemsRequest", "committed") ++ lower.map(k => "lower " + k)
+          val tx = writes.element().asInstanceOf[sdk.TransactWriteItemsRequest]
+          transactKeys(tx) shouldBe Map(current -> "delete", soft -> "check")
+          tx.getTransactItems.asScala.foreach { slot =>
+            val condition = Option(slot.getConditionCheck).map(_.getConditionExpression)
+              .getOrElse(slot.getDelete.getConditionExpression)
+            condition should not be empty
+          }
+          afterImages(current) shouldBe None
+          lower.foreach(k => afterImages(k) shouldBe None)
+          recover(mode, id).lastSequenceNr shouldBe 10L
+        }
+      }
+    }
+
     for (kind <- Seq("live copy", "initially absent", "soft copy")) {
       s"settle every known lower key when the GSI omits a $kind" in {
         val mode    = fixedHard.copy(observeRequests = true)
