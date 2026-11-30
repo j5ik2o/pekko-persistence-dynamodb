@@ -11,6 +11,16 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.concurrent.ScalaFutures
 import org.scalatest.freespec.AnyFreeSpecLike
 
+import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
+import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
+import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{
+  V1AsyncClientFactory,
+  V1SyncClientFactory,
+  V2AsyncClientFactory,
+  V2SyncClientFactory
+}
+import software.amazon.awssdk.services.dynamodb.{ DynamoDbAsyncClient, DynamoDbClient }
+
 import java.util.UUID
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
@@ -18,6 +28,24 @@ import scala.jdk.CollectionConverters._
 object CounterSpec {
 
   val legacyJournalMode = false
+}
+
+final class RecordingV1SyncFactory(ctx: PluginContext) extends V1SyncClientFactory {
+  override def create: AmazonDynamoDB = RecordingJournalClients.record(ctx, new V1SyncClientFactory.Default(ctx).create)
+}
+
+final class RecordingV1AsyncFactory(ctx: PluginContext) extends V1AsyncClientFactory {
+  override def create: AmazonDynamoDBAsync =
+    RecordingJournalClients.record(ctx, new V1AsyncClientFactory.Default(ctx).create)
+}
+
+final class RecordingV2SyncFactory(ctx: PluginContext) extends V2SyncClientFactory {
+  override def create: DynamoDbClient = RecordingJournalClients.record(ctx, new V2SyncClientFactory.Default(ctx).create)
+}
+
+final class RecordingV2AsyncFactory(ctx: PluginContext) extends V2AsyncClientFactory {
+  override def create: DynamoDbAsyncClient =
+    RecordingJournalClients.record(ctx, new V2AsyncClientFactory.Default(ctx).create)
 }
 
 abstract class BaseCounterSpec(
@@ -63,6 +91,28 @@ abstract class BaseCounterSpec(
     super.beforeStopContainers()
   }
 
+  private def baseImage(key: (String, String)): Option[java.util.Map[String, AttributeValue]] = {
+    val attributes =
+      Map("pkey" -> new AttributeValue().withS(key._1), "skey" -> new AttributeValue().withS(key._2)).asJava
+    Option(
+      dynamoDBClient
+        .getItem(
+          new com.amazonaws.services.dynamodbv2.model.GetItemRequest(journalTableName, attributes)
+            .withConsistentRead(true)
+        ).getItem
+    )
+  }
+
+  private def clientFactorySetting = {
+    val factories = Map(
+      (ClientVersion.V1, ClientType.Sync)  -> classOf[RecordingV1SyncFactory],
+      (ClientVersion.V1, ClientType.Async) -> classOf[RecordingV1AsyncFactory],
+      (ClientVersion.V2, ClientType.Sync)  -> classOf[RecordingV2SyncFactory],
+      (ClientVersion.V2, ClientType.Async) -> classOf[RecordingV2AsyncFactory]
+    )
+    s"$clientVersion-$clientType-client-factory-class-name" -> factories(clientVersion -> clientType).getName
+  }
+
   if (!softDelete) {
     for ((pluginBackoff, dropReply) <- Seq(false -> false, false -> true, true -> true)) {
       s"surface a committed lower Delete's missing HTTP response (plugin backoff=$pluginBackoff drop=$dropReply)" in {
@@ -97,18 +147,7 @@ abstract class BaseCounterSpec(
           val seq = SequenceNumber(n.toLong)
           ctx.partitionKeyResolver.resolve(pid, seq).asString -> ctx.sortKeyResolver.resolve(pid, seq).asString
         }
-        def image(n: Int) = {
-          val (pk, sk) = key(n)
-          val attributes =
-            Map("pkey" -> new AttributeValue().withS(pk), "skey" -> new AttributeValue().withS(sk)).asJava
-          Option(
-            dynamoDBClient
-              .getItem(
-                new com.amazonaws.services.dynamodbv2.model.GetItemRequest(journalTableName, attributes)
-                  .withConsistentRead(true)
-              ).getItem
-          )
-        }
+        def image(n: Int) = baseImage(key(n))
         def delete() = Try(Await.result(dao.deleteMessages(pid, SequenceNumber(10)).runWith(Sink.head), 60.seconds))
         try {
           Seq(5, 6, 10).foreach { n =>
@@ -145,6 +184,188 @@ abstract class BaseCounterSpec(
           driver.dispose()
           proxy.close()
         }
+      }
+    }
+  }
+
+  if (!softDelete) {
+    for (
+      (custom, numbers) <- Seq(
+        false -> Vector(5, 10),
+        true  -> Vector(5, 10),
+        true  -> Vector(10),
+        true  -> Vector.empty[Int]
+      )
+    ) {
+      s"keep ordinary SDK retries and release journal clients (custom factory=$custom rows=${numbers.mkString(",")})" in {
+        import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{ JournalPluginContext, JournalRow }
+        import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.WriteJournalDaoImpl
+        import com.github.j5ik2o.pekko.persistence.dynamodb.journal.serialization.ByteArrayJournalSerializer
+        import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
+        import com.typesafe.config.{ ConfigFactory, ConfigValueFactory }
+        import org.apache.pekko.serialization.SerializationExtension
+        import org.apache.pekko.stream.scaladsl.{ Sink, Source }
+        import scala.concurrent.Await
+        import scala.util.Try
+
+        val proxy   = new LowerDeleteReplyProxy(_dynamoDBPort)
+        val sockets = new JournalClientConnections(proxy.port)
+        try
+          RecordingJournalClients.withClients(system) { calls =>
+            val base = ConfigFactory
+              .parseString(s"""
+            |dynamo-db-client.endpoint = "http://127.0.0.1:${sockets.port}/"
+            |legacy-keys-enabled = false
+            |write-backoff.enabled = false
+            |read-backoff.enabled = false
+            |""".stripMargin).withFallback(system.settings.config.getConfig("j5ik2o.dynamo-db-journal"))
+            val (setting, factory) = clientFactorySetting
+            val configured = if (custom) base.withValue(setting, ConfigValueFactory.fromAnyRef(factory)) else base
+            val cfg        = JournalPluginConfig.fromConfig(configured)
+            val ctx        = JournalPluginContext(system, cfg)
+            val driver     = ctx.journalRowWriteDriver
+            val serializer = new ByteArrayJournalSerializer(
+              SerializationExtension(system),
+              cfg.tagSeparator,
+              ctx.metricsReporter,
+              ctx.traceReporter
+            )
+            val dao = new WriteJournalDaoImpl(ctx, driver, serializer)(ctx.pluginExecutor, system)
+            val pid = PersistenceId(s"factory-$clientVersion-$clientType-$custom-${numbers.mkString("-")}")
+            def put(n: Int): Unit = {
+              val row = JournalRow(pid, SequenceNumber(n.toLong), deleted = false, Array(n.toByte), n.toLong)
+              Await.result(Source.single(row).via(driver.singlePutJournalRowFlow).runWith(Sink.head), 30.seconds)
+              ()
+            }
+            def assertRetried(op: String): Unit = {
+              val attempts = proxy.trace.filter(_.operation == op)
+              assert(attempts.map(_.status) == Vector(503, 200), attempts)
+              assert(
+                attempts.head.invocation.nonEmpty && attempts.head.invocation == attempts.last.invocation,
+                attempts
+              )
+            }
+            def key(n: Int): (String, String) = {
+              val seq = SequenceNumber(n.toLong)
+              ctx.partitionKeyResolver.resolve(pid, seq).asString -> ctx.sortKeyResolver.resolve(pid, seq).asString
+            }
+            def images = numbers.map(n => baseImage(key(n)))
+            val (deletion, requests, before, after) =
+              try {
+                numbers.foreach { n =>
+                  put(n)
+                  val row = baseImage(key(n)).get
+                  row.put(
+                    "write-token",
+                    new AttributeValue().withB(java.nio.ByteBuffer.wrap(Array.fill[Byte](16)(n.toByte)))
+                  )
+                  row.put("fixture-marker", new AttributeValue().withS(s"full-image-$n"))
+                  dynamoDBClient.putItem(journalTableName, row)
+                }
+                val before = images
+                assert(before.forall(_.nonEmpty))
+                proxy.arm(None)
+                val deletion = numbers.lastOption.map { n =>
+                  Try(Await.result(dao.deleteMessages(pid, SequenceNumber(n.toLong)).runWith(Sink.head), 30.seconds))
+                }
+                val requests = proxy.trace.map(_.operation)
+                val after    = images
+                proxy.refuseNext("PutItem")
+                put(11)
+                assertRetried("PutItem")
+                proxy.refuseNext("Query")
+                val highest = Await.result(driver.highestSequenceNr(pid, None, None).runWith(Sink.head), 30.seconds)
+                assert(highest.contains(11L))
+                assertRetried("Query")
+                if (custom) {
+                  val invoked = calls().flatten
+                  assert(invoked.exists(_.startsWith("putItem")) && invoked.exists(_.startsWith("query")), invoked)
+                }
+                assert(sockets.openConnections > 0)
+                (deletion, requests, before, after)
+              } finally {
+                dao.dispose()
+                driver.dispose()
+              }
+            val remaining = sockets.remainingPortsAfterDispose(4.seconds)
+            info(
+              s"custom=$custom rows=$numbers deletion=$deletion requests=$requests unchanged=${before == after} present=${after.map(_.isDefined)} clientCalls=${calls()} remainingConnections=${remaining.size} ordinaryWritePorts=${proxy.ordinaryWritePorts} remainingPorts=$remaining"
+            )
+            // At the fixed PR head the ordinary v2 HTTP pool retains one socket after SDK close.
+            // A new lower-only socket must close even if the ordinary socket happened to close first.
+            val ordinaryLimit = if (clientVersion == ClientVersion.V2) 1 else 0
+            assert(remaining.size <= ordinaryLimit && remaining.subsetOf(proxy.ordinaryWritePorts), remaining)
+            if (custom) {
+              val clients = calls()
+              assert(clients.nonEmpty && clients.forall(_.count(n => n == "close" || n == "shutdown") == 1), clients)
+            }
+            val writes = requests.filterNot(op => op == "Query" || op == "GetItem")
+            if (custom && numbers.size > 1) {
+              assert(deletion.exists(_.isFailure) && writes.isEmpty && after == before, s"$deletion, $writes, $after")
+            } else if (numbers.nonEmpty) {
+              assert(deletion.exists(_.isSuccess), deletion)
+              assert(writes.count(_ == "DeleteItem") == numbers.size - 1, writes)
+              assert(after.dropRight(1).forall(_.isEmpty))
+              assert(after.last.exists(r => r.get("deleted").getBOOL && r.get("message").getB.remaining() == 0))
+            } else assert(requests.isEmpty)
+          }
+        finally {
+          sockets.close()
+          proxy.close()
+        }
+      }
+    }
+  }
+
+  if (!softDelete) {
+    "report a custom factory lower-delete refusal to the persistent actor before any mutation" in {
+      import com.typesafe.config.ConfigValueFactory
+      import org.apache.pekko.actor.Props
+      import org.apache.pekko.persistence.{ DeleteMessagesFailure, DeleteMessagesSuccess, PersistentActor }
+      val proxy              = new LowerDeleteReplyProxy(_dynamoDBPort)
+      val prefix             = "j5ik2o.dynamo-db-journal."
+      val (setting, factory) = clientFactorySetting
+      val config = system.settings.config
+        .withValue(prefix + setting, ConfigValueFactory.fromAnyRef(factory))
+        .withValue(prefix + "legacy-keys-enabled", ConfigValueFactory.fromAnyRef(false))
+        .withValue(
+          prefix + "dynamo-db-client.endpoint",
+          ConfigValueFactory.fromAnyRef(s"http://127.0.0.1:${proxy.port}/")
+        )
+      val actors = ActorSystem("FactoryDeleteReply", config)
+      try
+        RecordingJournalClients.withClients(actors) { _ =>
+          val replies = TestProbe()(actors)
+          val id      = s"factory-actor-$clientVersion-$clientType"
+          val ref = actors.actorOf(Props(new PersistentActor {
+            override val persistenceId: String   = id
+            override def receiveRecover: Receive = { case _ => () }
+            override def receiveCommand: Receive = {
+              case "append"                      => persist("event")(_ => replies.ref ! lastSequenceNr)
+              case "delete"                      => deleteMessages(2)
+              case result: DeleteMessagesSuccess => replies.ref ! result
+              case result: DeleteMessagesFailure => replies.ref ! result
+            }
+          }))
+          ref ! "append"
+          replies.expectMsg(20.seconds, 1L)
+          ref ! "append"
+          replies.expectMsg(20.seconds, 2L)
+          proxy.arm(None)
+          ref ! "delete"
+          val result =
+            replies.expectMsgAnyClassOf(20.seconds, classOf[DeleteMessagesFailure], classOf[DeleteMessagesSuccess])
+          val requests = proxy.trace.map(_.operation)
+          info(s"custom actor $clientVersion/$clientType result=$result requests=$requests")
+          result match {
+            case DeleteMessagesFailure(cause, upper) => assert(upper == 2 && cause != null)
+            case other                               => fail(s"expected DeleteMessagesFailure for 2, received $other")
+          }
+          assert(requests.nonEmpty && requests.forall(op => op == "Query" || op == "GetItem"), requests)
+        }
+      finally {
+        try TestKit.shutdownActorSystem(actors)
+        finally proxy.close()
       }
     }
   }

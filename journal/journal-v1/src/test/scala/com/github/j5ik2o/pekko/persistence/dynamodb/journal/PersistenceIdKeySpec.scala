@@ -746,6 +746,12 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
           s"invalid-lower kind=$invalid result=$result protected=${readJournalItem(key).contains(image)} nextPresent=${readJournalItem(next).isDefined} sends=${deletes.asScala.toVector}"
         )
         result.isFailure shouldBe true
+        val cause = rootCause(result.failed.get)
+        invalid match {
+          case "foreign pid"  => cause.getMessage should include(id + "-foreign")
+          case "wrong number" => cause.getMessage should include("sequence number 99")
+          case _              => cause.getMessage should include("cannot be classified")
+        }
         readJournalItem(key) shouldBe Some(image)
         readJournalItem(next) shouldBe Some(original)
         deletes.asScala.toVector should not contain next

@@ -1548,6 +1548,23 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
       storedAt(table, "k-account-1", 1) shouldBe None
     }
 
+    def classifyWithoutMutation(table: InMemoryDdbAdapter, key: RowKey): IllegalStateException = {
+      val readsOnly = new DdbClientAdapter with HardDeleteTransport {
+        override val capabilities: CapabilityProfile = table.capabilities
+        override def run(op: Operation): Source[OperationResult, NotUsed] = op match {
+          case g: Operation.Get if g.consistentRead => table.run(g)
+          case other                                => fail(s"unexpected request during classification: $other")
+        }
+        override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] =
+          fail(s"unexpected index query during classification: $query")
+        override private[dynamodb] def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed] =
+          fail(s"unexpected highest transaction during classification: $plan")
+        override def close(): Unit = ()
+      }
+      val (_, store) = legacyStores(readsOnly)
+      intercept[IllegalStateException](run(store.writeTombstone(accountX, seq, Seq(key))))
+    }
+
     "fails without changing an indexed row whose payload is missing or has the wrong type" in {
       for (payload <- Seq(None, Some(DdbValue.Str("unclassified")))) {
         val table      = newFixture().adapter
@@ -1556,11 +1573,23 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
         val initial   = storedAt(table, "k-account-1", 1).get.removed(schema.message)
         val malformed = payload.fold(initial)(value => initial.updated(schema.message, value))
         table.seed(schema.table, malformed)
-        val failure = intercept[IllegalStateException](run(store.writeTombstone(accountX, seq, Seq(current))))
+        val failure = classifyWithoutMutation(table, current)
         failure.getMessage should include("cannot be classified")
         storedAt(table, "k-account-1", 1) shouldBe Some(malformed)
         storedAt(table, "k-account-", 1) shouldBe None
       }
+    }
+
+    "identifies a different stored sequence number and leaves the entire row intact" in {
+      val table      = newFixture().adapter
+      val (_, store) = legacyStores(table)
+      run(store.write(Seq(JournalTestSupport.row(accountX, 1, "one"))))
+      val different = storedAt(table, "k-account-1", 1).get.updated(schema.sequenceNr, DdbValue.Num(99))
+      table.seed(schema.table, different)
+      val failure = classifyWithoutMutation(table, current)
+      failure.getMessage should include("sequence number 99")
+      storedAt(table, "k-account-1", 1) shouldBe Some(different)
+      storedAt(table, "k-account-", 1) shouldBe None
     }
 
     "reports a key conflict without overwriting a foreign current row" in {
@@ -1585,6 +1614,37 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
         run(table.run(Operation.Get(schema.table, RowKey(schema.table, row), consistentRead = true))) shouldBe
         Vector(OperationResult.Item(Some(row)))
       }
+      val pid   = DdbValue.Str("pages")
+      val first = a.updated(schema.persistenceId, pid)
+      val last  = b.updated(schema.persistenceId, pid)
+      table.seed(schema.table, first)
+      table.seed(schema.table, last)
+      val page = Operation.Query(schema.table, None, schema.persistenceId -> pid, limit = Some(1))
+      run(table.run(page)) shouldBe Vector(OperationResult.Items(Vector(first), Some(a)))
+      run(table.run(page.copy(exclusiveStartKey = Some(AttributeMap(a.entries.reverse))))) shouldBe
+      Vector(OperationResult.Items(Vector(last), None))
+      run(table.run(page.copy(exclusiveStartKey = Some(b)))) shouldBe Vector(OperationResult.Items(Vector.empty, None))
+      run(table.run(Operation.Delete(schema.table, RowKey(schema.table, a))))
+      run(table.run(Operation.Get(schema.table, RowKey(schema.table, b), consistentRead = true))) shouldBe
+      Vector(OperationResult.Item(Some(last)))
+    }
+
+    "rejects a repeated physical key in a transaction even when its attributes are reversed" in {
+      val table    = newFixture().adapter
+      val key      = current.values
+      val original = key.updated(schema.message, DdbValue.Str("original"))
+      val reversed = RowKey(schema.table, AttributeMap(key.entries.reverse))
+      table.seed(schema.table, original)
+      val request = Operation.TransactWrite(
+        Vector(
+          TransactItem.Put(schema.table, key.updated(schema.message, DdbValue.Str("replacement"))),
+          TransactItem.Delete(schema.table, reversed)
+        )
+      )
+      val failure = intercept[IllegalArgumentException](run(table.run(request)))
+      failure.getMessage should include("two transaction actions address the same item")
+      run(table.run(Operation.Get(schema.table, reversed, consistentRead = true))) shouldBe
+      Vector(OperationResult.Item(Some(original)))
     }
 
     for (scenario <- Seq("read fails", "put races", "put always refused", "update fails", "put fails")) {
