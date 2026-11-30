@@ -30,14 +30,18 @@ class HighestUpdate {
     static Map<String,AttributeValue> read(AmazonDynamoDB db, String k) {
         return db.getItem(new GetItemRequest(table,key(k)).withConsistentRead(true)).getItem();
     }
-    static void send(AmazonDynamoDB db, List<TransactWriteItem> ops) throws Exception {
+    static void send(AmazonDynamoDB db, List<TransactWriteItem> ops) throws InterruptedException, ExecutionException {
         TransactWriteItemsRequest req = new TransactWriteItemsRequest().withTransactItems(ops);
         if (db instanceof AmazonDynamoDBAsync) {
             try { ((AmazonDynamoDBAsync)db).transactWriteItemsAsync(req).get(); }
-            catch (ExecutionException e) { throw (Exception)e.getCause(); }
+            catch (ExecutionException e) {
+                // Match the sync path for SDK cancellations and response-handler failures.
+                if (e.getCause() instanceof RuntimeException) throw (RuntimeException)e.getCause();
+                throw e;
+            }
         } else db.transactWriteItems(req);
     }
-    static void run(AmazonDynamoDB db, String mode) throws Exception {
+    static void run(AmazonDynamoDB db, String mode) throws InterruptedException, ExecutionException {
         String current = mode+"-new", old = mode+"-old", third = mode+"-third";
         Map<String,AttributeValue> row = live(current);
         Map<String,AttributeValue> values = Map.of(":pid",s("event"),":nr",row.get("nr"),":live",row.get("deleted"),
@@ -89,7 +93,7 @@ class HighestUpdate {
     }
     // Observe Local's service boundaries independently of the product's two-key preflight.
     // Include a Put in each request so a rejection has a directly observable atomicity oracle.
-    static void boundary(AmazonDynamoDB db, String mode, int actions, int payload) throws Exception {
+    static void boundary(AmazonDynamoDB db, String mode, int actions, int payload) throws InterruptedException, ExecutionException {
         List<TransactWriteItem> ops = new ArrayList<>();
         List<Map<String,AttributeValue>> images = new ArrayList<>();
         String prefix = mode + "-" + actions + "-" + payload + "-";
@@ -126,7 +130,7 @@ class HighestUpdate {
             }
         }
     }
-    static void lostReply(AmazonDynamoDB db, String mode, DropReply fault) throws Exception {
+    static void lostReply(AmazonDynamoDB db, String mode, DropReply fault) throws InterruptedException, ExecutionException {
         String target = mode+"-lost";
         var action = new TransactWriteItem().withPut(new Put().withTableName(table).withItem(live(target))
             .withConditionExpression("attribute_not_exists(pk)"));
@@ -141,7 +145,7 @@ class HighestUpdate {
         check(fault.dropped==previous+1 && live(target).equals(read(db,target)));
         System.out.println(mode+" PASS: client failure after committed pair, strong read retained whole image");
     }
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) throws InterruptedException, ExecutionException {
         var endpoint = new EndpointConfiguration("http://127.0.0.1:"+Integer.parseInt(args[0]),"us-east-1");
         var creds = new AWSStaticCredentialsProvider(new BasicAWSCredentials(String.join("","dev","1"),String.join("","local","only")));
         var fault = new DropReply();

@@ -56,12 +56,16 @@ def run_trial(client, table, guarded, case):
     if duplicates:
         put(copy)
     candidates = [key for key in ("cur", "copy", "low") if read(key)]
-    if case in {"soft highest", "soft keeper plus live copy", "invalidated keeper", "no transaction"}:
-        put(logical(top))
-    elif case == "soft copy":
-        put(logical(copy))
-    elif case == "soft lower":
-        put(logical(low))
+    soft_row = {
+        "soft highest": top,
+        "soft keeper plus live copy": top,
+        "invalidated keeper": top,
+        "no transaction": top,
+        "soft copy": copy,
+        "soft lower": low,
+    }
+    if case in soft_row:
+        put(logical(soft_row[case]))
     elif case == "foreign":
         put(dict(top, pid=text("B")))
     elif case == "missing body":
@@ -179,7 +183,7 @@ def run_trial(client, table, guarded, case):
                 raise
             row = read("low")
             if not (row and row.get("pid") == low["pid"] and row.get("seq") == low["seq"]
-                    and row.get("gone") == {"BOOL": True} and row.get("body", {}).get("B")):
+                    and row.get("gone") == {"BOOL": True} and "body" in row and row["body"].get("B")):
                 raise
 
     try:
@@ -209,8 +213,18 @@ def run_trial(client, table, guarded, case):
         if case == "soft after Update missing reasons":
             return not ok and not lower_requests and (cur, old, lower) == (tomb(top), logical(copy), low)
         return ok and lower_requests == ["low"] and (cur, old, lower) == (None, logical(copy), None)
-    if case in {"soft highest", "soft keeper plus live copy"}:
-        return ok and cur == logical(top) and old is None and lower is None
+    # (success, current image, copy image, lower image) after the first attempt.
+    expected_images = {
+        "soft highest": (True, logical(top), None, None),
+        "soft keeper plus live copy": (True, logical(top), None, None),
+        "omitted soft": (True, None, logical(copy), None),
+        "soft copy": (True, None, logical(copy), None),
+        "soft lower": (True, tomb(top), None, logical(low)),
+        "invalidated keeper": (False, None, copy, low),
+        "no transaction": (False, logical(top), copy, low),
+    }
+    if case in expected_images:
+        return (ok, cur, old, lower) == expected_images[case]
     if case in {"late Put", "late Update"}:
         if not guarded:
             assert ok and cur == tomb(top) and old == logical(copy)
@@ -218,21 +232,11 @@ def run_trial(client, table, guarded, case):
         assert not ok and cur == (None if case == "late Put" else top) and old == logical(copy) and lower == low
         attempt(retry=True)
         return read("cur") is None and read("copy") == logical(copy) and read("low") is None
-    if case == "omitted soft":
-        return ok and cur is None and old == logical(copy) and lower is None
     if case == "copy softens late":
         if ok or cur != top or old != logical(copy) or lower != low:
             return False
         attempt(retry=True)
         return read("cur") is None and read("copy") == logical(copy) and read("low") is None
-    if case == "soft copy":
-        return ok and cur is None and old == logical(copy) and lower is None
-    if case == "soft lower":
-        return ok and lower == logical(low) and cur == tomb(top) and old is None
-    if case == "invalidated keeper":
-        return not ok and cur is None and old == copy and lower == low
-    if case == "no transaction":
-        return not ok and cur == logical(top) and old == copy and lower == low
     if case in {"foreign", "missing body", "read error"}:
         expected = dict(top)
         if case == "foreign":
