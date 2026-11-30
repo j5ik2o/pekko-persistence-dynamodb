@@ -23,20 +23,20 @@ affect DAO and actor callers differently. Before upgrading a role that uses mult
 keys, apply the {ref}`journal table IAM change <hard-delete-highest-iam>`.
 
 The following comparisons use identical inputs on DynamoDB Local. The baseline is `e7e173aa`,
-and `533a0b69` is the reviewed PR revision. Counts of physical deletes exclude the highest row
+the reviewed PR revision is `533a0b69`, and the measured product candidate is `f58756c1`. Counts of physical deletes exclude the highest row
 when it becomes an empty tombstone. Requests include the DAO's reads and mutations and exclude
 test setup and independent observations. Billed read and write units were not measured.
 
 | Input and measurement | Baseline | Reviewed PR | Revised product candidate |
 | --- | --- | --- | --- |
-| Single known key per number, live 5, 6, 10, normal reply | DAO 3, three physical deletes, 4 requests | DAO 2, two physical deletes, 6 requests, highest retained | Pending measurement |
-| Same input, connection lost after Local deletes 5 | DAO 3, three physical deletes, 5 requests, including a second Delete of 5 | DAO 1, two physical deletes, 8 requests, including a second Delete of 5 and a strong Get | Pending measurement |
-| Explicit repeat after the lost reply | DAO 0, 1 request | DAO 0, 3 requests | Pending measurement |
-| Index shows current 5 and 10, an omitted legacy 5 is live | DAO 2, three physical deletes, 1 Query and 4 Deletes | DAO 1, one physical delete, 2 Queries, 2 strong Gets, 1 highest transaction and 1 Delete. Legacy 5 survives | Pending measurement |
-| Same index, legacy 5 absent | DAO 2, two physical deletes, 5 requests | DAO 1, one physical delete, 6 requests | Pending measurement |
-| Same index, legacy 5 has a soft-deleted payload | DAO 2, three physical deletes including the soft row, 5 requests | DAO 1, one physical delete, 6 requests. All soft attributes survive | Pending measurement |
-| Standard driver with a custom SDK factory, one key per number, live 5 and 10 | DAO 2, one Query and two Deletes, both rows gone | DAO 1, two Queries, one strong Get, one Update and one Delete. Highest retained | Pending measurement |
-| Same factory with only live 10 | DAO 1, one Query and one Delete | DAO 0, two Queries, one strong Get and one Update. Highest retained | Pending measurement |
+| Single known key per number, live 5, 6, 10, normal reply | DAO 3, three physical deletes, 4 requests | DAO 2, two physical deletes, 6 requests, highest retained | DAO 2, two physical deletes, 5 requests (one Query, one Get, one Update, two Deletes) |
+| Same input, connection lost after Local deletes 5 | DAO 3, three physical deletes, 5 requests, including a second Delete of 5 | DAO 1, two physical deletes, 8 requests, including a second Delete of 5 and a strong Get | DAO failure after 4 requests. One Delete committed, 6 untouched, highest retained |
+| Explicit repeat after the lost reply | DAO 0, 1 request | DAO 0, 3 requests | DAO 1, 3 requests (one Query, one Get, one Delete of 6) |
+| Index shows current 5 and 10, an omitted legacy 5 is live | DAO 2, three physical deletes, 1 Query and 4 Deletes | DAO 1, one physical delete, 2 Queries, 2 strong Gets, 1 highest transaction and 1 Delete. Legacy 5 survives | DAO 2, both copies of 5 removed. One Query, three strong Gets, one highest transaction and two Deletes |
+| Same index, legacy 5 absent | DAO 2, two physical deletes, 5 requests | DAO 1, one physical delete, 6 requests | DAO 1, current 5 removed. One Query, three strong Gets, one highest transaction and one Delete |
+| Same index, legacy 5 has a soft-deleted payload | DAO 2, three physical deletes including the soft row, 5 requests | DAO 1, one physical delete, 6 requests. All soft attributes survive | DAO 1, current 5 removed, complete soft image retained. Same 6 requests as for an absent legacy key |
+| Standard driver with a custom SDK factory, one key per number, live 5 and 10 | DAO 2, one Query and two Deletes, both rows gone | DAO 1, two Queries, one strong Get, one Update and one Delete. Highest retained | UnsupportedOperationException after one Query, zero mutations, both complete images retained |
+| Same factory with only live 10 | DAO 1, one Query and one Delete | DAO 0, two Queries, one strong Get and one Update. Highest retained | DAO 0, one Query, one strong Get, one Update. Highest retained |
 
 When the hidden legacy key for 5 held a foreign owner, a different sequence number or a malformed
 payload, both revisions returned success and deleted the subsequent 6. The old DAO returned 3 and
@@ -46,21 +46,25 @@ disabled. Both revisions reported initial success. A retry through 10 after acto
 the old revision (last sequence number 0) and succeeded on the reviewed revision (highest retained).
 
 The revised design requires a Delete with an unknown outcome to fail the initial call and stop before
-sending the next lower Delete. A caller can retry explicitly. The release decision needs the observed
-DAO count, actor result, retained images and request breakdown on these inputs, including the cost
-of checking each additional known key. A formerly successful multi-key hard delete can fail before
+sending the next lower Delete. A caller can retry explicitly. The release decision needs an explicit compatibility judgment on the measured
+DAO counts, actor failures, retained images and requests for additional known keys. A formerly successful multi-key hard delete can fail before
 mutation on a DAX multi-key path, for more than two known ordinary v1 highest keys, or for a plan beyond its action
 or size limit. This observable change also needs a 2.0 compatibility decision.
 [PR and review](https://github.com/j5ik2o/pekko-persistence-dynamodb/pull/1077)
 
-With a custom SDK factory that cannot guarantee one attempt, the proposed standard driver must
-refuse a request that needs lower deletes once it knows the observed numbers. In the one-page
+With a custom SDK factory that cannot guarantee one attempt, the standard driver in the measured candidate refused the tested request for 5 and 10 after reading the index. In the one-page
 fixture this means zero mutations and both full rows preserved. On the actor input with events
 1 and 2, all four ordinary v1/v2 sync/async bindings previously reported `DeleteMessagesSuccess(2)`
-through the supplied factory. The proposed caller-visible result is `DeleteMessagesFailure` for 2.
+through the supplied factory. The candidate delivered `DeleteMessagesFailure` for 2 after one Query and zero writes in each binding.
 A highest-only request and ordinary Put and Query calls can still use that factory. The configured
 journal-row-driver wrapper uses the existing legacy delete flow and its startup warning. Its own
 delete operation provides no single-attempt guarantee.
+
+These measurements do not qualify the candidate for deployment. Its standard driver class also
+serves DAX and can be constructed with a caller-supplied SDK client. Selecting a dedicated client
+from the configured ordinary factory name alone does not establish ownership on those paths.
+The private HTTP and event loop resources, construction failure handling, and deterministic
+ordering of distinct lower keys still require review.
 
 The wire comparison covered ordinary v1 and v2 sync and async clients on Local. Live AWS authorization,
 billing, DAX, other SDK retry configurations, keys outside the observed or derivable set, and migration
