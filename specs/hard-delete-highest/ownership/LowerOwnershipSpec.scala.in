@@ -603,4 +603,68 @@ class LowerOwnershipSpec
       } finally { cleanObservation(); proxy.close() }
     }
   }
+
+  for (previouslyAcquired <- Seq(false, true)) {
+    s"ownership probe rejects an admitted lower delete after disposal, previously acquired=$previouslyAcquired" in {
+      val proxy = new LowerDeleteReplyProxy(dynamoDBPort)
+      checkAgent()
+      try {
+        val cfg =
+          config("v2", "sync", proxy.port).withValue("queue-enable", ConfigValueFactory.fromAnyRef(Boolean.box(true)))
+        val ctx = context(cfg)
+        if (previouslyAcquired) {
+          val warm = "already-acquired"
+          Vector(5, 10).foreach(n => seed(warm, n, resolved(ctx, warm, n)))
+          assert(daoDelete(ctx, warm) == 1L)
+        }
+        val id   = s"admitted-$previouslyAcquired"
+        val low  = resolved(ctx, id, 5)
+        val high = resolved(ctx, id, 10)
+        seed(id, 5, low)
+        seed(id, 10, high)
+        val lowerBefore = image(low).get
+        val serializer = new ByteArrayJournalSerializer(
+          SerializationExtension(system),
+          ctx.pluginConfig.tagSeparator,
+          ctx.metricsReporter,
+          ctx.traceReporter
+        )
+        val dao = new WriteJournalDaoImpl(ctx, ctx.journalRowWriteDriver, serializer)(ctx.pluginExecutor, system)
+        proxy.arm(None)
+        val gate   = OwnershipAgent.armAdmission()
+        val future = dao.deleteMessages(PersistenceId(id), SequenceNumber(10)).runWith(Sink.head)
+        try {
+          assert(gate.awaitArrival(), "admitted Delete did not enter the one-attempt transport")
+          assert(
+            proxy.trace
+              .map(t => t.operation -> t.status) == Vector("Query" -> 200, "GetItem" -> 200, "UpdateItem" -> 200)
+          )
+          val retained = image(high).get
+          assert(retained.get("deleted").getBOOL && retained.get("message").getB.remaining() == 0)
+          val owned = resources.filterNot(_.ordinary)
+          assert(owned.count(_.kind == "sdk") == (if (previouslyAcquired) 1 else 0))
+          assert(owned.count(_.kind == "http") == owned.count(_.kind == "sdk") && owned.forall(_.closes == 0))
+          // Same shutdown order as DynamoDBJournal.postStop, while the accepted operation is still inside run.
+          dao.dispose()
+          ctx.journalRowWriteDriver.dispose()
+          assert(resources.filter(r => r.ordinary && r.kind == "sdk").map(_.closes) == Vector(1))
+          assert(owned.forall(_.closes == 1))
+          gate.release()
+          val result      = Await.ready(future, deadline).value.get
+          val sends       = proxy.trace.map(t => t.operation -> t.status)
+          val ownersAfter = resources.filterNot(_.ordinary)
+          val untouched   = image(low).contains(lowerBefore)
+          info(
+            s"previouslyAcquired=$previouslyAcquired result=$result trace=$sends lowerUnchanged=$untouched " +
+            s"resources=${resources.map(r => (r.kind, r.ordinary, r.closes))}"
+          )
+          assert(image(high).contains(retained))
+          assert(
+            result.isFailure && ownersAfter == owned && ownersAfter.forall(_.closes == 1) &&
+            untouched && !sends.exists(_._1 == "DeleteItem")
+          )
+        } finally gate.release()
+      } finally { cleanObservation(); proxy.close() }
+    }
+  }
 }
