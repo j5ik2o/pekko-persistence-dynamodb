@@ -456,6 +456,22 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
   private def keyMap(k: PhysicalKey) =
     Map("pkey" -> new AttributeValue().withS(k._1), "skey" -> new AttributeValue().withS(k._2)).asJava
 
+  private def awaitIndexedKeys(mode: Mode, id: String, expected: Set[PhysicalKey]): Unit = {
+    val table = new com.amazonaws.services.dynamodbv2.document.DynamoDB(dynamoDBClient).getTable(journalTableName)
+    val index = table.getIndex(context(mode).pluginConfig.getJournalRowsIndexName)
+    val query = new com.amazonaws.services.dynamodbv2.document.spec.QuerySpec()
+      .withHashKey("persistence-id", id).withProjectionExpression("pkey, skey")
+    TestProbe()(system(mode)).awaitAssert(
+      {
+        val keys =
+          index.query(query).iterator().asScala.map(item => item.getString("pkey") -> item.getString("skey")).toSet
+        keys shouldBe expected
+      },
+      timeout,
+      100.millis
+    )
+  }
+
   private def readJournalItem(k: PhysicalKey) =
     Option(
       dynamoDBClient
@@ -657,14 +673,15 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
 
     for (scenario <- Seq("indexed", "derivable", "soft only", "three keys")) {
       s"keep the indexed soft highest image through DAO deletion ($scenario)" in {
-        val mode = fixedHard.copy(legacyKeys = scenario == "derivable" || scenario == "three keys", observeRequests = true)
-        val id = changedId("IndexedSoft")
+        val mode =
+          fixedHard.copy(legacyKeys = scenario == "derivable" || scenario == "three keys", observeRequests = true)
+        val id      = changedId("IndexedSoft")
         val current = journalKey(mode, id, 10)
-        val legacy = journalKey(before, id, 10)
-        val soft = if (scenario == "derivable") legacy else (current._1 + "-indexed", current._2)
+        val legacy  = journalKey(before, id, 10)
+        val soft    = if (scenario == "derivable") legacy else (current._1 + "-indexed", current._2)
         if (scenario != "derivable") Set(current, legacy, soft).size shouldBe 3
         val hasLower = scenario != "soft only"
-        val lower = if (hasLower) Vector(5, 6).map(n => journalKey(mode, id, n)) else Vector.empty
+        val lower    = if (hasLower) Vector(5, 6).map(n => journalKey(mode, id, n)) else Vector.empty
         seedRange(mode, id, if (hasLower) Set(5, 6) else Set.empty)
         val image = readJournalItem(current).get
         image.putAll(keyMap(soft))
@@ -677,35 +694,44 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
           other.put("deleted", new AttributeValue().withBOOL(true))
           dynamoDBClient.putItem(journalTableName, other)
         }
-        val indexedKeys = (lower ++ Vector(current, soft)).toSet
+        val indexedKeys  = (lower ++ Vector(current, soft)).toSet
         val beforeImages = (indexedKeys + legacy).map(k => k -> readJournalItem(k)).toMap
         val query = new sdk.QueryRequest()
           .withTableName(journalTableName).withIndexName(context(mode).pluginConfig.getJournalRowsIndexName)
           .withKeyConditionExpression("#pid = :pid")
           .withExpressionAttributeNames(Map("#pid" -> "persistence-id").asJava)
           .withExpressionAttributeValues(Map(":pid" -> new AttributeValue().withS(id)).asJava)
-        TestProbe()(system(mode)).awaitAssert({
-          val visible = dynamoDBClient.query(query).getItems.asScala.toVector
-          visible.map(physicalKey).toSet shouldBe indexedKeys
-          visible.find(row => physicalKey(row) == soft).get.get("deleted").getBOOL shouldBe true
-        }, timeout, 100.millis)
+        TestProbe()(system(mode)).awaitAssert(
+          {
+            val visible = dynamoDBClient.query(query).getItems.asScala.toVector
+            visible.map(physicalKey).toSet shouldBe indexedKeys
+            visible.find(row => physicalKey(row) == soft).get.get("deleted").getBOOL shouldBe true
+          },
+          timeout,
+          100.millis
+        )
         val observed = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
-        val reads = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
-        val writes = new java.util.concurrent.ConcurrentLinkedQueue[com.amazonaws.AmazonWebServiceRequest]()
-        val order = new java.util.concurrent.ConcurrentLinkedQueue[String]()
-        val result = observe({
-          case get: sdk.GetItemRequest if get.getConsistentRead == java.lang.Boolean.TRUE =>
-            reads.add(physicalKey(get.getKey)); ()
-          case r if mutation(r) =>
-            writes.add(r)
-            r match {
-              case d: sdk.DeleteItemRequest => order.add("lower " + physicalKey(d.getKey)); ()
-              case _ => order.add(r.getClass.getSimpleName); ()
-            }
-        }, { case _: sdk.TransactWriteItemsRequest => order.add("committed"); () },
-        page = page => page.getItems.asScala.foreach(row => observed.add(physicalKey(row)))) { deleteCount(mode, id) }
+        val reads    = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
+        val writes   = new java.util.concurrent.ConcurrentLinkedQueue[com.amazonaws.AmazonWebServiceRequest]()
+        val order    = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+        val result = observe(
+          {
+            case get: sdk.GetItemRequest if get.getConsistentRead == java.lang.Boolean.TRUE =>
+              reads.add(physicalKey(get.getKey)); ()
+            case r if mutation(r) =>
+              writes.add(r)
+              r match {
+                case d: sdk.DeleteItemRequest => order.add("lower " + physicalKey(d.getKey)); ()
+                case _                        => order.add(r.getClass.getSimpleName); ()
+              }
+          },
+          { case _: sdk.TransactWriteItemsRequest => order.add("committed"); () },
+          page = page => page.getItems.asScala.foreach(row => observed.add(physicalKey(row)))
+        ) { deleteCount(mode, id) }
         val afterImages = beforeImages.keys.map(k => k -> readJournalItem(k)).toMap
-        info(s"indexed-soft $scenario result=$result reads=${reads.asScala.toVector} order=${order.asScala.toVector} current=${afterImages(current).map(_.get("message").getB.remaining())} softIntact=${afterImages(soft).contains(image)}")
+        info(
+          s"indexed-soft $scenario result=$result reads=${reads.asScala.toVector} order=${order.asScala.toVector} current=${afterImages(current).map(_.get("message").getB.remaining())} softIntact=${afterImages(soft).contains(image)}"
+        )
         observed.asScala.toSet shouldBe indexedKeys
         afterImages(soft) shouldBe Some(image)
         if (!hasLower || scenario == "three keys") {
@@ -715,12 +741,18 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
           afterImages shouldBe beforeImages
         } else {
           result.get shouldBe 2L
-          reads.asScala.filter(k => k == current || k == soft).toVector should contain theSameElementsAs Seq(current, soft)
-          order.asScala.toVector shouldBe Vector("TransactWriteItemsRequest", "committed") ++ lower.map(k => "lower " + k)
+          reads.asScala.filter(k => k == current || k == soft).toVector should contain theSameElementsAs Seq(
+            current,
+            soft
+          )
+          order.asScala.toVector shouldBe Vector("TransactWriteItemsRequest", "committed") ++ lower.map(k =>
+            "lower " + k
+          )
           val tx = writes.element().asInstanceOf[sdk.TransactWriteItemsRequest]
           transactKeys(tx) shouldBe Map(current -> "delete", soft -> "check")
           tx.getTransactItems.asScala.foreach { slot =>
-            val condition = Option(slot.getConditionCheck).map(_.getConditionExpression)
+            val condition = Option(slot.getConditionCheck)
+              .map(_.getConditionExpression)
               .getOrElse(slot.getDelete.getConditionExpression)
             condition should not be empty
           }
@@ -1006,6 +1038,7 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
           val indexed = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
           val keys    = Vector(extra, highest, legacy).distinct
           keys.size shouldBe (if (dax) 2 else 3)
+          awaitIndexedKeys(mode, id, Set(extra, highest, journalKey(mode, id, 1)))
           val all       = keys :+ journalKey(mode, id, 1)
           val images    = all.map(readJournalItem)
           val mutations = new AtomicInteger()
@@ -1416,12 +1449,14 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
       val rows = storedRows(journalTableName, id)
       rows.map(r => (r.pkey, r.skey)) shouldBe Vector(1L, 3L).map(journalKey(before, id, _))
       rows.map(_.deleted) shouldBe Vector(Some(true), Some(true))
+      readJournalItem(journalKey(before, id, 3)).get.get("message").getB.remaining() shouldBe 0
       persistOk(fixedHard, id, "e4") shouldBe 4L
       command(fixedHard, id, DeleteTo(Long.MaxValue))
       storedRows(journalTableName, id).map(r => r.sequenceNr -> r.deleted) shouldBe Vector(
         1L -> Some(true),
         4L -> Some(true)
       )
+      readJournalItem(journalKey(fixedHard, id, 4)).get.get("message").getB.remaining() shouldBe 0
       recover(fixedHard, id).lastSequenceNr shouldBe 4L
     }
 

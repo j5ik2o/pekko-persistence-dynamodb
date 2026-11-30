@@ -464,6 +464,22 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
   private def keyMap(k: PhysicalKey) =
     Map("pkey" -> new AttributeValue().withS(k._1), "skey" -> new AttributeValue().withS(k._2)).asJava
 
+  private def awaitIndexedKeys(mode: Mode, id: String, expected: Set[PhysicalKey]): Unit = {
+    val table = new com.amazonaws.services.dynamodbv2.document.DynamoDB(dynamoDBClient).getTable(journalTableName)
+    val index = table.getIndex(context(mode)._1.pluginConfig.getJournalRowsIndexName)
+    val query = new com.amazonaws.services.dynamodbv2.document.spec.QuerySpec()
+      .withHashKey("persistence-id", id).withProjectionExpression("pkey, skey")
+    TestProbe()(system(mode)).awaitAssert(
+      {
+        val keys =
+          index.query(query).iterator().asScala.map(item => item.getString("pkey") -> item.getString("skey")).toSet
+        keys shouldBe expected
+      },
+      timeout,
+      100.millis
+    )
+  }
+
   private def readJournalItem(k: PhysicalKey) =
     Option(
       dynamoDBClient
@@ -857,6 +873,7 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
           val initialRows = if (boundary == "action count") Some(storedRows(journalTableName, id)) else None
           val images      = keys.map(readJournalItem)
           images.count(_.isDefined) shouldBe count + 2
+          awaitIndexedKeys(mode, id, (copies ++ Seq(cur, journalKey(mode, id, 1))).toSet)
           val (result, sent) = RequestCounter.during {
             actor ! DeleteTo(2)
             probe.expectMsgAnyClassOf(timeout, classOf[Completed], classOf[Failed])
@@ -973,12 +990,14 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       val rows = storedRows(journalTableName, id)
       rows.map(r => (r.pkey, r.skey)) shouldBe Vector(1L, 3L).map(journalKey(before, id, _))
       rows.map(_.deleted) shouldBe Vector(Some(true), Some(true))
+      readJournalItem(journalKey(before, id, 3)).get.get("message").getB.remaining() shouldBe 0
       persistOk(fixedHard, id, "e4") shouldBe 4L
       command(fixedHard, id, DeleteTo(Long.MaxValue))
       storedRows(journalTableName, id).map(r => r.sequenceNr -> r.deleted) shouldBe Vector(
         1L -> Some(true),
         4L -> Some(true)
       )
+      readJournalItem(journalKey(fixedHard, id, 4)).get.get("message").getB.remaining() shouldBe 0
       recover(fixedHard, id).lastSequenceNr shouldBe 4L
     }
 

@@ -1343,6 +1343,12 @@ permission the highest transaction fails and deletion of lower rows cannot start
 row uses the journal role's existing `dynamodb:DeleteItem` permission.
 [AWS transaction IAM permissions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html)
 
+If the journal role uses the `dynamodb:EnclosingOperation` condition, check that its table policy
+allows the `PutItem`, `UpdateItem` and `DeleteItem` actions used inside `TransactWriteItems`,
+as well as `ConditionCheckItem`. An allow for standalone writes can exclude those same writes
+inside a transaction. Also keep the permissions for standalone reads and writes. The request
+shapes were verified on DynamoDB Local. Authorization by a live AWS role remains unverified.
+
 Keep the table permissions for the underlying `GetItem`, `PutItem`, `UpdateItem` and `DeleteItem`
 operations and the `Query` permission on the journal index. A single known highest key uses its
 conditional single-item write. The approved local scenarios cover two known highest keys for
