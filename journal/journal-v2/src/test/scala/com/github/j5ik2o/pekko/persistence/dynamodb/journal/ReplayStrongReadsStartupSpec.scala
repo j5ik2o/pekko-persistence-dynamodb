@@ -41,12 +41,26 @@ import org.slf4j.LoggerFactory
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import scala.annotation.nowarn
+import scala.collection.concurrent.TrieMap
 import scala.concurrent.Await
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
-/** A driver of a user: it never reaches a client and cannot read rows with strongly consistent reads. */
+object NoStrongReadsDriver {
+  val hardDeletePid: PersistenceId = PersistenceId("hard-delete-fixture")
+
+  final case class DeletedBatch(keys: Seq[PersistenceIdWithSeqNr])
+}
+
+/** A user driver with two in-memory rows for the hard delete tests and no strong-read capability. */
 final class NoStrongReadsDriver(actorSystem: ActorSystem) extends JournalRowWriteDriver {
+  import NoStrongReadsDriver._
+
+  private val rows = TrieMap((1L to 2L).map { seq =>
+    val key = PersistenceIdWithSeqNr(hardDeletePid, SequenceNumber(seq))
+    key -> JournalRow(hardDeletePid, key.sequenceNumber, deleted = false, Array[Byte](1), 0L)
+  }: _*)
+
   override def system: ActorSystem = actorSystem
   override def dispose(): Unit     = ()
 
@@ -54,7 +68,15 @@ final class NoStrongReadsDriver(actorSystem: ActorSystem) extends JournalRowWrit
       persistenceId: PersistenceId,
       toSequenceNr: SequenceNumber,
       deleted: Boolean
-  ): Source[Seq[JournalRow], NotUsed] = Source.empty
+  ): Source[Seq[JournalRow], NotUsed] = Source.single(
+    rows.valuesIterator
+      .filter(row =>
+        row.persistenceId == persistenceId &&
+        row.sequenceNumber <= toSequenceNr &&
+        row.deleted == deleted
+      )
+      .toVector.sortBy(_.sequenceNumber.value)
+  )
 
   override def getJournalRows(
       persistenceId: PersistenceId,
@@ -68,19 +90,34 @@ final class NoStrongReadsDriver(actorSystem: ActorSystem) extends JournalRowWrit
       persistenceId: PersistenceId,
       fromSequenceNr: Option[SequenceNumber],
       deleted: Option[Boolean]
-  ): Source[Option[Long], NotUsed] = Source.single(None)
+  ): Source[Option[Long], NotUsed] = Source.single(
+    rows.valuesIterator
+      .filter(row =>
+        row.persistenceId == persistenceId &&
+        fromSequenceNr.forall(_ <= row.sequenceNumber) &&
+        deleted.forall(_ == row.deleted)
+      )
+      .map(_.sequenceNumber.value).toVector.sorted.lastOption
+  )
 
-  override def singlePutJournalRowFlow: Flow[JournalRow, Long, NotUsed] = Flow[JournalRow].map(_ => 0L)
+  override def singlePutJournalRowFlow: Flow[JournalRow, Long, NotUsed] =
+    Flow[JournalRow].map(_ => throw new IllegalStateException("Unexpected journal row write"))
 
-  override def multiPutJournalRowsFlow: Flow[Seq[JournalRow], Long, NotUsed] = Flow[Seq[JournalRow]].map(_ => 0L)
+  override def multiPutJournalRowsFlow: Flow[Seq[JournalRow], Long, NotUsed] =
+    Flow[Seq[JournalRow]].map(_ => throw new IllegalStateException("Unexpected journal row write"))
 
-  override def updateMessage(journalRow: JournalRow): Source[Unit, NotUsed] = Source.empty
+  override def updateMessage(journalRow: JournalRow): Source[Unit, NotUsed] =
+    Source.failed(new IllegalStateException("Unexpected journal row update"))
 
   override def singleDeleteJournalRowFlow: Flow[PersistenceIdWithSeqNr, Long, NotUsed] =
     Flow[PersistenceIdWithSeqNr].map(_ => 0L)
 
   override def multiDeleteJournalRowsFlow: Flow[Seq[PersistenceIdWithSeqNr], Long, NotUsed] =
-    Flow[Seq[PersistenceIdWithSeqNr]].map(_ => 0L)
+    Flow[Seq[PersistenceIdWithSeqNr]].map { keys =>
+      val removed = keys.count(key => rows.remove(key).isDefined)
+      system.eventStream.publish(DeletedBatch(keys))
+      removed.toLong
+    }
 }
 
 /** A factory of a user that returns a driver class of its own. */
@@ -94,7 +131,7 @@ final class PluginDriverFactoryOfAUser(pluginContext: JournalPluginContext) exte
   override def create: JournalRowWriteDriver = new V2JournalRowWriteDriverFactory(pluginContext).create
 }
 
-/** A wrapper that does not delegate to the driver that the factory made: it reads its own (empty) data. */
+/** A wrapper that has its own rows and never delegates to the driver that the factory made. */
 final class NotDelegatingDriverWrapper(pluginContext: JournalPluginContext) extends JournalRowWriteDriver {
   private val underlying = new NoStrongReadsDriver(pluginContext.system)
 
@@ -339,6 +376,75 @@ final class ReplayStrongReadsStartupSpec extends AnyFreeSpec with Matchers with 
         isRunning(started) shouldBe true
         Thread.sleep(1000)
         wrapperWarnings(started) shouldBe empty
+      }
+    }
+  }
+
+  "hard delete startup and fallback (stage 4b-1)" - {
+    val hardDelete = "j5ik2o.dynamo-db-journal.soft-delete = false\n"
+    val wrapper =
+      s"""j5ik2o.dynamo-db-journal.journal-row-driver-wrapper-class-name = "${classOf[
+          NotDelegatingDriverWrapper
+        ].getName}"\n"""
+
+    def customFactory(clientVersion: String): String =
+      s"""j5ik2o.dynamo-db-journal.${factoryKeyOf(clientVersion)} = "${classOf[
+          NoStrongReadsDriverFactory
+        ].getName}"\n"""
+
+    def checkLegacyDelete(started: Started): Unit = {
+      import NoStrongReadsDriver._
+      val replies = TestProbe()(started.system)
+      val deletes = TestProbe()(started.system)
+      started.system.eventStream.subscribe(deletes.ref, classOf[DeletedBatch])
+
+      started.journal.tell(JournalProtocolAccess.deleteTo(hardDeletePid.asString, 2L, replies.ref), replies.ref)
+      replies.expectMsg(10.seconds, JournalProtocolAccess.deleteSuccess(2L))
+      val batch = deletes.expectMsgType[DeletedBatch]
+      batch.keys should contain theSameElementsAs (1L to 2L).map(n =>
+        PersistenceIdWithSeqNr(hardDeletePid, SequenceNumber(n))
+      )
+
+      started.journal.tell(JournalProtocolAccess.replay(hardDeletePid.asString, replies.ref), replies.ref)
+      replies.expectMsg(10.seconds, JournalProtocolAccess.recoverySuccess(0L))
+    }
+
+    "deletes the wrapper's rows through its legacy delete flow" in {
+      withJournal("v2", hardDelete + wrapper)(checkLegacyDelete)
+    }
+
+    "deletes the custom driver's rows through its legacy delete flow" in {
+      withJournal("v2", hardDelete + customFactory("v2"))(checkLegacyDelete)
+    }
+
+    "logs the wrapper WARN at startup, before any delete" in {
+      val expected =
+        "soft-delete = false is set together with journal-row-driver-wrapper-class-name: " +
+        "a hard delete goes through the wrapper as in 1.x. " +
+        "With JournalHead disabled, when every event of a persistence id is hard deleted, " +
+        "its highest sequence number can fall and new events can reuse old sequence numbers."
+      withJournal("v2", hardDelete + wrapper) { started =>
+        isRunning(started) shouldBe true
+        eventually {
+          started.warnings().filter(_.startsWith("soft-delete = false")) shouldBe Vector(expected)
+        }
+      }
+    }
+
+    Seq("v2", "v2-dax").foreach { clientVersion =>
+      s"logs the missing-capability WARN at startup for $clientVersion, before any delete" in {
+        val expected =
+          s"soft-delete = false, but the journal row driver ${classOf[NoStrongReadsDriver].getName} made by " +
+          s"${factoryKeyOf(clientVersion)} cannot keep the tombstone of a hard delete. " +
+          "With JournalHead disabled, when every event of a persistence id is hard deleted, " +
+          "its highest sequence number can fall (to 0, or to a tombstone that the standard driver left) " +
+          "and new events can reuse old sequence numbers."
+        withJournal(clientVersion, hardDelete + customFactory(clientVersion)) { started =>
+          isRunning(started) shouldBe true
+          eventually {
+            started.warnings().filter(_.startsWith("soft-delete = false")) shouldBe Vector(expected)
+          }
+        }
       }
     }
   }

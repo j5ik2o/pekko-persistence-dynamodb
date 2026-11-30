@@ -169,6 +169,94 @@ final class JournalRowStore(
       }
   }
 
+  /** The rows to delete, each with the key of the base table that the journal rows index returned for it (part (i) of
+    * the `HardDeleteTombstone` capability, design 5.8 of PPD 2.0.0). The index always projects the keys of the base
+    * table, so a row stored under a key that the current resolvers cannot build is still reached.
+    */
+  private[dynamodb] def readRowsWithKeys(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber,
+      deleted: Boolean
+  ): Source[Seq[(JournalRow, RowKey)], NotUsed] =
+    queryPages(readQuery(persistenceId, None, toSequenceNr, Some(deleted)), None)
+      .map { item =>
+        val key = schema.tableSpec.keyOf(item) match {
+          case Right(rowKey) => rowKey
+          case Left(error)   => throw new IllegalArgumentException(s"cannot build the journal row key: $error")
+        }
+        decodeOrThrow(item) -> key
+      }
+      .fold(Vector.empty[(JournalRow, RowKey)])(_ :+ _)
+      .map(_.sortBy(_._1.sequenceNumber.value))
+
+  /** Turns the row of `sequenceNumber` into a tombstone under the first of `keys` that holds the event (part (ii) of
+    * the `HardDeleteTombstone` capability, design 5.8 of PPD 2.0.0): the dedicated conditional UpdateItem empties the
+    * message and removes the tags and the write-token, without going through the write path. The keys are tried in
+    * order and the first success ends the updates; copies under the other keys are then deleted under the condition
+    * that they hold the same event (steps 1 and 2 of design 5.8, M11). Stage 4b-1 defines this operation but does not
+    * call it; stage 4b-2 calls it and adds the strongly read fallback Put of step 3 when every key refuses the update.
+    */
+  private[dynamodb] def writeTombstone(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      keys: Seq[RowKey]
+  ): Source[Unit, NotUsed] = {
+    val storedEvent =
+      Condition.And(Condition.AttributeExists(schema.partitionKey), sameEvent(persistenceId, sequenceNumber))
+    val updates = Vector(
+      AttributeUpdate.Set(schema.deleted, DdbValue.Bool(true)),
+      AttributeUpdate.Set(schema.message, DdbValue.Bin(Vector.empty)),
+      AttributeUpdate.Remove(schema.tags),
+      AttributeUpdate.Remove(schema.writeToken)
+    )
+
+    // Step 2 of design 5.8, M11: the copies under the other keys are deleted under the condition that they hold
+    // the same event; a copy that the condition refuses is left as it is and does not fail the delete.
+    def deleteCopies(tombstoneKey: RowKey): Source[Unit, NotUsed] = {
+      val copies = keys.filter(_ != tombstoneKey)
+      if (copies.isEmpty) {
+        Source.single(())
+      } else {
+        Source(copies.toVector)
+          .flatMapMerge(
+            batchWriteLimit,
+            key =>
+              run(
+                Operation.Delete(schema.table, key, Some(sameEvent(persistenceId, sequenceNumber))),
+                writeBackoffConfig
+              ).map {
+                case OperationResult.Written(_) | OperationResult.ConditionRejected(_) => ()
+                case other => throw new IllegalStateException(s"unexpected result for a delete: $other")
+              }
+          )
+          .fold(())((_, _) => ())
+      }
+    }
+
+    // Step 1 of design 5.8, M11: the conditional UpdateItem goes to the keys in order, a key whose condition
+    // refuses it is passed over for the next key, and the first key that accepts it ends the updates: no further
+    // UpdateItem is sent. When every key refuses, the operation fails here; the strongly read fallback Put of
+    // step 3 belongs to stage 4b-2 and is not part of this operation.
+    def attempt(remaining: Vector[RowKey]): Source[Unit, NotUsed] =
+      if (remaining.isEmpty) {
+        Source.failed(
+          new IllegalStateException(
+            s"no key holds the event $sequenceNumber of $persistenceId to turn into a tombstone"
+          )
+        )
+      } else {
+        val key = remaining.head
+        run(Operation.Update(schema.table, key, updates, Some(storedEvent)), writeBackoffConfig).flatMapConcat {
+          case OperationResult.Written(_)           => deleteCopies(key)
+          case OperationResult.ConditionRejected(_) => attempt(remaining.tail)
+          case other =>
+            Source.failed[Unit](new IllegalStateException(s"unexpected result for a tombstone update: $other"))
+        }
+      }
+
+    attempt(keys.toVector)
+  }
+
   def highestSequenceNr(
       persistenceId: PersistenceId,
       fromSequenceNr: Option[SequenceNumber],

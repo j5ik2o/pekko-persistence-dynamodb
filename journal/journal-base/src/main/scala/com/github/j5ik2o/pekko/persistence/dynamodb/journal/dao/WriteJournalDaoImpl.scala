@@ -158,12 +158,30 @@ final class WriteJournalDaoImpl(
       .runWith(Sink.ignore)
   }
 
-  private def deleteQueue: (OfferQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])], UniqueKillSwitch) =
-    createQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])] { case (promise, rows) =>
-      internalDeleteStream(promise, rows)
+  /** One request of the delete queues. Both kinds go into the same queues, with the same buffer size, overflow strategy
+    * and failure types (design 5.8 of PPD 2.0.0, M8: a hard delete with the tombstone capability goes into the same
+    * delete queue as the current hard delete, as one request); only the function that runs a request differs.
+    */
+  private sealed trait DeleteRequest {
+    def promise: Promise[Long]
+  }
+
+  private final case class LegacyDeleteRequest(promise: Promise[Long], rows: Seq[PersistenceIdWithSeqNr])
+      extends DeleteRequest
+
+  private final case class HardDeleteRequest(
+      promise: Promise[Long],
+      keys: Seq[PersistenceIdWithSeqNr],
+      capability: HardDeleteTombstone
+  ) extends DeleteRequest
+
+  private def deleteQueue: (OfferQueue[DeleteRequest], UniqueKillSwitch) =
+    createQueue[DeleteRequest] {
+      case LegacyDeleteRequest(promise, rows) => internalDeleteStream(promise, rows)
+      case request: HardDeleteRequest         => internalHardDeleteStream(request)
     }
 
-  private val deleteQueues: Seq[(OfferQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])], UniqueKillSwitch)] =
+  private val deleteQueues: Seq[(OfferQueue[DeleteRequest], UniqueKillSwitch)] =
     for (_ <- 1 to queueParallelism) yield deleteQueue
 
   override def dispose(): Unit = {
@@ -171,9 +189,8 @@ final class WriteJournalDaoImpl(
     deleteQueues.foreach { case (_, sw) => sw.shutdown() }
   }
 
-  private def selectDeleteQueue(
-      persistenceId: PersistenceId
-  ): OfferQueue[(Promise[Long], Seq[PersistenceIdWithSeqNr])] = deleteQueues(queueIdFrom(persistenceId))._1
+  private def selectDeleteQueue(persistenceId: PersistenceId): OfferQueue[DeleteRequest] =
+    deleteQueues(queueIdFrom(persistenceId))._1
 
   override def updateMessage(journalRow: JournalRow): Source[Unit, NotUsed] = {
     journalRowDriver.updateMessage(journalRow)
@@ -183,17 +200,110 @@ final class WriteJournalDaoImpl(
       persistenceId: PersistenceId,
       toSequenceNr: SequenceNumber
   ): Source[Long, NotUsed] = {
-    journalRowDriver
-      .getJournalRows(persistenceId, toSequenceNr, deleted = false)
-      .flatMapConcat { journalRows =>
-        if (pluginConfig.softDeleted) {
+    if (!pluginConfig.softDeleted) {
+      hardDeleteCapability match {
+        case Some(capability) =>
+          // The rows to delete are read through the driver that the factory made, before any wrapper, together with
+          // the base table keys that the index returned for them (design 5.8 of PPD 2.0.0, stage 4b-1).
+          return capability
+            .getJournalRowsWithKeys(persistenceId, toSequenceNr, deleted = false)
+            .flatMapConcat { keyedRows =>
+              if (keyedRows.isEmpty)
+                Source.single(0L)
+              else
+                hardDeleteBy(
+                  capability,
+                  keyedRows.map(keyed => PersistenceIdWithSeqNr(persistenceId, keyed.row.sequenceNumber))
+                )
+            }.withAttributes(logLevels)
+        case None =>
+      }
+    }
+    val journalRows = journalRowDriver.getJournalRows(persistenceId, toSequenceNr, deleted = false)
+    if (pluginConfig.softDeleted) {
+      journalRows
+        .flatMapConcat { rows =>
           // A soft delete rewrites existing journal rows. It must not go through the JournalHead path: the journal
           // condition (the row must not exist yet) would fail, and the head must not move on a delete.
-          putJournalRows(journalRows.map(_.withDeleted), withHead = false)
-        } else {
-          deleteBy(persistenceId, journalRows.map(_.sequenceNumber))
-        }
-      }.withAttributes(logLevels)
+          putJournalRows(rows.map(_.withDeleted), withHead = false)
+        }.withAttributes(logLevels)
+    } else {
+      // A driver may answer the read with a source that completes without any element (Source.empty) instead of
+      // one empty sequence. The hard delete of an empty range still counts 0 and succeeds, without calling a
+      // delete flow (design 5.8 of PPD 2.0.0, L1).
+      journalRows
+        .flatMapConcat(rows => deleteBy(persistenceId, rows.map(_.sequenceNumber)))
+        .orElse(Source.single(0L))
+        .withAttributes(logLevels)
+    }
+  }
+
+  /** The hard delete capability of the driver that the factory made, when a hard delete may use it: no wrapper is
+    * configured (the DAO then holds the very driver that the factory made) and that driver implements
+    * `HardDeleteTombstone`. With a wrapper, or with a driver without the capability, a hard delete keeps the current
+    * path through the DAO's driver and `DynamoDBJournal` warns at startup (design 5.8 of PPD 2.0.0, M14).
+    */
+  private def hardDeleteCapability: Option[HardDeleteTombstone] =
+    if (pluginConfig.journalRowDriverWrapperClassName.isDefined) {
+      None
+    } else {
+      pluginContext.journalRowWriteDriver match {
+        case capability: HardDeleteTombstone if journalRowDriver eq pluginContext.journalRowWriteDriver =>
+          Some(capability)
+        case _ => None
+      }
+    }
+
+  /** Runs one hard delete request as its own stream, so a stopped queue stream does not stop a request that is already
+    * running. Stage 4b-1 does not write a tombstone yet: the request only deletes the remaining rows, in batches of the
+    * batch write limit, through the capability, whose delete is the current `JournalRowStore.delete` (design 5.8 of PPD
+    * 2.0.0, M13). Stage 4b-2 writes the tombstone first, inside this same request.
+    */
+  private def internalHardDeleteStream(request: HardDeleteRequest): Future[Done] = {
+    // The request is materialized once, as its own stream (design 5.8 of PPD 2.0.0, M8 and L21): inside that one
+    // stream the keys are grouped by the batch write limit, the batches run one after another, and their counts are
+    // summed.
+    val s = Source(request.keys.toVector)
+      .grouped(pluginConfig.clientConfig.batchWriteItemLimit)
+      .flatMapConcat(batch => request.capability.deleteJournalRows(batch))
+      .fold(0L)(_ + _)
+    s.map(result => request.promise.success(result))
+      .recover { case t => request.promise.failure(t) }
+      .runWith(Sink.ignore)
+  }
+
+  private def hardDeleteBy(
+      capability: HardDeleteTombstone,
+      keys: Seq[PersistenceIdWithSeqNr]
+  ): Source[Long, NotUsed] = {
+    if (keys.isEmpty) {
+      Source.single(0L)
+    } else if (pluginConfig.queueEnable) {
+      Source
+        .single(keys)
+        .via(
+          Flow[Seq[PersistenceIdWithSeqNr]]
+            .mapAsync(1) { messages =>
+              val promise = Promise[Long]()
+              enqueue(
+                selectDeleteQueue(messages.head.persistenceId),
+                HardDeleteRequest(promise, messages, capability),
+                promise
+              )
+            }.withAttributes(logLevels)
+        )
+    } else {
+      Source
+        .single(keys)
+        .via(
+          Flow[Seq[PersistenceIdWithSeqNr]]
+            .mapAsync(writeParallelism) { messages =>
+              val promise = Promise[Long]()
+              internalHardDeleteStream(HardDeleteRequest(promise, messages, capability))
+                .flatMap(_ => promise.future)
+            }
+        )
+    }
   }
 
   override def putMessages(messages: Seq[JournalRow]): Source[Long, NotUsed] =
@@ -264,7 +374,9 @@ final class WriteJournalDaoImpl(
 
   private def deleteBy(persistenceId: PersistenceId, sequenceNrs: Seq[SequenceNumber]): Source[Long, NotUsed] = {
     if (sequenceNrs.isEmpty)
-      Source.empty
+      // A hard delete of a range that holds no live row succeeds (design 5.8, L1 of PPD 2.0.0): the rows of the
+      // range can all have been soft deleted before, and `Source.empty` made the caller fail on the empty stream.
+      Source.single(0L)
     else {
       if (pluginConfig.queueEnable)
         Source
@@ -289,7 +401,7 @@ final class WriteJournalDaoImpl(
     Flow[Seq[PersistenceIdWithSeqNr]]
       .mapAsync(writeParallelism) { messages =>
         val promise = Promise[Long]()
-        enqueue(selectDeleteQueue(messages.head.persistenceId), promise -> messages, promise)
+        enqueue(selectDeleteQueue(messages.head.persistenceId), LegacyDeleteRequest(promise, messages), promise)
       }.withAttributes(logLevels)
 
 }

@@ -99,6 +99,12 @@ final class DynamoDBJournal(config: Config) extends AsyncWriteJournal with Actor
     }
   }
 
+  // A hard delete whose tombstone cannot be kept still starts, and says so once, here, before any delete
+  // (design 5.8 of PPD 2.0.0, stage 4b-1). The judgement and the wording live with the capability.
+  HardDeleteTombstone
+    .startupWarning(journalPluginConfig, pluginContext.journalRowWriteDriver)
+    .foreach(warning => log.warning(warning))
+
   import pluginContext._
 
   private val plugInLifecycleHandlerFactory: PlugInLifecycleHandlerFactory = pluginContext
