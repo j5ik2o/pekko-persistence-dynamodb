@@ -18,12 +18,21 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao
 import org.apache.pekko.NotUsed
 import org.apache.pekko.stream.scaladsl.Source
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ ClientVariant, RowKey }
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.JournalRow
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
 
-/** A journal row together with the key of the base table that the journal rows index returned for it. */
-private[dynamodb] final case class KeyedJournalRow(row: JournalRow, key: RowKey)
+/** The classification of one journal row that a hard delete works on, together with the key of the base table that the
+  * journal rows index returned for it: the key, the sequence number, whether the row is soft deleted and whether it
+  * still carries the event body. The body itself is not part of the record: a traversal classifies each row as it is
+  * consumed and drops it, so the rows of every page are not accumulated with their decoded bodies (the traversal
+  * decision of PR #1077).
+  */
+private[dynamodb] final case class KeyedJournalRow(
+    key: RowKey,
+    sequenceNumber: SequenceNumber,
+    deleted: Boolean,
+    carriesBody: Boolean
+)
 
 /** The capability of keeping the highest sequence number of a persistence id when every event of it is hard deleted, by
   * leaving the last deleted row as an empty tombstone (design 5.8 of PPD 2.0.0). Only the drivers of

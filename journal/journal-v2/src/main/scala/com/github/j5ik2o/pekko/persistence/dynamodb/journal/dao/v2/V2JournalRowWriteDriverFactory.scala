@@ -58,9 +58,15 @@ final class V2JournalRowWriteDriverFactory(pluginContext: JournalPluginContext) 
       case failure: Throwable =>
         // A factory that cannot return a driver unwinds the ordinary client it created.
         try maybeAsyncClient.foreach(_.close())
-        catch { case NonFatal(closeFailure) => failure.addSuppressed(closeFailure) }
+        catch {
+          case NonFatal(closeFailure) =>
+            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
+        }
         try maybeSyncClient.foreach(_.close())
-        catch { case NonFatal(closeFailure) => failure.addSuppressed(closeFailure) }
+        catch {
+          case NonFatal(closeFailure) =>
+            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
+        }
         throw failure
     }
   }

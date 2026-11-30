@@ -16,7 +16,9 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal.store
 
 import org.apache.pekko.NotUsed
-import org.apache.pekko.stream.scaladsl.{ RestartSource, Source }
+import org.apache.pekko.stream.scaladsl.{ RestartSource, Sink, Source }
+import org.apache.pekko.stream.stage.{ GraphStage, GraphStageLogic, OutHandler }
+import org.apache.pekko.stream.{ Attributes, Outlet, SourceShape }
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.Backoff
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.BackoffConfig
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
@@ -30,7 +32,11 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{
   JournalHeadColumnsDefConfig,
   JournalHeadConfig
 }
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{ PersistenceIdWithSeqNr, StrongRowState }
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
+  KeyedJournalRow,
+  PersistenceIdWithSeqNr,
+  StrongRowState
+}
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head.{
   DuplicateJournalEventsException,
   DynamoDBItemSizeCalculator,
@@ -220,17 +226,21 @@ final class JournalRowStore(
   private[dynamodb] def readAllRowsWithKeys(
       persistenceId: PersistenceId,
       toSequenceNr: SequenceNumber
-  ): Source[Seq[(JournalRow, RowKey)], NotUsed] =
+  ): Source[Seq[KeyedJournalRow], NotUsed] =
     queryPages(readQuery(persistenceId, None, toSequenceNr, None), None)
       .map { item =>
         val key = schema.tableSpec.keyOf(item) match {
           case Right(rowKey) => rowKey
           case Left(error)   => throw new IllegalArgumentException(s"cannot build the journal row key: $error")
         }
-        decodeOrThrow(item) -> key
+        // The row is classified as it is consumed and then dropped: the fold below accumulates only the key,
+        // the sequence number and the classification, never the decoded body, so a traversal over many pages
+        // does not retain the bodies of the earlier pages (the traversal decision of PR #1077).
+        val row = decodeOrThrow(item)
+        KeyedJournalRow(key, row.sequenceNumber, row.deleted, row.message.nonEmpty)
       }
-      .fold(Vector.empty[(JournalRow, RowKey)])(_ :+ _)
-      .map(_.sortBy(_._1.sequenceNumber.value))
+      .fold(Vector.empty[KeyedJournalRow])(_ :+ _)
+      .map(_.sortBy(_.sequenceNumber.value))
 
   /** Keeps a tombstone at the highest sequence number of a hard delete (design 5.8 and rule M11 of PPD 2.0.0). The
     * known keys of the event are the union of the keys handed in, the current key and the legacy key; the physical
@@ -333,21 +343,28 @@ final class JournalRowStore(
       sequenceNumber: SequenceNumber,
       indexedKeys: Seq[RowKey]
   ): Source[Long, NotUsed] = {
-    def physical(key: RowKey): (TableName, AttributeMap) = key.table -> key.values.sorted
-    val observed: Set[(TableName, AttributeMap)]         = indexedKeys.iterator.map(physical).toSet
+    // Each key is normalized exactly once, when its canonical identity is first computed; the identity is
+    // then carried together with the original key and reused for the deduplication, the order and the
+    // observed check, instead of normalizing the same key again at every step from the assembly to the
+    // sending (the key-normalization decision of PR #1077).
+    def identified(key: RowKey): (RowKey, (TableName, AttributeMap)) =
+      key -> (key.table -> key.values.sorted)
+    val indexedIdentified                        = indexedKeys.toVector.map(identified)
+    val observed: Set[(TableName, AttributeMap)] = indexedIdentified.iterator.map(_._2).toSet
     val (_, candidates) = (
-      indexedKeys.toVector ++
-        Vector(keyOf(persistenceId, sequenceNumber)) ++
-        legacyKeyOf(persistenceId, sequenceNumber).toVector
-    ).foldLeft((Set.empty[(TableName, AttributeMap)], Vector.empty[RowKey])) { case ((seen, keys), key) =>
-      val identity = physical(key)
-      if (seen.contains(identity)) (seen, keys) else (seen + identity, keys :+ key)
+      indexedIdentified ++
+        Vector(keyOf(persistenceId, sequenceNumber)).map(identified) ++
+        legacyKeyOf(persistenceId, sequenceNumber).toVector.map(identified)
+    ).foldLeft(
+      (Set.empty[(TableName, AttributeMap)], Vector.empty[(RowKey, (TableName, AttributeMap))])
+    ) { case ((seen, keys), entry) =>
+      if (seen.contains(entry._2)) (seen, keys) else (seen + entry._2, keys :+ entry)
     }
-    val ordered = candidates.sortBy(physical)(physicalKeyOrdering)
+    val ordered = candidates.sortBy(_._2)(physicalKeyOrdering)
     Source(ordered)
-      .flatMapConcat(key =>
-        deleteLowerKey(persistenceId, sequenceNumber, key, observed = observed.contains(physical(key)))
-      )
+      .flatMapConcat { case (key, identity) =>
+        deleteLowerKey(persistenceId, sequenceNumber, key, observed = observed.contains(identity))
+      }
       .fold(0L)(_ + _)
   }
 
@@ -1692,23 +1709,76 @@ final class JournalRowStore(
       )
     }
 
-  private def queryPages(query: Operation.Query, max: Option[Long]): Source[AttributeMap, NotUsed] = {
-    def loop(next: Option[AttributeMap], remaining: Option[Long]): Source[AttributeMap, NotUsed] = {
-      val request = next.fold(query)(key => query.copy(exclusiveStartKey = Some(key)))
-      run(request, readBackoffConfig).flatMapConcat {
-        case OperationResult.Items(values, lastEvaluatedKey) =>
-          val page = remaining match {
-            case None        => values
-            case Some(limit) => values.take(math.min(limit, Int.MaxValue.toLong).toInt)
+  private def queryPages(query: Operation.Query, max: Option[Long]): Source[AttributeMap, NotUsed] =
+    Source.fromGraph(new QueryPagesStage(query, max))
+
+  /** Supplies the items of one paginated query. One page is requested at a time and the page buffer is dropped before
+    * the next request is sent, so consuming a page never keeps that page, or any earlier page, reachable through a
+    * chain of nested sources while the traversal continues (the traversal decision of PR #1077). The range, the
+    * continuation key, empty pages and the limit keep the behaviour of one request per page, and a result of any other
+    * kind fails the traversal.
+    */
+  private final class QueryPagesStage(query: Operation.Query, max: Option[Long])
+      extends GraphStage[SourceShape[AttributeMap]] {
+    private val out: Outlet[AttributeMap]         = Outlet("queryPages")
+    override val shape: SourceShape[AttributeMap] = SourceShape(out)
+
+    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+      new GraphStageLogic(shape) {
+        private var nextKey: Option[AttributeMap] = None
+        private var remaining: Option[Long]       = max
+        private var page: Vector[AttributeMap]    = Vector.empty
+        private var pageIndex: Int                = 0
+        private var lastPageSeen: Boolean         = false
+        private var requestInFlight: Boolean      = false
+
+        private val pageArrived = getAsyncCallback[Try[OperationResult]] {
+          case Success(OperationResult.Items(values, lastEvaluatedKey)) =>
+            requestInFlight = false
+            val limited = remaining match {
+              case None        => values
+              case Some(limit) => values.take(math.min(limit, Int.MaxValue.toLong).toInt)
+            }
+            val continue = lastEvaluatedKey.nonEmpty && remaining.forall(_ > values.size)
+            remaining = remaining.map(_ - limited.size)
+            nextKey = if (continue) lastEvaluatedKey else None
+            lastPageSeen = !continue
+            page = limited
+            pageIndex = 0
+            pump()
+          case Success(other) =>
+            failStage(new IllegalStateException(s"unexpected result for a query: $other"))
+          case Failure(failure) =>
+            failStage(failure)
+        }
+
+        private def pump(): Unit =
+          if (isAvailable(out)) {
+            if (pageIndex < page.size) {
+              val item = page(pageIndex)
+              pageIndex += 1
+              if (pageIndex == page.size) page = Vector.empty
+              push(out, item)
+            } else if (lastPageSeen) {
+              completeStage()
+            } else if (!requestInFlight) {
+              requestInFlight = true
+              page = Vector.empty
+              pageIndex = 0
+              val request = nextKey.fold(query)(key => query.copy(exclusiveStartKey = Some(key)))
+              run(request, readBackoffConfig)
+                .runWith(Sink.head)(materializer)
+                .onComplete(pageArrived.invoke)(materializer.executionContext)
+            }
           }
-          val continue      = lastEvaluatedKey.nonEmpty && remaining.forall(_ > values.size)
-          val nextRemaining = remaining.map(_ - page.size)
-          Source(page).concat(if (continue) loop(lastEvaluatedKey, nextRemaining) else Source.empty)
-        case other =>
-          Source.failed(new IllegalStateException(s"unexpected result for a query: $other"))
+
+        setHandler(
+          out,
+          new OutHandler {
+            override def onPull(): Unit = pump()
+          }
+        )
       }
-    }
-    loop(None, max)
   }
 
   private def keyOf(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): RowKey =

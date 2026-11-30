@@ -54,19 +54,19 @@ private[dynamodb] object HardDeleteExecution {
       highestRows: Seq[KeyedJournalRow],
       clientVersion: String
   ): Source[Long, NotUsed] = {
-    val highest = rows.map(_.row.sequenceNumber.value).max
+    val highest = rows.map(_.sequenceNumber.value).max
     // The highest key set collects every key the traversal returned for the highest eligible number,
     // including the keys of body-carrying soft rows; the store adds the current and the derivable legacy
     // key of the number and deduplicates by physical identity (the indexed-soft decision of PR #1077).
     val highestKeys = (rows
-      .filter(_.row.sequenceNumber.value == highest)
+      .filter(_.sequenceNumber.value == highest)
       .map(_.key) ++ highestRows.map(_.key)).distinct
     // The lower numbers keep every key the traversal returned for them; the store adds the current and the
     // derivable legacy key of each number and deduplicates by physical identity (the lower-delete decision of
     // PR #1077).
     val lowerGroups = rows
-      .filter(_.row.sequenceNumber.value < highest)
-      .groupBy(_.row.sequenceNumber.value)
+      .filter(_.sequenceNumber.value < highest)
+      .groupBy(_.sequenceNumber.value)
       .toVector
       .sortBy(_._1)
       .map { case (number, keyedRows) =>

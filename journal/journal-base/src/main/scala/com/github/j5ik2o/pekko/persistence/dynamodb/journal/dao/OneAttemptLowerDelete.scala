@@ -100,7 +100,11 @@ private[dynamodb] object OneAttemptLowerDelete {
       catch {
         case NonFatal(thrown) =>
           if (failure == null) failure = thrown
-          else failure.addSuppressed(thrown)
+          // A later step that fails with the very instance already kept must not suppress it into itself,
+          // and a distinct failure is attached only once; either way the remaining steps still run (the
+          // closing rule of PR #1077).
+          else if ((thrown ne failure) && !failure.getSuppressed.exists(_ eq thrown))
+            failure.addSuppressed(thrown)
       }
     }
     if (failure != null) throw failure

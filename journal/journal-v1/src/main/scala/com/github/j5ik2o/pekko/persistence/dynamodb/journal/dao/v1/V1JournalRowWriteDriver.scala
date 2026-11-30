@@ -108,17 +108,14 @@ final class V1JournalRowWriteDriver(
   ): Source[Seq[KeyedJournalRow], NotUsed] =
     store
       .readRowsWithKeys(persistenceId, toSequenceNr, deleted).map(_.map { case (row, key) =>
-        KeyedJournalRow(row, key)
+        KeyedJournalRow(key, row.sequenceNumber, row.deleted, row.message.nonEmpty)
       })
 
   override private[dynamodb] def getJournalRowsWithKeys(
       persistenceId: PersistenceId,
       toSequenceNr: SequenceNumber
   ): Source[Seq[KeyedJournalRow], NotUsed] =
-    store
-      .readAllRowsWithKeys(persistenceId, toSequenceNr).map(_.map { case (row, key) =>
-        KeyedJournalRow(row, key)
-      })
+    store.readAllRowsWithKeys(persistenceId, toSequenceNr)
 
   override private[dynamodb] def writeTombstone(
       persistenceId: PersistenceId,

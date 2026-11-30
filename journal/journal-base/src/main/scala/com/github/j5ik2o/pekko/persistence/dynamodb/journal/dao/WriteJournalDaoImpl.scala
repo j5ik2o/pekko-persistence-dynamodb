@@ -215,7 +215,7 @@ final class WriteJournalDaoImpl(
               // observed; an empty tombstone that an earlier hard delete left is a candidate, so that the
               // delete converges on the one tombstone of the highest sequence number (design 5.8 of PPD 2.0.0,
               // M11).
-              val rows = observed.filter(keyed => !keyed.row.deleted || keyed.row.message.isEmpty)
+              val rows = observed.filter(keyed => !keyed.deleted || !keyed.carriesBody)
               if (rows.isEmpty)
                 Source.single(0L)
               else {
@@ -223,8 +223,8 @@ final class WriteJournalDaoImpl(
                 // the filter above: a body-carrying soft row of that number can hold the surviving copy of
                 // the event, so its key joins the keys that the strong read and the confirmation plan work
                 // on, while its number stays ineligible on its own (the indexed-soft decision of PR #1077).
-                val highest     = rows.map(_.row.sequenceNumber.value).max
-                val highestRows = observed.filter(_.row.sequenceNumber.value == highest)
+                val highest     = rows.map(_.sequenceNumber.value).max
+                val highestRows = observed.filter(_.sequenceNumber.value == highest)
                 hardDeleteBy(capability, persistenceId, rows, highestRows)
               }
             }.withAttributes(logLevels)

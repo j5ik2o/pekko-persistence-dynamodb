@@ -122,7 +122,10 @@ object V2ClientUtils extends LoggingSupport {
     catch {
       case failure: Throwable =>
         try httpClient.close()
-        catch { case NonFatal(closeFailure) => failure.addSuppressed(closeFailure) }
+        catch {
+          case NonFatal(closeFailure) =>
+            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
+        }
         throw failure
     }
 
@@ -131,9 +134,29 @@ object V2ClientUtils extends LoggingSupport {
     catch {
       case failure: Throwable =>
         try httpClient.close()
-        catch { case NonFatal(closeFailure) => failure.addSuppressed(closeFailure) }
+        catch {
+          case NonFatal(closeFailure) =>
+            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
+        }
         throw failure
     }
+
+  /** Closes the two resources of a dedicated client in order. Both closes are attempted; the first failure is thrown
+    * and a distinct later failure is attached to it as suppressed, instead of replacing it, and the very instance of
+    * the first failure is never suppressed into itself (the closing rule of PR #1077).
+    */
+  private def closePair(first: () => Unit, second: () => Unit): Unit = {
+    var failure: Throwable = null
+    try first()
+    catch { case NonFatal(thrown) => failure = thrown }
+    try second()
+    catch {
+      case NonFatal(thrown) =>
+        if (failure == null) failure = thrown
+        else if (thrown ne failure) failure.addSuppressed(thrown)
+    }
+    if (failure != null) throw failure
+  }
 
   private[dynamodb] def createV2AsyncClientOneAttempt(
       pluginContext: PluginContext
@@ -180,17 +203,13 @@ object V2ClientUtils extends LoggingSupport {
         val (client, httpClient) = createV2SyncClientOneAttempt(pluginContext, configRootPath)
         (
           new V2ClientAdapter(variant, None, Some(client), executionContext),
-          () =>
-            try client.close()
-            finally httpClient.close()
+          () => closePair(() => client.close(), () => httpClient.close())
         )
       case ClientType.Async =>
         val (client, httpClient) = createV2AsyncClientOneAttempt(pluginContext)
         (
           new V2ClientAdapter(variant, Some(client), None, executionContext),
-          () =>
-            try client.close()
-            finally httpClient.close()
+          () => closePair(() => client.close(), () => httpClient.close())
         )
     }
 
