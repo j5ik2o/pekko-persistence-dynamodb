@@ -191,7 +191,8 @@ abstract class BaseCounterSpec(
               assert(deletes == Vector(Some(key(5)) -> 200, Some(key(6)) -> 200))
               assert(response.isSuccess && after6.isEmpty)
             }
-            assert(retry.isSuccess && image(6).isEmpty && image(10) == after10)
+            assert(retry == scala.util.Success(if (dropReply) 1L else 0L))
+            assert(image(6).isEmpty && image(10) == after10)
           }
         }
       }

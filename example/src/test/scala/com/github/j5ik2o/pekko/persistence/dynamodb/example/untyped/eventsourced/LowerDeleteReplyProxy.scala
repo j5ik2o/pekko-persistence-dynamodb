@@ -7,7 +7,7 @@ import java.net.{ InetSocketAddress, URI }
 import java.net.http.{ HttpClient, HttpRequest, HttpResponse }
 import java.nio.charset.StandardCharsets
 import java.time.Duration
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ CompletableFuture, ConcurrentLinkedQueue, TimeUnit }
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicReference }
 import scala.jdk.CollectionConverters._
 
@@ -75,15 +75,23 @@ private[eventsourced] final class LowerDeleteReplyProxy(
       record(503)
       exchange.sendResponseHeaders(503, -1)
     } else {
-      val result = client.send(req.build(), HttpResponse.BodyHandlers.ofByteArray())
+      val started = System.nanoTime()
+      val result  = client.send(req.build(), HttpResponse.BodyHandlers.ofInputStream())
+      val input   = result.body()
+      val body =
+        try {
+          val read      = CompletableFuture.supplyAsync(() => input.readAllBytes())
+          val remaining = requestTimeout.toNanos - (System.nanoTime() - started)
+          read.get(remaining, TimeUnit.NANOSECONDS)
+        } finally input.close() // Cancels an incomplete response even after its headers have arrived.
       record(result.statusCode())
       if (!(key.nonEmpty && key == selected && result.statusCode() == 200 && dropped.compareAndSet(false, true))) {
         result.headers().map().asScala.foreach { case (k, values) =>
           if (!Set("content-length", "transfer-encoding", "connection").contains(k.toLowerCase(java.util.Locale.ROOT)))
             values.asScala.foreach(v => exchange.getResponseHeaders.add(k, v))
         }
-        exchange.sendResponseHeaders(result.statusCode(), result.body().length.toLong)
-        exchange.getResponseBody.write(result.body())
+        exchange.sendResponseHeaders(result.statusCode(), body.length.toLong)
+        exchange.getResponseBody.write(body)
       }
     }
   } finally exchange.close()

@@ -161,7 +161,7 @@ class LowerOwnershipSpec
 
   private def resources = OwnershipAgent.snapshot().asScala.toVector
   // Release fixtures only after taking the observation, including intentionally leaked baseline resources.
-  private def cleanObservation(): Unit = {
+  private def cleanObservation(proxy: LowerDeleteReplyProxy): Unit = try {
     OwnershipAgent.failPrivateBuild = false
     OwnershipAgent.failPrivateClose = false
     OwnershipAgent.countComponents = false
@@ -176,8 +176,27 @@ class LowerOwnershipSpec
         if (!group.isShuttingDown) group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly()
       }
     }
-    OwnershipAgent.reset()
+  } finally {
+    try OwnershipAgent.reset()
+    finally proxy.close()
   }
+
+  "ownership probe stops the proxy after an observed resource fails to close" in {
+    checkAgent()
+    val proxy = new LowerDeleteReplyProxy(dynamoDBPort)
+    val port = proxy.port
+    val failure = new IllegalStateException("observer cleanup failure")
+    try {
+      OwnershipAgent.acquired(new AutoCloseable { override def close(): Unit = throw failure }, "http")
+      assert(intercept[IllegalStateException](cleanObservation(proxy)) eq failure)
+      assert(resources.isEmpty)
+      intercept[java.net.ConnectException](new java.net.Socket("127.0.0.1", port).close())
+    } finally {
+      OwnershipAgent.reset()
+      proxy.close()
+    }
+  }
+
   private def containsFault(error: Throwable, message: String): Boolean = {
     val visited = scala.collection.mutable.Set.empty[Throwable]
     def matches(t: Throwable): Boolean = visited.add(t) && (
@@ -246,7 +265,7 @@ class LowerOwnershipSpec
             assert(b <= 3 * a + 32, s"key work grew from $a to $b")
           }
         } finally ctx.journalRowWriteDriver.dispose()
-      } finally { cleanObservation(); proxy.close() }
+      } finally cleanObservation(proxy)
     }
   }
 
@@ -274,7 +293,7 @@ class LowerOwnershipSpec
         assert(proxy.trace.filter(_.operation == "DeleteItem").flatMap(_.key) == keys.sorted)
         assert(counts.forall(_ == 1), counts)
       } finally ctx.journalRowWriteDriver.dispose()
-    } finally { cleanObservation(); proxy.close() }
+    } finally cleanObservation(proxy)
   }
 
   "ownership probe releases earlier index page bodies while an all-soft DAO traversal is in progress" in {
@@ -285,9 +304,8 @@ class LowerOwnershipSpec
     val decoded = new Samples
     val firstMarkers = java.util.concurrent.ConcurrentHashMap.newKeySet[Byte]()
     val pages = new java.util.concurrent.atomic.AtomicInteger()
-    val retained = new java.util.concurrent.atomic.AtomicInteger(-1)
-    val sampled = new java.util.concurrent.atomic.AtomicInteger()
-    val rawRetained = new java.util.concurrent.atomic.AtomicInteger(-1)
+    final case class PageSamples(rawCount: Int, decodedCount: Int, rawRetained: Int, decodedRetained: Int)
+    val samplesAtSixthQuery = new java.util.concurrent.atomic.AtomicReference[Option[PageSamples]](None)
     val proxy = new LowerDeleteReplyProxy(dynamoDBPort, beforeQuery = () => {
       val page = pages.incrementAndGet()
       if (page == 6) {
@@ -295,9 +313,10 @@ class LowerOwnershipSpec
         val limit = 3.seconds.fromNow
         while (control.get() != null && limit.hasTimeLeft()) { System.gc(); Thread.sleep(20L) }
         require(control.get() == null, "the reference collection control did not clear")
-        sampled.set(raw.size() + decoded.size())
-        rawRetained.set(raw.asScala.count(_.get() != null))
-        retained.set(rawRetained.get() + decoded.asScala.count(_.get() != null))
+        val sample = PageSamples(
+          raw.size(), decoded.size(), raw.asScala.count(_.get() != null), decoded.asScala.count(_.get() != null)
+        )
+        samplesAtSixthQuery.set(Some(sample))
       }
     })
     try {
@@ -328,12 +347,19 @@ class LowerOwnershipSpec
         }
         proxy.arm(None)
         assert(daoDelete(ctx, id) == 0L)
-        info(s"all-soft index pages=${pages.get()} first-page raw=${raw.size} decoded=${decoded.size} retained at page 6 total=${retained.get()} raw=${rawRetained.get()}")
-        assert(pages.get() >= 6 && sampled.get() > 0)
+        assert(pages.get() >= 6)
+        val sample = samplesAtSixthQuery.get().getOrElse(fail("no sample at the sixth Query"))
+        val retained = sample.rawRetained + sample.decodedRetained
+        info(
+          s"all-soft index pages=${pages.get()} first-page raw=${sample.rawCount} decoded=${sample.decodedCount} " +
+            s"retained at page 6 total=$retained raw=${sample.rawRetained} decoded=${sample.decodedRetained}"
+        )
+        assert(sample.rawCount > 0, "no first-page raw vector sampled by the sixth Query")
+        assert(sample.decodedCount > 0, "no first-page decoded array sampled by the sixth Query")
         assert(proxy.trace.forall(t => t.operation == "Query" && t.status == 200))
-        assert(retained.get() == 0, s"earlier page bodies still reachable: ${retained.get()}")
+        assert(sample.rawRetained == 0 && sample.decodedRetained == 0, s"earlier page bodies still reachable: $sample")
       } finally ctx.journalRowWriteDriver.dispose()
-    } finally { cleanObservation(); proxy.close() }
+    } finally cleanObservation(proxy)
   }
 
   "ownership probe counts canonical set lookups on the same distinct keys" in {
@@ -363,7 +389,7 @@ class LowerOwnershipSpec
         val sends = lowerKeys(ctx, proxy, keys)._1
         assert(sends.toSet == keys.toSet && keys.forall(k => image(k).isEmpty))
       } finally ctx.journalRowWriteDriver.dispose()
-    } finally { cleanObservation(); proxy.close() }
+    } finally cleanObservation(proxy)
   }
 
   "ownership probe distinguishes rescanning normalized tuples from set membership" in {
@@ -455,7 +481,7 @@ class LowerOwnershipSpec
               )
           }
         }
-      } finally { cleanObservation(); proxy.close() }
+      } finally cleanObservation(proxy)
     }
   }
 
@@ -491,7 +517,7 @@ class LowerOwnershipSpec
         assert(sdks.forall(_.closes == 1) && http.forall(_.closes == 1))
         assert(groups.forall(_.isShuttingDown) && executors.forall(_.isShutdown))
         assert(ordinary.filter(_.kind == "http").forall(_.closes == 0))
-      } finally { cleanObservation(); proxy.close() }
+      } finally cleanObservation(proxy)
     }
   }
 
@@ -568,7 +594,7 @@ class LowerOwnershipSpec
               !r.instance.asInstanceOf[SdkEventLoopGroup].eventLoopGroup().isShuttingDown
             )
         )
-      } finally { cleanObservation(); proxy.close() }
+      } finally cleanObservation(proxy)
     }
   }
   for (mode <- Seq("sync", "async")) {
@@ -608,7 +634,7 @@ class LowerOwnershipSpec
               !_.instance.asInstanceOf[SdkEventLoopGroup].eventLoopGroup().isShuttingDown
             )
         )
-      } finally { cleanObservation(); proxy.close() }
+      } finally cleanObservation(proxy)
     }
   }
 
@@ -686,7 +712,7 @@ class LowerOwnershipSpec
         )
         assert(httpImmediately == Vector(1) && groupsImmediately.forall(identity))
         assert(resources.filter(r => !r.ordinary && r.kind == "http").map(_.closes) == Vector(1))
-      } finally { cleanObservation(); proxy.close() }
+      } finally cleanObservation(proxy)
     }
   }
 
@@ -750,7 +776,7 @@ class LowerOwnershipSpec
             untouched && !sends.exists(_._1 == "DeleteItem")
           )
         } finally gate.release()
-      } finally { cleanObservation(); proxy.close() }
+      } finally cleanObservation(proxy)
     }
   }
 }

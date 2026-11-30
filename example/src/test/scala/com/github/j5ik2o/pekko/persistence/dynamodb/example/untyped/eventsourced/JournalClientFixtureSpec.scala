@@ -1,9 +1,10 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.example.untyped.eventsourced
 
+import java.io.{ BufferedReader, InputStreamReader }
 import java.net.{ InetAddress, ServerSocket, Socket }
 import java.nio.charset.StandardCharsets
 import java.time.Duration
-import java.util.concurrent.{ CountDownLatch, TimeUnit }
+import java.util.concurrent.{ CompletableFuture, CountDownLatch, TimeUnit }
 import org.scalatest.wordspec.AnyWordSpec
 
 class JournalClientFixtureSpec extends AnyWordSpec {
@@ -71,26 +72,43 @@ class JournalClientFixtureSpec extends AnyWordSpec {
       } finally observer.close()
     }
 
-    "finish a relay whose upstream accepts the request but sends no reply" in {
-      val upstream = new ServerSocket(0, 1, loopback)
-      try {
-        upstream.setSoTimeout(3000)
-        val proxy = new LowerDeleteReplyProxy(upstream.getLocalPort, requestTimeout = Duration.ofMillis(500))
-        try {
-          val client = new Socket(loopback, proxy.port)
-          try {
-            client.setSoTimeout(4000)
-            val request =
-              "POST / HTTP/1.1\r\nHost: localhost\r\nX-Amz-Target: DynamoDB_20120810.Query\r\nContent-Length: 0\r\n\r\n"
-            client.getOutputStream.write(request.getBytes(StandardCharsets.US_ASCII))
-            val accepted = upstream.accept()
-            try {
-              assert(client.getInputStream.read() == -1)
-              assert(proxy.trace.isEmpty && !proxy.lost)
-            } finally accepted.close()
-          } finally client.close()
-        } finally proxy.close()
-      } finally upstream.close()
+    for (partialBody <- Seq(false, true)) {
+      val stalled = if (partialBody) "stops after a partial body" else "sends no reply"
+      s"finish a relay and close its upstream connection when the upstream $stalled" in {
+        CounterSpec.withResource(new ServerSocket(0, 1, loopback))(_.close()) { upstream =>
+          upstream.setSoTimeout(4000)
+          CounterSpec.withResource(
+            new LowerDeleteReplyProxy(upstream.getLocalPort, requestTimeout = Duration.ofSeconds(1))
+          )(_.close()) { proxy =>
+            CounterSpec.withResource(new Socket(loopback, proxy.port))(_.close()) { client =>
+              client.setSoTimeout(5000)
+              val request =
+                "POST / HTTP/1.1\r\nHost: localhost\r\nX-Amz-Target: DynamoDB_20120810.Query\r\nContent-Length: 0\r\n\r\n"
+              client.getOutputStream.write(request.getBytes(StandardCharsets.US_ASCII))
+              CounterSpec.withResource(upstream.accept())(_.close()) { accepted =>
+                accepted.setSoTimeout(5000)
+                val reader =
+                  new BufferedReader(new InputStreamReader(accepted.getInputStream, StandardCharsets.US_ASCII))
+                assert(reader.readLine().startsWith("POST "))
+                var header = reader.readLine()
+                while (header != null && header.nonEmpty) header = reader.readLine()
+                assert(header == "")
+                if (partialBody) {
+                  accepted.getOutputStream.write(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nx".getBytes(StandardCharsets.US_ASCII)
+                  )
+                  accepted.getOutputStream.flush()
+                }
+                // Keep the upstream peer open through both EOF checks and the proxy shutdown.
+                assert(client.getInputStream.read() == -1)
+                assert(reader.read() == -1)
+                assert(proxy.trace.isEmpty && !proxy.lost)
+                CompletableFuture.runAsync(() => proxy.close()).get(5, TimeUnit.SECONDS)
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
