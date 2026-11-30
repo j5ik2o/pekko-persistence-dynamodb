@@ -34,7 +34,6 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
   StrongRowState
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head._
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.v2.V2HeadWriteSupport.TransactionCancellation
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.{ CancellationCodes, JournalRowStore }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.write.WriteRejection
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
@@ -349,6 +348,13 @@ final class V2JournalRowWriteDriver(
           Left(WriteRejection.UnrenderableWrite(persistenceId, s"cannot render the JournalHead write: ${error.detail}"))
       }
     }
+  }
+
+  private sealed trait TransactionCancellation
+  private object TransactionCancellation {
+    final case class Rejected(exception: JournalHeadException) extends TransactionCancellation
+    final case class Retryable(reason: String) extends TransactionCancellation
+    case object Unclassified extends TransactionCancellation
   }
 
   /** Maps a cancelled transaction to what the write does next. The JournalHead table is read back so that "the head has
