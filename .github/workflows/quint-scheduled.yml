@@ -224,7 +224,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
-        continue-on-error: true
+        continue-on-error: ${{ needs.check.outputs.findings != 'true' && needs.check.outputs.warnings != 'true' }}
         with:
           name: quint-findings
           path: ${{ runner.temp }}/quint-findings
