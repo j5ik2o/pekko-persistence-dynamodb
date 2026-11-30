@@ -23,7 +23,7 @@ affect DAO and actor callers differently. Before upgrading a role that uses mult
 keys, apply the {ref}`journal table IAM change <hard-delete-highest-iam>`.
 
 The following comparisons use identical inputs on DynamoDB Local. The baseline is `e7e173aa`,
-the reviewed PR revision is `533a0b69`, and the measured product candidate is `38e471f6`. Counts of physical deletes exclude the highest row
+the reviewed PR revision is `533a0b69`, and the measured product candidate is `8994a4c0`. Counts of physical deletes exclude the highest row
 when it becomes an empty tombstone. Requests include the DAO's reads and mutations and exclude
 test setup and independent observations. Billed read and write units were not measured.
 
@@ -65,11 +65,12 @@ used the DAX configuration with a Local test transport. Each request issued one 
 preserved both rows and created no dedicated client. With only the highest row at one known key,
 the same eight paths returned zero and retained the tombstone.
 
-Two resource-ownership findings remain open for this candidate. When a configured v2 credentials
-provider succeeded for the ordinary SDK but failed after the dedicated HTTP client was acquired, the ordinary client
-remained usable and the lower rows stayed intact. The new HTTP client remained open. In a separate
-v2 synchronous test, a queued lower delete resumed after driver disposal, created a dedicated client
-and completed its Delete. MiMa also reported seven missing JVM classes in journal-v2 against 1.5.0 on all three Scala versions. These findings remain open for the 2.0 release decision.
+On both ordinary v2 bindings, a credentials provider failure during construction of the dedicated
+client closed the newly acquired HTTP client immediately. The asynchronous binding also shut down
+its dedicated event loop group. The ordinary client continued to serve Query. In the synchronous v2
+shutdown test, a lower delete that resumed after driver disposal failed before sending a request.
+The full lower rows and the confirmed highest tombstone survived, whether or not an earlier call
+had acquired the dedicated client.
 
 The wire comparison covered ordinary v1 and v2 sync and async clients on Local. Live AWS authorization,
 billing, DAX, other SDK retry configurations, keys outside the observed or derivable set, and migration
