@@ -178,6 +178,24 @@ class ScheduledWorkflowTests(unittest.TestCase):
         for step in (fetch, reporter):
             self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
 
+    def test_fails_report_on_missing_artifact_when_findings_or_warnings_are_known(self):
+        download = self.step("report", uses="actions/download-artifact@v4")
+        reporter = self.step("report", name="File the findings as issues")
+        steps = self.workflow["jobs"]["report"]["steps"]
+        self.assertLess(steps.index(download), steps.index(reporter))
+        self.assertNotIn("if", reporter, "Filing should use the default success() condition")
+        self.assertEqual(reporter["env"]["FINDINGS"], "${{ needs.check.outputs.findings }}")
+        self.assertEqual(reporter["env"]["WARNINGS"], "${{ needs.check.outputs.warnings }}")
+        self.assertEqual(reporter["env"]["BROKEN"], "${{ needs.check.outputs.broken }}")
+        self.assertEqual(download["with"]["path"], reporter["env"]["FINDINGS_DIR"])
+        # GitHub ignores continue-on-error on success. On failure it must allow
+        # filing only when neither output says there is a result to retrieve.
+        condition = " ".join(str(download.get("continue-on-error", False)).split())
+        self.assertEqual(
+            condition,
+            "${{ needs.check.outputs.findings != 'true' && needs.check.outputs.warnings != 'true' }}",
+        )
+
     def test_leaves_time_to_classify_upload_and_fail_after_a_timed_out_check(self):
         jobs = self.workflow["jobs"]
         self.assertEqual(jobs["check"]["timeout-minutes"], 65)
@@ -959,6 +977,22 @@ class FileFindingsTests(unittest.TestCase):
                 self.assertEqual(exit_code, 0, output)
                 self.assertEqual(sorted(i["labels"][0] for i in created(state)),
                                  [LABELS["finding"], LABELS["warning"]], output)
+
+    def test_files_quint_reports_with_and_without_the_downloaded_artifact(self):
+        require_file_findings(self)
+        cases = (
+            ("downloaded finding", dict(findings=[INVARIANT_ROW]), [LABELS["finding"]]),
+            ("downloaded warning", dict(warnings=[WITNESS_ROW]), [LABELS["warning"]]),
+            ("scheduled check stopped before classification",
+             dict(artifact=False, broken="", check_result="cancelled"), [LABELS["broken"]]),
+            ("manual check stopped before classification",
+             dict(artifact=False, broken="", check_result="cancelled", event="workflow_dispatch"), []),
+        )
+        results = self.run_all([args for _, args, _ in cases])
+        for (case, _, labels), (exit_code, output, state, _) in zip(cases, results):
+            with self.subTest(case=case):
+                self.assertEqual(exit_code, 0, output)
+                self.assertEqual([issue["labels"][0] for issue in created(state)], labels, output)
 
     def assert_fenced(self, text, tag, context):
         """The shown lines of the counterexample sit inside one fence longer than every run of
