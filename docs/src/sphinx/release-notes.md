@@ -60,6 +60,15 @@ A highest-only request and ordinary Put and Query calls can still use that facto
 journal-row-driver wrapper uses the existing legacy delete flow and its startup warning. Its own
 delete operation provides no single-attempt guarantee.
 
+A Local test switched the same journal, rows and configured endpoint from a recording-only SDK
+factory to the standard factory. The recording factory delegated client construction to the standard
+builder. In all four ordinary v1/v2 sync/async combinations, the recording factory returned a lower
+delete failure after one Query and preserved rows 5 and 10. After removing that factory override,
+the ordinary driver read the same rows, retained 10 and deleted 5. The DAO returned 1 after a Query,
+a strong Get, an Update and a Delete. This covers connection settings expressible by the standard
+builder in this fixture. Migration of applications that rely on custom credentials, HTTP transports
+or other factory behavior still needs a 2.0 release decision.
+
 The candidate also refused a lower delete when the driver received an application-supplied SDK client or
 used the DAX configuration with a Local test transport. Each request issued one successful Query,
 preserved both rows and created no dedicated client. With only the highest row at one known key,
