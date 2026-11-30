@@ -19,6 +19,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.ClientType
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.JournalRowWriteDriver
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{ JournalPluginContext, JournalRowWriteDriverFactory }
 import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ V1AsyncClientFactory, V1SyncClientFactory }
+import scala.util.control.NonFatal
 
 @deprecated(
   "Use com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.JournalRowStore; this factory is a compatibility binding.",
@@ -27,27 +28,40 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ V1AsyncClientFactory
 final class V1JournalRowWriteDriverFactory(pluginContext: JournalPluginContext) extends JournalRowWriteDriverFactory {
 
   override def create: JournalRowWriteDriver = {
-    val (maybeSyncClient, maybeAsyncClient) =
+    val (maybeSyncClient, maybeAsyncClient, defaultClientFactory) =
       pluginContext.pluginConfig.clientConfig.clientType match {
         case ClientType.Sync =>
           val f = pluginContext
             .newDynamicAccessor[V1SyncClientFactory]().createThrow(
               pluginContext.pluginConfig.v1SyncClientFactoryClassName
             )
-          val client = f.create
-          (Some(client), None)
+          (Some(f.create), None, f.getClass == classOf[V1SyncClientFactory.Default])
         case ClientType.Async =>
           val f = pluginContext
             .newDynamicAccessor[V1AsyncClientFactory]().createThrow(
               pluginContext.pluginConfig.v1AsyncClientFactoryClassName
             )
-          val client = f.create
-          (None, Some(client))
+          (None, Some(f.create), f.getClass == classOf[V1AsyncClientFactory.Default])
       }
-    new V1JournalRowWriteDriver(
-      pluginContext,
-      maybeAsyncClient,
-      maybeSyncClient
-    )
+    try {
+      val driver = new V1JournalRowWriteDriver(
+        pluginContext,
+        maybeAsyncClient,
+        maybeSyncClient
+      )
+      // Only this construction path proves that the binding owns the ordinary client it created (the client
+      // came from the default client factory), so only here may the driver arrange the dedicated one-attempt
+      // transport of the lower deletes.
+      if (defaultClientFactory) driver.arrangeOneAttemptLowerDelete()
+      driver
+    } catch {
+      case failure: Throwable =>
+        // A factory that cannot return a driver unwinds the ordinary client it created.
+        try maybeAsyncClient.foreach(_.shutdown())
+        catch { case NonFatal(closeFailure) => failure.addSuppressed(closeFailure) }
+        try maybeSyncClient.foreach(_.shutdown())
+        catch { case NonFatal(closeFailure) => failure.addSuppressed(closeFailure) }
+        throw failure
+    }
   }
 }

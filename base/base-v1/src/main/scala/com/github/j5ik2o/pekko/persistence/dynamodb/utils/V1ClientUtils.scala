@@ -18,7 +18,12 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.utils
 import com.amazonaws.ClientConfiguration
 import com.amazonaws.retry.PredefinedRetryPolicies
 import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
+import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.ClientType
 import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ ClientVariant, DdbClientAdapter }
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1.V1ClientAdapter
+
+import scala.concurrent.ExecutionContext
 
 object V1ClientUtils extends LoggingSupport {
 
@@ -61,6 +66,25 @@ object V1ClientUtils extends LoggingSupport {
       .withClientConfiguration(oneAttemptClientConfiguration(pluginContext))
       .build()
   }
+
+  /** Builds the dedicated one-attempt transport of the lower deletes of a hard delete: an adapter over a dedicated
+    * client, together with the release of the client the binding owns for it. Acquiring it is the caller's decision and
+    * happens lazily, on the first lower delete; a failed build acquires nothing that outlives the failure.
+    */
+  private[dynamodb] def createV1OneAttemptAdapter(
+      pluginContext: PluginContext,
+      variant: ClientVariant,
+      executionContext: ExecutionContext,
+      configRootPath: String
+  ): (DdbClientAdapter, () => Unit) =
+    pluginContext.pluginConfig.clientConfig.clientType match {
+      case ClientType.Sync =>
+        val client = createV1SyncClientOneAttempt(pluginContext, configRootPath)
+        (new V1ClientAdapter(variant, None, Some(client), executionContext), () => client.shutdown())
+      case ClientType.Async =>
+        val client = createV1AsyncClientOneAttempt(pluginContext)
+        (new V1ClientAdapter(variant, Some(client), None, executionContext), () => client.shutdown())
+    }
 
   def createV1SyncClient(
       pluginContext: PluginContext,

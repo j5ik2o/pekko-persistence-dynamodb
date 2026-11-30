@@ -242,21 +242,12 @@ final class WriteJournalDaoImpl(
     }
   }
 
-  /** The hard delete capability of the driver that the factory made, when a hard delete may use it: no wrapper is
-    * configured (the DAO then holds the very driver that the factory made) and that driver implements
-    * `HardDeleteTombstone`. With a wrapper, or with a driver without the capability, a hard delete keeps the current
-    * path through the DAO's driver and `DynamoDBJournal` warns at startup (design 5.8 of PPD 2.0.0, M14).
-    */
   private def hardDeleteCapability: Option[HardDeleteTombstone] =
-    if (pluginConfig.journalRowDriverWrapperClassName.isDefined) {
-      None
-    } else {
-      pluginContext.journalRowWriteDriver match {
-        case capability: HardDeleteTombstone if journalRowDriver eq pluginContext.journalRowWriteDriver =>
-          Some(capability)
-        case _ => None
-      }
-    }
+    HardDeleteExecution.capability(
+      pluginConfig.journalRowDriverWrapperClassName.isDefined,
+      pluginContext.journalRowWriteDriver,
+      journalRowDriver
+    )
 
   /** Runs one hard delete request as its own stream, so a stopped queue stream does not stop a request that is already
     * running. The request first keeps the tombstone at the highest sequence number through the capability, and only
@@ -265,46 +256,14 @@ final class WriteJournalDaoImpl(
     */
   private def internalHardDeleteStream(request: HardDeleteRequest): Future[Done] = {
     // The request is materialized once, as its own stream (design 5.8 of PPD 2.0.0, M8 and L21).
-    val highest = request.rows.map(_.row.sequenceNumber.value).max
-    val highestKeys = request.rows
-      .filter(_.row.sequenceNumber.value == highest)
-      .map(_.key)
-      .distinct
-    // The lower numbers keep every key the traversal returned for them; the store adds the current and the
-    // derivable legacy key of each number and deduplicates by physical identity (the lower-delete decision of
-    // PR #1077).
-    val lowerGroups = request.rows
-      .filter(_.row.sequenceNumber.value < highest)
-      .groupBy(_.row.sequenceNumber.value)
-      .toVector
-      .sortBy(_._1)
-      .map { case (number, keyedRows) =>
-        SequenceNumber(number) -> keyedRows.map(_.key).distinct
-      }
-    // A binding that cannot suppress the automatic resends of a lower delete (a custom client factory) refuses
-    // the request before its first mutation when lower rows are known.
-    val preflight: Source[Unit, NotUsed] =
-      if (lowerGroups.nonEmpty && !request.capability.oneAttemptLowerDeleteSupported)
-        Source.failed(
-          new UnsupportedOperationException(
-            s"the journal client cannot suppress automatic resends of the lower deletes of " +
-            s"${request.persistenceId}; refusing the hard delete before any mutation"
-          )
-        )
-      else Source.single(())
-    val s = preflight
-      .flatMapConcat { _ =>
-        request.capability
-          .writeTombstone(request.persistenceId, SequenceNumber(highest), highestKeys)
-      }
-      .flatMapConcat { _ =>
-        Source(lowerGroups)
-          .flatMapConcat { case (sequenceNumber, keys) =>
-            request.capability.deleteLowerRow(request.persistenceId, sequenceNumber, keys)
-          }
-          .fold(0L)(_ + _)
-      }
-    s.map(result => request.promise.success(result))
+    HardDeleteExecution
+      .stream(
+        request.capability,
+        request.persistenceId,
+        request.rows,
+        pluginConfig.clientConfig.clientVersion.toString
+      )
+      .map(result => request.promise.success(result))
       .recover { case t => request.promise.failure(t) }
       .runWith(Sink.ignore)
   }

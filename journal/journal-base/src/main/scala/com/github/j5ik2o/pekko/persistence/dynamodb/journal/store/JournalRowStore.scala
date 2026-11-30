@@ -334,27 +334,116 @@ final class JournalRowStore(
       indexedKeys: Seq[RowKey]
   ): Source[Long, NotUsed] = {
     def physical(key: RowKey): (TableName, AttributeMap) = key.table -> key.values.sorted
-    val expanded = (
+    val observed: Set[(TableName, AttributeMap)]         = indexedKeys.iterator.map(physical).toSet
+    val (_, candidates) = (
       indexedKeys.toVector ++
         Vector(keyOf(persistenceId, sequenceNumber)) ++
         legacyKeyOf(persistenceId, sequenceNumber).toVector
-    ).foldLeft(Vector.empty[RowKey]) { (keys, key) =>
-      if (keys.exists(k => physical(k) == physical(key))) keys else keys :+ key
+    ).foldLeft((Set.empty[(TableName, AttributeMap)], Vector.empty[RowKey])) { case ((seen, keys), key) =>
+      val identity = physical(key)
+      if (seen.contains(identity)) (seen, keys) else (seen + identity, keys :+ key)
     }
-    val ordered = expanded.sortBy(key =>
-      physical(key)._2.entries.map { case (name, value) => s"${name.value}=$value" }.mkString("&")
-    )
+    val ordered = candidates.sortBy(physical)(physicalKeyOrdering)
     Source(ordered)
       .flatMapConcat(key =>
-        deleteLowerKey(
-          persistenceId,
-          sequenceNumber,
-          key,
-          observed = indexedKeys.exists(k => physical(k) == physical(key))
-        )
+        deleteLowerKey(persistenceId, sequenceNumber, key, observed = observed.contains(physical(key)))
       )
       .fold(0L)(_ + _)
   }
+
+  /** The total order of physical keys: by table, then by the typed components of the canonical key attributes,
+    * comparing the attribute names and their values separately, so component boundaries are preserved. Two keys order
+    * equal only when they are the same physical key, so the send order of a lower delete never depends on the order in
+    * which the index returned the keys.
+    */
+  private val physicalKeyOrdering: Ordering[(TableName, AttributeMap)] =
+    new Ordering[(TableName, AttributeMap)] {
+      override def compare(x: (TableName, AttributeMap), y: (TableName, AttributeMap)): Int = {
+        val byTable = x._1.value.compareTo(y._1.value)
+        if (byTable != 0) byTable
+        else compareKeyEntries(x._2.entries, y._2.entries)
+      }
+    }
+
+  private def compareKeyEntries(
+      x: Vector[(AttributeName, DdbValue)],
+      y: Vector[(AttributeName, DdbValue)]
+  ): Int =
+    (x.headOption, y.headOption) match {
+      case (None, None) => 0
+      case (None, _)    => -1
+      case (_, None)    => 1
+      case (Some((xName, xValue)), Some((yName, yValue))) =>
+        val byName = xName.value.compareTo(yName.value)
+        if (byName != 0) byName
+        else {
+          val byValue = compareKeyValues(xValue, yValue)
+          if (byValue != 0) byValue else compareKeyEntries(x.tail, y.tail)
+        }
+    }
+
+  private def compareKeyValues(x: DdbValue, y: DdbValue): Int = {
+    def rank(value: DdbValue): Int = value match {
+      case _: DdbValue.Str    => 0
+      case _: DdbValue.Num    => 1
+      case _: DdbValue.Bin    => 2
+      case _: DdbValue.Bool   => 3
+      case _: DdbValue.StrSet => 4
+      case _: DdbValue.NumSet => 5
+      case _: DdbValue.BinSet => 6
+      case _: DdbValue.L      => 7
+      case _: DdbValue.M      => 8
+      case DdbValue.Null      => 9
+    }
+    val byRank = Integer.compare(rank(x), rank(y))
+    if (byRank != 0) byRank
+    else
+      (x, y) match {
+        case (DdbValue.Str(a), DdbValue.Str(b))   => a.compareTo(b)
+        case (DdbValue.Num(a), DdbValue.Num(b))   => a.compare(b)
+        case (DdbValue.Bin(a), DdbValue.Bin(b))   => compareKeyBytes(a, b)
+        case (DdbValue.Bool(a), DdbValue.Bool(b)) => if (a == b) 0 else if (a) 1 else -1
+        case (DdbValue.StrSet(a), DdbValue.StrSet(b)) =>
+          compareKeySequence(a.toVector.sorted, b.toVector.sorted)((p, q) => p.compareTo(q))
+        case (DdbValue.NumSet(a), DdbValue.NumSet(b)) =>
+          compareKeySequence(a.toVector.sorted, b.toVector.sorted)((p, q) => p.compare(q))
+        case (DdbValue.BinSet(a), DdbValue.BinSet(b)) =>
+          compareKeySequence(a.toVector.sorted(keyBytesOrdering), b.toVector.sorted(keyBytesOrdering))(
+            compareKeyBytes
+          )
+        case (DdbValue.L(a), DdbValue.L(b)) => compareKeySequence(a, b)(compareKeyValues)
+        case (DdbValue.M(a), DdbValue.M(b)) =>
+          compareKeySequence(a, b) { case ((aName, aValue), (bName, bValue)) =>
+            val byName = aName.compareTo(bName)
+            if (byName != 0) byName else compareKeyValues(aValue, bValue)
+          }
+        case _ => 0
+      }
+  }
+
+  private val keyBytesOrdering: Ordering[Vector[Byte]] = new Ordering[Vector[Byte]] {
+    override def compare(x: Vector[Byte], y: Vector[Byte]): Int = compareKeyBytes(x, y)
+  }
+
+  private def compareKeyBytes(x: Vector[Byte], y: Vector[Byte]): Int =
+    (x.headOption, y.headOption) match {
+      case (None, None) => 0
+      case (None, _)    => -1
+      case (_, None)    => 1
+      case (Some(a), Some(b)) =>
+        val byByte = java.lang.Byte.compare(a, b)
+        if (byByte != 0) byByte else compareKeyBytes(x.tail, y.tail)
+    }
+
+  private def compareKeySequence[A](x: Vector[A], y: Vector[A])(compareElement: (A, A) => Int): Int =
+    (x.headOption, y.headOption) match {
+      case (None, None) => 0
+      case (None, _)    => -1
+      case (_, None)    => 1
+      case (Some(a), Some(b)) =>
+        val byElement = compareElement(a, b)
+        if (byElement != 0) byElement else compareKeySequence(x.tail, y.tail)(compareElement)
+    }
 
   private def deleteLowerKey(
       persistenceId: PersistenceId,
@@ -380,10 +469,6 @@ final class JournalRowStore(
       // the state atomically.
       sendLowerDelete(persistenceId, sequenceNumber, key)
     } else {
-      // A key that only the resolvers produce: the traversal did not see a row under it, so a strong read
-      // first establishes whether a copy of the event is there at all. Absence and a same-event body-carrying
-      // soft row are settled without a delete; the read never replaces the atomic condition of the delete
-      // itself, and a foreign, misnumbered or unclassifiable image fails here (the classification throws).
       classifyHighestRow(persistenceId, sequenceNumber, key).flatMapConcat {
         case HighestAbsent | _: HighestSoft => Source.single(0L)
         case _: HighestLive | _: HighestTombstone =>

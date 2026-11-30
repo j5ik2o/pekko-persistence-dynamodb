@@ -16,7 +16,13 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.utils
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.v2.AwsCredentialsProviderProvider
+import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.ClientType
 import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ ClientVariant, DdbClientAdapter }
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v2.V2ClientAdapter
+
+import scala.concurrent.ExecutionContext
+import scala.util.control.NonFatal
 import software.amazon.awssdk.auth.credentials.{ AwsBasicCredentials, StaticCredentialsProvider }
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration
 import software.amazon.awssdk.core.retry.RetryPolicy
@@ -99,8 +105,30 @@ object V2ClientUtils extends LoggingSupport {
     pluginConfig.clientConfig.region.foreach { r =>
       builder.region(Region.of(r))
     }
-    (builder.build(), httpClient)
+    (buildUnwinding(builder.build(), httpClient), httpClient)
   }
+
+  /** Builds the dedicated SDK client; when the build fails after the HTTP client was built, the HTTP client is closed
+    * before the failure propagates, so a partially acquired dedicated path leaves nothing behind. With the event loop
+    * group handed to the HTTP client as a builder, closing the HTTP client also stops the group it built.
+    */
+  private def buildUnwinding[A](build: => A, httpClient: SdkHttpClient): A =
+    try build
+    catch {
+      case failure: Throwable =>
+        try httpClient.close()
+        catch { case NonFatal(closeFailure) => failure.addSuppressed(closeFailure) }
+        throw failure
+    }
+
+  private def buildUnwinding[A](build: => A, httpClient: SdkAsyncHttpClient): A =
+    try build
+    catch {
+      case failure: Throwable =>
+        try httpClient.close()
+        catch { case NonFatal(closeFailure) => failure.addSuppressed(closeFailure) }
+        throw failure
+    }
 
   private[dynamodb] def createV2AsyncClientOneAttempt(
       pluginContext: PluginContext
@@ -126,8 +154,38 @@ object V2ClientUtils extends LoggingSupport {
     pluginConfig.clientConfig.region.foreach { r =>
       builder.region(Region.of(r))
     }
-    (builder.build(), httpClient)
+    (buildUnwinding(builder.build(), httpClient), httpClient)
   }
+
+  /** Builds the dedicated one-attempt transport of the lower deletes of a hard delete: an adapter over a dedicated
+    * client, together with the release of the resources the binding owns for it (the SDK client and the HTTP client it
+    * was built with, which the SDK does not close). Acquiring it is the caller's decision and happens lazily, on the
+    * first lower delete.
+    */
+  private[dynamodb] def createV2OneAttemptAdapter(
+      pluginContext: PluginContext,
+      variant: ClientVariant,
+      executionContext: ExecutionContext,
+      configRootPath: String
+  ): (DdbClientAdapter, () => Unit) =
+    pluginContext.pluginConfig.clientConfig.clientType match {
+      case ClientType.Sync =>
+        val (client, httpClient) = createV2SyncClientOneAttempt(pluginContext, configRootPath)
+        (
+          new V2ClientAdapter(variant, None, Some(client), executionContext),
+          () =>
+            try client.close()
+            finally httpClient.close()
+        )
+      case ClientType.Async =>
+        val (client, httpClient) = createV2AsyncClientOneAttempt(pluginContext)
+        (
+          new V2ClientAdapter(variant, Some(client), None, executionContext),
+          () =>
+            try client.close()
+            finally httpClient.close()
+        )
+    }
 
   def createV2DaxSyncClient(
       pluginContext: PluginContext,

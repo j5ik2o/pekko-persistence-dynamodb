@@ -19,6 +19,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.ClientType
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.JournalRowWriteDriver
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{ JournalPluginContext, JournalRowWriteDriverFactory }
 import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ V1DaxAsyncClientFactory, V1DaxSyncClientFactory }
+import scala.util.control.NonFatal
 
 @deprecated(
   "Use com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.JournalRowStore; this factory is a compatibility binding.",
@@ -45,10 +46,20 @@ final class V1DaxJournalRowWriteDriverFactory(pluginContext: JournalPluginContex
           val client = f.create
           (None, Some(client))
       }
-    new V1JournalRowWriteDriver(
-      pluginContext,
-      maybeAsyncClient,
-      maybeSyncClient
-    )
+    try
+      new V1JournalRowWriteDriver(
+        pluginContext,
+        maybeAsyncClient,
+        maybeSyncClient
+      )
+    catch {
+      case failure: Throwable =>
+        // A factory that cannot return a driver unwinds the ordinary client it created.
+        try maybeAsyncClient.foreach(_.shutdown())
+        catch { case NonFatal(closeFailure) => failure.addSuppressed(closeFailure) }
+        try maybeSyncClient.foreach(_.shutdown())
+        catch { case NonFatal(closeFailure) => failure.addSuppressed(closeFailure) }
+        throw failure
+    }
   }
 }
