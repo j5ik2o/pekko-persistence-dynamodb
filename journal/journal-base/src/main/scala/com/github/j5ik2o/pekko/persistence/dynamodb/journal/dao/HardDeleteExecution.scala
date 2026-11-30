@@ -51,13 +51,16 @@ private[dynamodb] object HardDeleteExecution {
       capability: HardDeleteTombstone,
       persistenceId: PersistenceId,
       rows: Seq[KeyedJournalRow],
+      highestRows: Seq[KeyedJournalRow],
       clientVersion: String
   ): Source[Long, NotUsed] = {
     val highest = rows.map(_.row.sequenceNumber.value).max
-    val highestKeys = rows
+    // The highest key set collects every key the traversal returned for the highest eligible number,
+    // including the keys of body-carrying soft rows; the store adds the current and the derivable legacy
+    // key of the number and deduplicates by physical identity (the indexed-soft decision of PR #1077).
+    val highestKeys = (rows
       .filter(_.row.sequenceNumber.value == highest)
-      .map(_.key)
-      .distinct
+      .map(_.key) ++ highestRows.map(_.key)).distinct
     // The lower numbers keep every key the traversal returned for them; the store adds the current and the
     // derivable legacy key of each number and deduplicates by physical identity (the lower-delete decision of
     // PR #1077).

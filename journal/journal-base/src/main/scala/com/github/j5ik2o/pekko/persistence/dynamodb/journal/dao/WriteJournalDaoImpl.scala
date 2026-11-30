@@ -173,6 +173,7 @@ final class WriteJournalDaoImpl(
       promise: Promise[Long],
       persistenceId: PersistenceId,
       rows: Seq[KeyedJournalRow],
+      highestRows: Seq[KeyedJournalRow],
       capability: HardDeleteTombstone
   ) extends DeleteRequest
 
@@ -217,8 +218,15 @@ final class WriteJournalDaoImpl(
               val rows = observed.filter(keyed => !keyed.row.deleted || keyed.row.message.isEmpty)
               if (rows.isEmpty)
                 Source.single(0L)
-              else
-                hardDeleteBy(capability, persistenceId, rows)
+              else {
+                // The key set of the chosen highest number is collected from the whole traversal, before
+                // the filter above: a body-carrying soft row of that number can hold the surviving copy of
+                // the event, so its key joins the keys that the strong read and the confirmation plan work
+                // on, while its number stays ineligible on its own (the indexed-soft decision of PR #1077).
+                val highest     = rows.map(_.row.sequenceNumber.value).max
+                val highestRows = observed.filter(_.row.sequenceNumber.value == highest)
+                hardDeleteBy(capability, persistenceId, rows, highestRows)
+              }
             }.withAttributes(logLevels)
         case None =>
       }
@@ -261,6 +269,7 @@ final class WriteJournalDaoImpl(
         request.capability,
         request.persistenceId,
         request.rows,
+        request.highestRows,
         pluginConfig.clientConfig.clientVersion.toString
       )
       .map(result => request.promise.success(result))
@@ -271,33 +280,35 @@ final class WriteJournalDaoImpl(
   private def hardDeleteBy(
       capability: HardDeleteTombstone,
       persistenceId: PersistenceId,
-      rows: Seq[KeyedJournalRow]
+      rows: Seq[KeyedJournalRow],
+      highestRows: Seq[KeyedJournalRow]
   ): Source[Long, NotUsed] = {
     if (rows.isEmpty) {
       Source.single(0L)
     } else if (pluginConfig.queueEnable) {
       Source
-        .single(rows)
+        .single((rows, highestRows))
         .via(
-          Flow[Seq[KeyedJournalRow]]
-            .mapAsync(1) { keyedRows =>
+          Flow[(Seq[KeyedJournalRow], Seq[KeyedJournalRow])]
+            .mapAsync(1) { case (keyedRows, keyedHighestRows) =>
               val promise = Promise[Long]()
               enqueue(
                 selectDeleteQueue(persistenceId),
-                HardDeleteRequest(promise, persistenceId, keyedRows, capability),
+                HardDeleteRequest(promise, persistenceId, keyedRows, keyedHighestRows, capability),
                 promise
               )
             }.withAttributes(logLevels)
         )
     } else {
       Source
-        .single(rows)
+        .single((rows, highestRows))
         .via(
-          Flow[Seq[KeyedJournalRow]]
-            .mapAsync(writeParallelism) { keyedRows =>
+          Flow[(Seq[KeyedJournalRow], Seq[KeyedJournalRow])]
+            .mapAsync(writeParallelism) { case (keyedRows, keyedHighestRows) =>
               val promise = Promise[Long]()
-              internalHardDeleteStream(HardDeleteRequest(promise, persistenceId, keyedRows, capability))
-                .flatMap(_ => promise.future)
+              internalHardDeleteStream(
+                HardDeleteRequest(promise, persistenceId, keyedRows, keyedHighestRows, capability)
+              ).flatMap(_ => promise.future)
             }
         )
     }
