@@ -56,6 +56,17 @@ final class OperationCaseListSpec extends AnyFreeSpec with Matchers {
     )
   }
 
+  "the private hard-delete slots include their own check-only case" in {
+    // Load the internal algebra from the compiled artifact. A missing root or leaf fails this test.
+    val name   = classOf[RenderedOperation].getPackage.getName + ".HardDeleteSlot"
+    val loader = classOf[TransactItem].getClassLoader
+    val root   = loader.loadClass(name)
+    val expected: Set[Class[_]] = Set("ConditionCheck", "PutTombstone", "EmptyLive", "DeleteCopy").map { leaf =>
+      loader.loadClass(name + "$" + leaf)
+    }
+    check(root, expected)
+  }
+
   "the RenderedOperation set has exactly the known cases" in {
     check(
       classOf[RenderedOperation],
@@ -77,7 +88,8 @@ final class OperationCaseListSpec extends AnyFreeSpec with Matchers {
       Set[Class[_]](
         classOf[RenderedTransactItem.Put],
         classOf[RenderedTransactItem.Delete],
-        classOf[RenderedTransactItem.Update]
+        classOf[RenderedTransactItem.Update],
+        classOf[RenderedTransactItem.ConditionCheck]
       )
     )
   }

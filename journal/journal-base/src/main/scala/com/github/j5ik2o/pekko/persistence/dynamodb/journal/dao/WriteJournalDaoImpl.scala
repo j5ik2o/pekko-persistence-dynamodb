@@ -171,7 +171,9 @@ final class WriteJournalDaoImpl(
 
   private final case class HardDeleteRequest(
       promise: Promise[Long],
-      keys: Seq[PersistenceIdWithSeqNr],
+      persistenceId: PersistenceId,
+      rows: Seq[KeyedJournalRow],
+      highestRows: Seq[KeyedJournalRow],
       capability: HardDeleteTombstone
   ) extends DeleteRequest
 
@@ -203,18 +205,28 @@ final class WriteJournalDaoImpl(
     if (!pluginConfig.softDeleted) {
       hardDeleteCapability match {
         case Some(capability) =>
-          // The rows to delete are read through the driver that the factory made, before any wrapper, together with
-          // the base table keys that the index returned for them (design 5.8 of PPD 2.0.0, stage 4b-1).
+          // The rows to delete are read through the driver that the factory made, before any wrapper, in one
+          // paginated traversal of the index, together with the base table keys that the index returned for
+          // them (design 5.8 of PPD 2.0.0, stage 4b-1; the lower-delete decision of PR #1077).
           return capability
-            .getJournalRowsWithKeys(persistenceId, toSequenceNr, deleted = false)
-            .flatMapConcat { keyedRows =>
-              if (keyedRows.isEmpty)
+            .getJournalRowsWithKeys(persistenceId, toSequenceNr)
+            .flatMapConcat { observed =>
+              // A body-carrying soft-deleted row is not part of a hard delete and does not make its number
+              // observed; an empty tombstone that an earlier hard delete left is a candidate, so that the
+              // delete converges on the one tombstone of the highest sequence number (design 5.8 of PPD 2.0.0,
+              // M11).
+              val rows = observed.filter(keyed => !keyed.deleted || !keyed.carriesBody)
+              if (rows.isEmpty)
                 Source.single(0L)
-              else
-                hardDeleteBy(
-                  capability,
-                  keyedRows.map(keyed => PersistenceIdWithSeqNr(persistenceId, keyed.row.sequenceNumber))
-                )
+              else {
+                // The key set of the chosen highest number is collected from the whole traversal, before
+                // the filter above: a body-carrying soft row of that number can hold the surviving copy of
+                // the event, so its key joins the keys that the strong read and the confirmation plan work
+                // on, while its number stays ineligible on its own (the indexed-soft decision of PR #1077).
+                val highest     = rows.map(_.sequenceNumber.value).max
+                val highestRows = observed.filter(_.sequenceNumber.value == highest)
+                hardDeleteBy(capability, persistenceId, rows, highestRows)
+              }
             }.withAttributes(logLevels)
         case None =>
       }
@@ -238,69 +250,65 @@ final class WriteJournalDaoImpl(
     }
   }
 
-  /** The hard delete capability of the driver that the factory made, when a hard delete may use it: no wrapper is
-    * configured (the DAO then holds the very driver that the factory made) and that driver implements
-    * `HardDeleteTombstone`. With a wrapper, or with a driver without the capability, a hard delete keeps the current
-    * path through the DAO's driver and `DynamoDBJournal` warns at startup (design 5.8 of PPD 2.0.0, M14).
-    */
   private def hardDeleteCapability: Option[HardDeleteTombstone] =
-    if (pluginConfig.journalRowDriverWrapperClassName.isDefined) {
-      None
-    } else {
-      pluginContext.journalRowWriteDriver match {
-        case capability: HardDeleteTombstone if journalRowDriver eq pluginContext.journalRowWriteDriver =>
-          Some(capability)
-        case _ => None
-      }
-    }
+    HardDeleteExecution.capability(
+      pluginConfig.journalRowDriverWrapperClassName.isDefined,
+      pluginContext.journalRowWriteDriver,
+      journalRowDriver
+    )
 
   /** Runs one hard delete request as its own stream, so a stopped queue stream does not stop a request that is already
-    * running. Stage 4b-1 does not write a tombstone yet: the request only deletes the remaining rows, in batches of the
-    * batch write limit, through the capability, whose delete is the current `JournalRowStore.delete` (design 5.8 of PPD
-    * 2.0.0, M13). Stage 4b-2 writes the tombstone first, inside this same request.
+    * running. The request first keeps the tombstone at the highest sequence number through the capability, and only
+    * then deletes the rows below it, number by number in ascending sequence order, each under every known key (design
+    * 5.8 of PPD 2.0.0, M11 and M13; the lower-delete decision of PR #1077).
     */
   private def internalHardDeleteStream(request: HardDeleteRequest): Future[Done] = {
-    // The request is materialized once, as its own stream (design 5.8 of PPD 2.0.0, M8 and L21): inside that one
-    // stream the keys are grouped by the batch write limit, the batches run one after another, and their counts are
-    // summed.
-    val s = Source(request.keys.toVector)
-      .grouped(pluginConfig.clientConfig.batchWriteItemLimit)
-      .flatMapConcat(batch => request.capability.deleteJournalRows(batch))
-      .fold(0L)(_ + _)
-    s.map(result => request.promise.success(result))
+    // The request is materialized once, as its own stream (design 5.8 of PPD 2.0.0, M8 and L21).
+    HardDeleteExecution
+      .stream(
+        request.capability,
+        request.persistenceId,
+        request.rows,
+        request.highestRows,
+        pluginConfig.clientConfig.clientVersion.toString
+      )
+      .map(result => request.promise.success(result))
       .recover { case t => request.promise.failure(t) }
       .runWith(Sink.ignore)
   }
 
   private def hardDeleteBy(
       capability: HardDeleteTombstone,
-      keys: Seq[PersistenceIdWithSeqNr]
+      persistenceId: PersistenceId,
+      rows: Seq[KeyedJournalRow],
+      highestRows: Seq[KeyedJournalRow]
   ): Source[Long, NotUsed] = {
-    if (keys.isEmpty) {
+    if (rows.isEmpty) {
       Source.single(0L)
     } else if (pluginConfig.queueEnable) {
       Source
-        .single(keys)
+        .single((rows, highestRows))
         .via(
-          Flow[Seq[PersistenceIdWithSeqNr]]
-            .mapAsync(1) { messages =>
+          Flow[(Seq[KeyedJournalRow], Seq[KeyedJournalRow])]
+            .mapAsync(1) { case (keyedRows, keyedHighestRows) =>
               val promise = Promise[Long]()
               enqueue(
-                selectDeleteQueue(messages.head.persistenceId),
-                HardDeleteRequest(promise, messages, capability),
+                selectDeleteQueue(persistenceId),
+                HardDeleteRequest(promise, persistenceId, keyedRows, keyedHighestRows, capability),
                 promise
               )
             }.withAttributes(logLevels)
         )
     } else {
       Source
-        .single(keys)
+        .single((rows, highestRows))
         .via(
-          Flow[Seq[PersistenceIdWithSeqNr]]
-            .mapAsync(writeParallelism) { messages =>
+          Flow[(Seq[KeyedJournalRow], Seq[KeyedJournalRow])]
+            .mapAsync(writeParallelism) { case (keyedRows, keyedHighestRows) =>
               val promise = Promise[Long]()
-              internalHardDeleteStream(HardDeleteRequest(promise, messages, capability))
-                .flatMap(_ => promise.future)
+              internalHardDeleteStream(
+                HardDeleteRequest(promise, persistenceId, keyedRows, keyedHighestRows, capability)
+              ).flatMap(_ => promise.future)
             }
         )
     }

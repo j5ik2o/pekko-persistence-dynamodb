@@ -41,6 +41,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ ConfigHelper, Docker
 import com.typesafe.config.{ Config, ConfigFactory }
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
+import software.amazon.awssdk.services.dynamodb.{ model => sdk }
 
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.immutable
@@ -49,6 +50,11 @@ import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
 object PersistenceIdKeySpec extends DockerAssignedPort {
+
+  // Exercise the product DAX driver factory with an observable Local transport.
+  final class LocalDaxClient(ctx: com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext)
+      extends com.github.j5ik2o.pekko.persistence.dynamodb.utils.V2SyncClientFactory.Default(ctx)
+      with com.github.j5ik2o.pekko.persistence.dynamodb.utils.V2DaxSyncClientFactory
 
   final case class PersistAll(payloads: immutable.Seq[String])
   final case class DeleteTo(sequenceNr: Long)
@@ -118,8 +124,10 @@ object PersistenceIdKeySpec extends DockerAssignedPort {
       defaults: Boolean = false,
       explicit130Names: Boolean = false,
       legacyKeys: Boolean = true,
+      dax: Boolean = false,
       legacySnapshotResolvers: Boolean = false,
-      queueEnabled: Boolean = true
+      queueEnabled: Boolean = true,
+      async: Boolean = false
   )
 }
 
@@ -218,8 +226,13 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
                       RequestCounter
                     ].getName}"]
          |""".stripMargin
+    val daxConfig = if (mode.dax) s"""
+      |j5ik2o.dynamo-db-journal.dynamo-db-client.client-version = v2-dax
+      |j5ik2o.dynamo-db-journal.v2-dax-sync-client-factory-class-name = "${classOf[LocalDaxClient].getName}"
+      |""".stripMargin else ""
     ConfigFactory
       .parseString(
+        daxConfig +
         separator + resolvers + legacyKeys + legacySnapshotResolvers + counter +
         s"\nj5ik2o.dynamo-db-journal.queue-enable = ${mode.queueEnabled}"
       )
@@ -231,7 +244,7 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
           dynamoDBHost = "localhost",
           dynamoDBPort = dynamoDBPort,
           clientVersion = clientVersion,
-          clientType = ClientType.Sync.toString,
+          clientType = if (mode.async) ClientType.Async.toString else ClientType.Sync.toString,
           softDelete = mode.softDelete,
           headEnabled = mode.headEnabled
         )
@@ -404,29 +417,33 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
 
   // --- the tables --------------------------------------------------------------------------------------------------
 
-  private def storedRows(table: String, persistenceId: String): Vector[StoredRow] =
-    dynamoDBClient
-      .scan(
-        new ScanRequest()
-          .withTableName(table)
-          .withConsistentRead(true)
-          .withFilterExpression("#pid = :pid")
-          .withExpressionAttributeNames(Map("#pid" -> "persistence-id").asJava)
-          .withExpressionAttributeValues(Map(":pid" -> new AttributeValue().withS(persistenceId)).asJava)
+  private def storedRows(table: String, persistenceId: String, pageLimit: Option[Int] = None): Vector[StoredRow] = {
+    val request = new ScanRequest()
+      .withTableName(table)
+      .withConsistentRead(true)
+      .withFilterExpression("#pid = :pid")
+      .withExpressionAttributeNames(Map("#pid" -> "persistence-id").asJava)
+      .withExpressionAttributeValues(Map(":pid" -> new AttributeValue().withS(persistenceId)).asJava)
+    pageLimit.foreach(limit => request.setLimit(limit))
+    val items = Vector.newBuilder[java.util.Map[String, AttributeValue]]
+    var page  = dynamoDBClient.scan(request)
+    items ++= page.getItems.asScala
+    while (Option(page.getLastEvaluatedKey).exists(!_.isEmpty)) {
+      page = dynamoDBClient.scan(request.withExclusiveStartKey(page.getLastEvaluatedKey))
+      items ++= page.getItems.asScala
+    }
+    items.result()
+  }
+    .map(_.asScala)
+    .map(item =>
+      StoredRow(
+        item("pkey").getS,
+        item("skey").getS,
+        item("sequence-nr").getN.toLong,
+        item.get("deleted").map(_.getBOOL.booleanValue())
       )
-      .getItems
-      .asScala
-      .toVector
-      .map(_.asScala)
-      .map(item =>
-        StoredRow(
-          item("pkey").getS,
-          item("skey").getS,
-          item("sequence-nr").getN.toLong,
-          item.get("deleted").map(_.getBOOL.booleanValue())
-        )
-      )
-      .sortBy(row => (row.sequenceNr, row.skey))
+    )
+    .sortBy(row => (row.sequenceNr, row.skey))
 
   /** Moves the row under `from` to `to`, as a release before 1.3.0 did when it overwrote the row of another id that
     * shared the key.
@@ -442,6 +459,39 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
     dynamoDBClient.deleteItem(new DeleteItemRequest().withTableName(table).withKey(key(from)))
     ()
   }
+
+  private type PhysicalKey = (String, String)
+  private def keyMap(k: PhysicalKey) =
+    Map("pkey" -> new AttributeValue().withS(k._1), "skey" -> new AttributeValue().withS(k._2)).asJava
+
+  private def awaitIndexedKeys(mode: Mode, id: String, expected: Set[PhysicalKey]): Unit = {
+    val table = new com.amazonaws.services.dynamodbv2.document.DynamoDB(dynamoDBClient).getTable(journalTableName)
+    val index = table.getIndex(context(mode)._1.pluginConfig.getJournalRowsIndexName)
+    val query = new com.amazonaws.services.dynamodbv2.document.spec.QuerySpec()
+      .withHashKey("persistence-id", id).withProjectionExpression("pkey, skey")
+    TestProbe()(system(mode)).awaitAssert(
+      {
+        val keys =
+          index.query(query).iterator().asScala.map(item => item.getString("pkey") -> item.getString("skey")).toSet
+        keys shouldBe expected
+      },
+      timeout,
+      100.millis
+    )
+  }
+
+  private def readJournalItem(k: PhysicalKey) =
+    Option(
+      dynamoDBClient
+        .getItem(
+          new GetItemRequest()
+            .withTableName(journalTableName)
+            .withKey(keyMap(k)).withConsistentRead(true)
+        ).getItem
+    )
+
+  private def physicalKey(k: java.util.Map[String, sdk.AttributeValue]): PhysicalKey =
+    k.get("pkey").s() -> k.get("skey").s()
 
   private def headSequenceNr(persistenceId: String): Option[Long] =
     Option(
@@ -626,6 +676,331 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       (1L to 3L).map(journalKey(before, id, _)) ++ (4L to 5L).map(journalKey(fixed, id, _))
     }
 
+    Seq(true, false).foreach { queued =>
+      s"keep the highest tombstone when a lower delete fails and finish on retry (queue-enable = $queued)" in {
+        val mode = fixedHard.copy(queueEnabled = queued, legacyKeys = false)
+        val id   = changedId("Retry")
+        persistOk(mode, id, "one", "two", "three", "four")
+        val keys             = (1L to 4L).map(journalKey(mode, id, _)).toVector
+        val original         = readJournalItem(keys(1)).get
+        val sent             = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
+        val highestConfirmed = new java.util.concurrent.atomic.AtomicBoolean()
+        val firstCommitted   = new java.util.concurrent.atomic.AtomicBoolean()
+        val result = RequestCounter.withRequestHook { case d: sdk.DeleteItemRequest =>
+          val k = physicalKey(d.key())
+          sent.add(k)
+          if (k == keys.head)
+            highestConfirmed.set(
+              readJournalItem(keys.last)
+                .exists(row => row.get("deleted").getBOOL && row.get("message").getB.remaining() == 0)
+            )
+          if (k == keys(1)) {
+            firstCommitted.set(readJournalItem(keys.head).isEmpty)
+            // The first lower delete must already have committed. Make this
+            // condition fail with a state the strongly consistent read cannot classify.
+            val malformed = new java.util.HashMap[String, AttributeValue](original)
+            malformed.remove("message")
+            dynamoDBClient.putItem(journalTableName, malformed)
+          }
+        } {
+          tryCommand(mode, id, DeleteTo(4))
+        }
+        result.isLeft shouldBe true
+        sent.asScala.toVector shouldBe keys.take(2)
+        highestConfirmed.get() shouldBe true
+        firstCommitted.get() shouldBe true
+        readJournalItem(keys.head) shouldBe None
+        val high = readJournalItem(keys.last).get
+        high.get("deleted").getBOOL shouldBe true
+        high.get("message").getB.remaining() shouldBe 0
+        readJournalItem(keys(1)).get.containsKey("message") shouldBe false
+        readJournalItem(keys(2)) should be(defined)
+        dynamoDBClient.putItem(journalTableName, original)
+        // The retry must use this newly indexed, non-resolver key.
+        val moved = keys(2)._1 + "-moved" -> keys(2)._2
+        moveRow(journalTableName, keys(2), moved)
+        sent.clear()
+        RequestCounter.withRequestHook { case d: sdk.DeleteItemRequest => sent.add(physicalKey(d.key())); () } {
+          command(mode, id, DeleteTo(4))
+        }
+        sent.asScala.toVector shouldBe Vector(keys(1), moved)
+        readJournalItem(keys.last) shouldBe Some(high)
+        events(recover(mode, id)) shouldBe empty
+        storedRows(journalTableName, id).map(r => r.sequenceNr -> r.deleted) shouldBe Vector(4L -> Some(true))
+      }
+    }
+
+    for {
+      async <- Seq(false, true)
+      race <- Seq("none", "keeper disappears", "missing reasons", "unknown reason")
+    } {
+      s"check the retained soft row atomically through the DAO (async = $async, $race)" in {
+        val mode = fixedHard.copy(async = async)
+        val id   = changedId("KeeperChanged")
+        persistOk(mode, id, "one", "two")
+        val current = journalKey(mode, id, 2)
+        val legacy  = journalKey(before, id, 2)
+        val lower   = journalKey(mode, id, 1)
+        val lowRow  = readJournalItem(lower).get
+        val keeper  = readJournalItem(current).get
+        val copy    = new java.util.HashMap[String, AttributeValue](keeper)
+        copy.putAll(keyMap(legacy))
+        dynamoDBClient.putItem(journalTableName, copy)
+        keeper.put("deleted", new AttributeValue().withBOOL(true))
+        dynamoDBClient.putItem(journalTableName, keeper)
+        val transactions = new java.util.concurrent.ConcurrentLinkedQueue[sdk.TransactWriteItemsRequest]()
+        val lowerDeletes = new AtomicInteger()
+        val (result, cost) = RequestCounter.during {
+          RequestCounter.withRequestHook {
+            case tx: sdk.TransactWriteItemsRequest =>
+              transactions.add(tx)
+              race match {
+                case "keeper disappears" => dynamoDBClient.deleteItem(journalTableName, keyMap(current))
+                case "missing reasons"   => throw sdk.TransactionCanceledException.builder().build()
+                case "unknown reason" =>
+                  throw sdk.TransactionCanceledException
+                    .builder().cancellationReasons(
+                      sdk.CancellationReason.builder().code("ConditionalCheckFailed").build(),
+                      sdk.CancellationReason.builder().code("Unrecognized").build()
+                    ).build()
+                case _ => ()
+              }
+              ()
+            case _: sdk.GetItemRequest if !transactions.isEmpty && race == "keeper disappears" =>
+              throw new IllegalStateException("cannot classify the changed keeper")
+            case d: sdk.DeleteItemRequest if physicalKey(d.key()) == lower => lowerDeletes.incrementAndGet(); ()
+          } {
+            tryCommand(mode, id, DeleteTo(2))
+          }
+        }
+        transactions.size() shouldBe 1
+        val items = transactions.element().transactItems().asScala
+        items.size shouldBe 2
+        items.flatMap(i => Option(i.conditionCheck()).map(c => physicalKey(c.key()))) shouldBe Seq(current)
+        items.flatMap(i => Option(i.delete()).map(d => physicalKey(d.key()))) shouldBe Seq(legacy)
+        if (race == "none") {
+          result shouldBe Right(())
+          readJournalItem(current) shouldBe Some(keeper)
+          readJournalItem(legacy) shouldBe None
+          lowerDeletes.get() shouldBe 1
+          readJournalItem(lower) shouldBe None
+        } else {
+          result.isLeft shouldBe true
+          cost.filter { case (op, _) =>
+            Set("DeleteItem", "UpdateItem", "PutItem", "BatchWriteItem", "TransactWriteItems")(op)
+          } shouldBe
+          Map("TransactWriteItems" -> 1L)
+          readJournalItem(current) shouldBe (if (race == "keeper disappears") None else Some(keeper))
+          readJournalItem(legacy) shouldBe Some(copy)
+          lowerDeletes.get() shouldBe 0
+          readJournalItem(lower) shouldBe Some(lowRow)
+        }
+        recover(mode, id).lastSequenceNr shouldBe 2L
+      }
+    }
+
+    for {
+      async <- Seq(false, true)
+      missing <- Seq(false, true)
+    } {
+      s"guard an unindexed legacy key at the highest write (async = $async, fallback Put = $missing)" in {
+        import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
+        val mode = fixedHard.copy(async = async)
+        val id   = changedId("Window")
+        persistOk(mode, id, "keep")
+        val current  = journalKey(mode, id, 1)
+        val legacy   = journalKey(before, id, 1)
+        val live     = readJournalItem(current).get
+        val retained = new java.util.HashMap[String, AttributeValue](live)
+        retained.putAll(keyMap(legacy))
+        retained.put("deleted", new AttributeValue().withBOOL(true))
+        if (missing) dynamoDBClient.deleteItem(journalTableName, keyMap(current))
+        val cap      = context(mode)._1.journalRowWriteDriver.asInstanceOf[dao.HardDeleteTombstone]
+        val attempts = new AtomicInteger()
+        val candidate = RowKey(
+          TableName(journalTableName),
+          AttributeMap.of(
+            AttributeName("pkey") -> DdbValue.Str(current._1),
+            AttributeName("skey") -> DdbValue.Str(current._2)
+          )
+        )
+        RequestCounter.withRequestHook {
+          case tx: sdk.TransactWriteItemsRequest if attempts.getAndIncrement() == 0 =>
+            val items = tx.transactItems().asScala
+            items.flatMap(i => Option(i.conditionCheck()).map(c => physicalKey(c.key()))) shouldBe Seq(legacy)
+            if (missing) items.flatMap(i => Option(i.put()).map(p => physicalKey(p.item()))) shouldBe Seq(current)
+            else items.flatMap(i => Option(i.update()).map(u => physicalKey(u.key()))) shouldBe Seq(current)
+            dynamoDBClient.putItem(journalTableName, retained)
+            ()
+        } {
+          Await.result(
+            cap
+              .writeTombstone(PersistenceId(id), SequenceNumber(1), Seq(candidate))
+              .runWith(Sink.ignore)(org.apache.pekko.stream.SystemMaterializer(system(mode)).materializer),
+            timeout
+          )
+        }
+        attempts.get() should be >= 1
+        readJournalItem(current) shouldBe None
+        readJournalItem(legacy) shouldBe Some(retained)
+      }
+    }
+
+    for (boundary <- Seq("action count", "aggregate bytes", "v2-dax")) {
+      s"reject an oversized known key set or unavailable capability before sending a journal mutation ($boundary)" in {
+        val mode = fixedHard.copy(dax = boundary == "v2-dax")
+        val id   = s"Preflight-${boundary.replace(' ', '-')}-v2"
+        persistOk(mode, id, "lower", "highest")
+        withActor(mode, id) { (actor, probe, _) =>
+          val cur    = journalKey(mode, id, 2)
+          val legacy = journalKey(before, id, 2)
+          val live   = readJournalItem(cur).get
+          val count = boundary match {
+            case "action count"    => 100
+            case "aggregate bytes" => 11
+            case _                 => 1
+          }
+          val copies = (1 to count).map { n =>
+            val k    = if (mode.dax) legacy else (cur._1 + s"-copy-$n", cur._2)
+            val copy = new java.util.HashMap[String, AttributeValue](live)
+            copy.putAll(keyMap(k))
+            if (boundary == "aggregate bytes")
+              copy.put("padding", new AttributeValue().withB(java.nio.ByteBuffer.allocate(390 * 1024)))
+            dynamoDBClient.putItem(journalTableName, copy)
+            k
+          }
+          val keys        = (copies ++ Vector(cur, legacy, journalKey(mode, id, 1))).distinct
+          val initialRows = if (boundary == "action count") Some(storedRows(journalTableName, id)) else None
+          val images      = keys.map(readJournalItem)
+          images.count(_.isDefined) shouldBe count + 2
+          awaitIndexedKeys(mode, id, (copies ++ Seq(cur, journalKey(mode, id, 1))).toSet)
+          val (result, sent) = RequestCounter.during {
+            actor ! DeleteTo(2)
+            probe.expectMsgAnyClassOf(timeout, classOf[Completed], classOf[Failed])
+          }
+          val changed = keys.zip(images).count { case (key, before) => readJournalItem(key) != before }
+          withClue(s"delete=$result, requests=$sent, changed=$changed: ") {
+            val cause = result match {
+              case Failed(error) => error
+              case other         => fail(s"expected DeleteMessagesFailure, got $other")
+            }
+            val reason = cause.getMessage.toLowerCase(java.util.Locale.ROOT)
+            boundary match {
+              case "action count"    => reason should include("100")
+              case "aggregate bytes" => reason should include("size")
+              case _                 => reason should include("v2-dax")
+            }
+            sent.getOrElse("Query", 0L) should be > 0L
+            sent.keySet.intersect(
+              Set("TransactWriteItems", "UpdateItem", "PutItem", "DeleteItem", "BatchWriteItem")
+            ) shouldBe empty
+            changed shouldBe 0
+            initialRows.foreach(rows => storedRows(journalTableName, id) shouldBe rows)
+          }
+        }
+      }
+    }
+
+    "preserve the soft-deleted message bytes if a lower indexed candidate changed before DeleteItem" in {
+      val id = changedId("StaleLower")
+      persistOk(fixedHard, id, "preserve this event", "highest")
+      val (partition, sort) = journalKey(fixedHard, id, 1)
+      val key = Map("pkey" -> new AttributeValue().withS(partition), "skey" -> new AttributeValue().withS(sort)).asJava
+      def readItem = Option(
+        dynamoDBClient
+          .getItem(
+            new GetItemRequest()
+              .withTableName(journalTableName).withKey(key)
+              .withConsistentRead(true)
+          ).getItem
+      )
+      val initial = readItem.get
+      val bytes   = initial.get("message").getB.asReadOnlyBuffer()
+      val changed = new AtomicInteger()
+      RequestCounter.withRequestHook {
+        case req: software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest
+            if req.key().get("pkey").s() == partition && req.key().get("skey").s() == sort && changed
+              .incrementAndGet() == 1 =>
+          initial.put("deleted", new AttributeValue().withBOOL(true))
+          dynamoDBClient.putItem(new PutItemRequest().withTableName(journalTableName).withItem(initial))
+          ()
+      } {
+        tryCommand(fixedHard, id, DeleteTo(2))
+      } shouldBe Right(())
+      changed.get() should be >= 1
+      readItem.map(_.get("message").getB) shouldBe Some(bytes)
+      readItem shouldBe Some(initial)
+    }
+
+    "leave only empty tombstones after two overlapping deletes and converge on the next delete" in {
+      val id   = changedId("Overlap")
+      val mode = fixedHard.copy(queueEnabled = false)
+      persistOk(mode, id, "one", "two", "three")
+      val (partition, sort) = journalKey(mode, id, 2)
+      val reached           = scala.concurrent.Promise[Unit]()
+      val resume            = scala.concurrent.Promise[Unit]()
+      val first = RequestCounter.withRequestHook {
+        case tx: sdk.TransactWriteItemsRequest
+            if tx
+              .transactItems().asScala.exists(i =>
+                Option(i.update()).exists(u => physicalKey(u.key()) == (partition -> sort))
+              ) && reached.trySuccess(()) =>
+          Await.result(resume.future, 20.seconds)
+        case u: software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest
+            if u.key().get("pkey").s() == partition && u.key().get("skey").s() == sort && reached.trySuccess(()) =>
+          Await.result(resume.future, 20.seconds)
+      } {
+        val inFlight = scala.concurrent.Future(tryCommand(mode, id, DeleteTo(2)))(system(mode).dispatcher)
+        try {
+          // A completed first delete also releases the wait on a version that never issues the tombstone Update.
+          Await.result(
+            scala.concurrent.Future.firstCompletedOf(
+              Seq(reached.future, inFlight.map(_ => ())(system(mode).dispatcher))
+            )(system(mode).dispatcher),
+            timeout
+          )
+          reached.isCompleted shouldBe true
+          command(fixedHard, id, DeleteTo(3))
+        } finally resume.trySuccess(())
+        Await.result(inFlight, timeout)
+      }
+      first shouldBe Right(())
+      val rows = storedRows(journalTableName, id)
+      rows.map(_.sequenceNr) should contain(3L)
+      rows.size should be <= 2
+      rows.foreach { r =>
+        r.deleted shouldBe Some(true)
+        val key = Map("pkey" -> new AttributeValue().withS(r.pkey), "skey" -> new AttributeValue().withS(r.skey)).asJava
+        val item = dynamoDBClient
+          .getItem(new GetItemRequest().withTableName(journalTableName).withKey(key).withConsistentRead(true)).getItem
+        item.get("message").getB.remaining() shouldBe 0
+      }
+      command(mode, id, DeleteTo(3))
+      storedRows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(3L)
+    }
+
+    "keep the highest legacy row as an empty tombstone across recovery and a second delete" in {
+      val id = changedId("Tombstone")
+      persistOk(before, id, "e1", "e2", "e3")
+      command(fixed, id, DeleteTo(1))
+      command(fixedHard, id, DeleteTo(Long.MaxValue))
+      val after = recover(fixedHard, id)
+      events(after) shouldBe empty
+      after.lastSequenceNr shouldBe 3L
+      val rows = storedRows(journalTableName, id)
+      rows.map(r => (r.pkey, r.skey)) shouldBe Vector(1L, 3L).map(journalKey(before, id, _))
+      rows.map(_.deleted) shouldBe Vector(Some(true), Some(true))
+      readJournalItem(journalKey(before, id, 3)).get.get("message").getB.remaining() shouldBe 0
+      persistOk(fixedHard, id, "e4") shouldBe 4L
+      command(fixedHard, id, DeleteTo(Long.MaxValue))
+      storedRows(journalTableName, id).map(r => r.sequenceNr -> r.deleted) shouldBe Vector(
+        1L -> Some(true),
+        4L -> Some(true)
+      )
+      readJournalItem(journalKey(fixedHard, id, 4)).get.get("message").getB.remaining() shouldBe 0
+      recover(fixedHard, id).lastSequenceNr shouldBe 4L
+    }
+
     "be removed by a hard delete" in {
       val id = changedId("Hard")
       persistOk(before, id, "e1", "e2", "e3")
@@ -634,7 +1009,10 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       val recovered = recover(fixedHard, id)
       events(recovered) shouldBe Vector(4L -> "e4")
       recovered.lastSequenceNr shouldBe 4L
-      storedRows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(4L)
+      storedRows(journalTableName, id).map(r => r.sequenceNr -> r.deleted) shouldBe Vector(
+        3L -> Some(true),
+        4L -> Some(false)
+      )
     }
 
     Seq(true, false).foreach { queueEnabled =>
@@ -711,7 +1089,10 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       val recovered = recover(fixedHeadHard, id)
       events(recovered) shouldBe Vector(4L -> "e4")
       recovered.lastSequenceNr shouldBe 4L
-      storedRows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(4L)
+      storedRows(journalTableName, id).map(r => r.sequenceNr -> r.deleted) shouldBe Vector(
+        3L -> Some(true),
+        4L -> Some(false)
+      )
     }
 
     "keep the rows of another id that overwrote the shared key before 1.3.0" in {
@@ -766,6 +1147,7 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       recovered.lastSequenceNr shouldBe 4L
       storedRows(journalTableName, id).map(r => r.sequenceNr -> r.deleted) shouldBe Vector(
         1L -> Some(true),
+        2L -> Some(true),
         3L -> Some(false),
         4L -> Some(false)
       )
@@ -804,12 +1186,12 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       journalKey(pipe, id, 1)._1 should startWith("#h1#")
     }
 
-    "be left alone by deletes and updates when legacy-keys-enabled is false" in {
+    "use the indexed legacy key for hard delete even when legacy-keys-enabled is false" in {
       val id = changedId("NoLegacy")
       persistOk(before, id, "e1", "e2")
       tryUpdateEvent(noLegacy, id, 1, "e1-updated").isLeft shouldBe true
       command(noLegacy.copy(softDelete = false), id, DeleteTo(1))
-      events(recover(noLegacy, id)) shouldBe Vector(1L -> "e1", 2L -> "e2")
+      events(recover(noLegacy, id)) shouldBe Vector(2L -> "e2")
       storedRows(journalTableName, id).map(r => (r.pkey, r.skey)) shouldBe Seq(1L, 2L).map(journalKey(before, id, _))
     }
   }
@@ -962,7 +1344,7 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
 
   "rows in the format of issue #831 (the sort key is the sequence number)" should {
 
-    "behave as they did in 1.3.0: replayed and loaded, and left by deletes until they are migrated" in {
+    "delete indexed journal rows while snapshots still need migration" in {
 
       /** Writes three events and two snapshots, moves event 1 and snapshot 2 to the #831 keys, and deletes. */
       def scenario(
@@ -979,6 +1361,9 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
         command(mode, id, DeleteSnapshotAt(3))
         recover(mode, id).snapshot shouldBe Some(2L -> "s2")
         command(mode.copy(softDelete = false), id, DeleteTo(2))
+        val tomb = readJournalItem(journalKey(mode, id, 2)).get
+        tomb.get("deleted").getBOOL shouldBe true
+        tomb.get("message").getB.remaining() shouldBe 0
         command(mode, id, DeleteSnapshotsTo(3))
         val recovered = recover(mode, id)
         (
@@ -988,12 +1373,11 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
           storedRows(snapshotTableName, id).map(r => r.sequenceNr -> (r.skey == r.sequenceNr.toString))
         )
       }
-      // The outcome of the same scenario with 1.3.0 (main ecec433f): the #831 rows stay until they are migrated.
       scenario(fixed, uniquePrefix("Format831")) shouldBe (
         (
           Vector(3L -> "e3"),
           Some(2L   -> "s2"),
-          Seq(1L    -> true, 3L -> false),
+          Seq(2L    -> false, 3L -> false),
           Seq(2L    -> true)
         )
       )
@@ -1020,9 +1404,12 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       recovered.snapshot shouldBe Some(4L -> "s4")
       recovered.lastSequenceNr shouldBe 4L
       command(fixedHard, id, DeleteTo(3))
+      val tomb = readJournalItem(journalKey(fixed, id, 3)).get
+      tomb.get("deleted").getBOOL shouldBe true
+      tomb.get("message").getB.remaining() shouldBe 0
       persistOk(fixed, id, "e5")
       events(recover(fixed, id)) shouldBe Vector(5L -> "e5")
-      storedRows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(4L, 5L)
+      storedRows(journalTableName, id, Some(1)).map(_.sequenceNr) shouldBe Vector(3L, 4L, 5L)
     }
   }
 
@@ -1071,19 +1458,76 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       }
     }
 
+    def verifyHighest(
+        writer: Mode,
+        id: String,
+        count: Int,
+        trace: Vector[software.amazon.awssdk.core.SdkRequest],
+        hardDeleteCost: Map[String, Long]
+    ): Unit = {
+      val occupied = journalKey(writer, id, 2)
+      val keys     = if (count == 1) Set(occupied) else Set(journalKey(fixed, id, 2), journalKey(before, id, 2))
+      keys.size shouldBe count
+      val (reads, writes) = trace.span {
+        case _: sdk.GetItemRequest | _: sdk.QueryRequest => true
+        case _                                           => false
+      }
+      val strong = reads
+        .collect {
+          case r: sdk.GetItemRequest if r.tableName() == journalTableName && r.consistentRead() =>
+            physicalKey(r.key())
+        }.filter(keys)
+      strong.size shouldBe count
+      strong.toSet shouldBe keys
+      if (count == 1) {
+        writes.head shouldBe a[sdk.UpdateItemRequest]
+        val update = writes.head.asInstanceOf[sdk.UpdateItemRequest]
+        update.tableName() shouldBe journalTableName
+        physicalKey(update.key()) shouldBe occupied
+        update.conditionExpression() should not be empty
+        hardDeleteCost.get("UpdateItem") shouldBe Some(1L)
+        hardDeleteCost.get("TransactWriteItems") shouldBe None
+      } else {
+        writes.head shouldBe a[sdk.TransactWriteItemsRequest]
+        val tx    = writes.head.asInstanceOf[sdk.TransactWriteItemsRequest]
+        val items = tx.transactItems().asScala
+        items.size shouldBe 2
+        val updates = items.flatMap(i => Option(i.update()))
+        updates.map(u => (u.tableName(), physicalKey(u.key()))) shouldBe Seq(journalTableName -> occupied)
+        updates.head.conditionExpression() should not be empty
+        val checks = items.flatMap(i => Option(i.conditionCheck()))
+        checks.map(c => (c.tableName(), physicalKey(c.key()))) shouldBe Seq(journalTableName -> (keys - occupied).head)
+        checks.head.conditionExpression() should include("attribute_not_exists")
+      }
+      // Row 1 was soft-deleted above and its body must survive. A live lower row is exercised below.
+      writes.tail shouldBe empty
+      info(s"hard delete with $count known keys: $hardDeleteCost")
+      val confirmation = if (count == 1) "UpdateItem" else "TransactWriteItems"
+      val queries      = hardDeleteCost.getOrElse("Query", 0L)
+      queries should be > 0L
+      queries should be <= 4L
+      (hardDeleteCost - "Query") shouldBe Map("GetItem" -> count.toLong, confirmation -> 1L)
+    }
+
     /** The requests of each operation on `id`: three events, one update, a soft delete of one event, a hard delete of
       * one more, and a snapshot saved, loaded, and deleted. `writer` writes the events and the snapshot first, so the
       * rows are under its keys; `mode` runs the operations.
       */
-    def cost(writer: Mode, mode: Mode, id: String): Cost = {
+    def cost(writer: Mode, mode: Mode, id: String, knownHighestKeys: Option[Int] = None): Cost = {
       val (_, persistCost) = RequestCounter.during(persistOk(writer, id, "e1", "e2", "e3"))
       command(writer, id, Snap("s3"))
       val (_, updateCost)     = RequestCounter.during(updateEvent(mode, id, 3, "e3-updated"))
       val (_, softDeleteCost) = RequestCounter.during(command(mode, id, DeleteTo(1)))
-      val (_, hardDeleteCost) = RequestCounter.during(command(mode.copy(softDelete = false), id, DeleteTo(2)))
-      val (_, loadCost)       = RequestCounter.during(recover(mode, id).snapshot shouldBe Some(3L -> "s3"))
-      val (_, saveCost)       = RequestCounter.during(command(mode, id, Snap("s3-again")))
-      val (_, deleteCost)     = RequestCounter.during(command(mode, id, DeleteSnapshotsTo(3)))
+      val requests            = new java.util.concurrent.ConcurrentLinkedQueue[software.amazon.awssdk.core.SdkRequest]()
+      val (_, hardDeleteCost) = RequestCounter.during {
+        RequestCounter.withRequestHook { case r => requests.add(r); () } {
+          command(mode.copy(softDelete = false), id, DeleteTo(2))
+        }
+      }
+      knownHighestKeys.foreach(count => verifyHighest(writer, id, count, requests.asScala.toVector, hardDeleteCost))
+      val (_, loadCost)   = RequestCounter.during(recover(mode, id).snapshot shouldBe Some(3L -> "s3"))
+      val (_, saveCost)   = RequestCounter.during(command(mode, id, Snap("s3-again")))
+      val (_, deleteCost) = RequestCounter.during(command(mode, id, DeleteSnapshotsTo(3)))
       events(recover(mode, id)) shouldBe Vector(3L -> "e3-updated")
       storedRows(snapshotTableName, id) shouldBe empty
       Cost(persistCost, updateCost, softDeleteCost, hardDeleteCost, saveCost, loadCost, deleteCost)
@@ -1097,33 +1541,67 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
     }
 
     "grow only by the conditional requests on the old key for an id whose key changes" in {
-      val base     = cost(before, before, changedId("CostBase"))
-      val newRows  = cost(fixed, fixed, changedId("CostNew"))
-      val oldRows  = cost(before, fixed, changedId("CostOld"))
-      val noLegacy = cost(this.noLegacy, this.noLegacy, changedId("CostOff"))
+      val newRows  = cost(fixed, fixed, changedId("CostNew"), Some(2))
+      val base     = cost(before, before, changedId("CostBase"), Some(1))
+      val oldRows  = cost(before, fixed, changedId("CostOld"), Some(2))
+      val noLegacy = cost(this.noLegacy, this.noLegacy, changedId("CostOff"), Some(1))
       info(s"changed id, rows under the new key: ${newRows.extraOver(base)}")
       info(s"changed id, rows under the 1.3.0 key: ${oldRows.extraOver(base)}")
       info(s"changed id, legacy-keys-enabled = false: ${noLegacy.extraOver(base)}")
-      newRows.extraOver(base) shouldBe Map(
+      for (twoKeys <- Seq(newRows, oldRows)) {
+        twoKeys.extraOver(base)("hardDelete") shouldBe Map(
+          "TransactWriteItems" -> 1L,
+          "GetItem"            -> 1L,
+          "UpdateItem"         -> -1L
+        )
+      }
+      (newRows.extraOver(base) - "hardDelete") shouldBe Map(
         "persist" -> Map.empty,
         "update"  -> Map.empty,
         // marked deleted in place under both keys: two UpdateItem instead of the PutItem of 1.3.0
         "softDelete"     -> Map("UpdateItem" -> 2L, "PutItem" -> -1L),
-        "hardDelete"     -> Map("DeleteItem" -> 1L),
         "snapshotSave"   -> Map("DeleteItem" -> 1L),
         "snapshotLoad"   -> Map.empty,
         "snapshotDelete" -> Map.empty
       )
-      oldRows.extraOver(base) shouldBe Map(
+      (oldRows.extraOver(base) - "hardDelete") shouldBe Map(
         "persist"        -> Map.empty,
         "update"         -> Map("UpdateItem" -> 1L, "GetItem" -> 2L),
         "softDelete"     -> Map("UpdateItem" -> 2L, "PutItem" -> -1L),
-        "hardDelete"     -> Map("DeleteItem" -> 1L),
         "snapshotSave"   -> Map("DeleteItem" -> 1L),
         "snapshotLoad"   -> Map.empty,
         "snapshotDelete" -> Map.empty
       )
       noLegacy.extraOver(base).values.foreach(_ shouldBe empty)
+
+      val id = changedId("CostLower")
+      persistOk(fixed, id, "lower", "highest")
+      val highest   = journalKey(fixed, id, 2)
+      val absent    = journalKey(before, id, 2)
+      val lower     = journalKey(fixed, id, 1)
+      val mutations = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      RequestCounter.withRequestHook {
+        case _: sdk.GetItemRequest | _: sdk.QueryRequest => ()
+        case tx: sdk.TransactWriteItemsRequest =>
+          val items = tx.transactItems().asScala
+          items.flatMap(i => Option(i.conditionCheck()).map(c => physicalKey(c.key()))) shouldBe Seq(absent)
+          items.flatMap(i => Option(i.update()).map(u => physicalKey(u.key()))) shouldBe Seq(highest)
+          items.size shouldBe 2
+          mutations.add("highest")
+          ()
+        case d: sdk.DeleteItemRequest =>
+          d.tableName() shouldBe journalTableName
+          physicalKey(d.key()) shouldBe lower
+          d.conditionExpression() should not be empty
+          readJournalItem(highest).get.get("deleted").getBOOL shouldBe true
+          mutations.add("lower")
+          ()
+        case other => fail(s"unexpected mutation ${other.getClass.getSimpleName}")
+      } {
+        command(fixedHard, id, DeleteTo(2))
+      }
+      mutations.asScala.toVector shouldBe Vector("highest", "lower")
+
     }
 
     "not grow with the default configuration or the 1.3.0 class names, which keep the 1.3.0 keys" in {

@@ -16,16 +16,27 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal.store
 
 import org.apache.pekko.NotUsed
-import org.apache.pekko.stream.scaladsl.{ RestartSource, Source }
+import org.apache.pekko.stream.scaladsl.{ Keep, RestartSource, Sink, Source }
+import org.apache.pekko.stream.stage.{ GraphStage, GraphStageLogic, OutHandler }
+import org.apache.pekko.stream.{ Attributes, KillSwitches, Outlet, SourceShape, UniqueKillSwitch }
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.Backoff
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.BackoffConfig
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.{
+  HardDeleteColumns,
+  HardDeleteExecutor,
+  HardDeletePlan
+}
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{
   JournalColumnsDefConfig,
   JournalHeadColumnsDefConfig,
   JournalHeadConfig
 }
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{ PersistenceIdWithSeqNr, StrongRowState }
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
+  KeyedJournalRow,
+  PersistenceIdWithSeqNr,
+  StrongRowState
+}
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head.{
   DuplicateJournalEventsException,
   DynamoDBItemSizeCalculator,
@@ -68,6 +79,12 @@ final class JournalRowStore(
     headConfig: Option[JournalHeadConfig]
 ) {
 
+  /** The dedicated one-attempt transport of the lower deletes of a hard delete, installed by the standard binding's
+    * drivers before the store is used. It stays empty for a binding whose journal client comes from a custom factory,
+    * whose automatic resends cannot be proven suppressed (the lower-delete decision of PR #1077).
+    */
+  private[dynamodb] var lowerDeleteAdapter: Option[DdbClientAdapter] = None
+
   private val UpdateAttempts: Int = 3
 
   // The columns are rebuilt from the schema; the write-token name is handed over through the source config, so the
@@ -90,6 +107,18 @@ final class JournalRowStore(
   )
 
   val rowCodec: JournalRowCodec = new JournalRowCodec(schema)
+
+  private val hardDeleteColumns: HardDeleteColumns = HardDeleteColumns(
+    schema.partitionKey,
+    schema.sortKey,
+    schema.persistenceId,
+    schema.sequenceNr,
+    schema.deleted,
+    schema.message,
+    schema.ordering,
+    schema.tags,
+    schema.writeToken
+  )
   val keyCodec: JournalKeyCodec = new JournalKeyCodec(schema)
 
   private val headTable: Option[HeadTable] = headConfig.filter(_.enabled).map { head =>
@@ -189,72 +218,593 @@ final class JournalRowStore(
       .fold(Vector.empty[(JournalRow, RowKey)])(_ :+ _)
       .map(_.sortBy(_._1.sequenceNumber.value))
 
-  /** Turns the row of `sequenceNumber` into a tombstone under the first of `keys` that holds the event (part (ii) of
-    * the `HardDeleteTombstone` capability, design 5.8 of PPD 2.0.0): the dedicated conditional UpdateItem empties the
-    * message and removes the tags and the write-token, without going through the write path. The keys are tried in
-    * order and the first success ends the updates; copies under the other keys are then deleted under the condition
-    * that they hold the same event (steps 1 and 2 of design 5.8, M11). Stage 4b-1 defines this operation but does not
-    * call it; stage 4b-2 calls it and adds the strongly read fallback Put of step 3 when every key refuses the update.
+  /** Reads every journal row up to `toSequenceNr` in one paginated traversal of the index, whatever its deleted state,
+    * together with the base table key the index returned for it. A hard delete classifies the rows itself: live rows
+    * and empty tombstones are its candidates, a body-carrying soft-deleted row is not (design 5.8 of PPD 2.0.0, and the
+    * lower-delete decision of PR #1077).
+    */
+  private[dynamodb] def readAllRowsWithKeys(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber
+  ): Source[Seq[KeyedJournalRow], NotUsed] =
+    queryPages(readQuery(persistenceId, None, toSequenceNr, None), None)
+      .map { item =>
+        val key = schema.tableSpec.keyOf(item) match {
+          case Right(rowKey) => rowKey
+          case Left(error)   => throw new IllegalArgumentException(s"cannot build the journal row key: $error")
+        }
+        // The row is classified as it is consumed and then dropped: the fold below accumulates only the key,
+        // the sequence number and the classification, never the decoded body, so a traversal over many pages
+        // does not retain the bodies of the earlier pages (the traversal decision of PR #1077).
+        val row = decodeOrThrow(item)
+        KeyedJournalRow(key, row.sequenceNumber, row.deleted, row.message.nonEmpty)
+      }
+      .fold(Vector.empty[KeyedJournalRow])(_ :+ _)
+      .map(_.sortBy(_.sequenceNumber.value))
+
+  /** Keeps a tombstone at the highest sequence number of a hard delete (design 5.8 and rule M11 of PPD 2.0.0). The
+    * known keys of the event are the union of the keys handed in, the current key and the legacy key; the physical
+    * state of every known key comes from a strong read of the journal table, and the one mutation that keeps the
+    * tombstone either writes the retained row in place or checks every known key and deletes the copies. A soft-deleted
+    * row that carries the event body is never changed: it is kept with a condition check, and the copies under the
+    * other keys are deleted. The mutations run without write backoff, because a lost response must surface instead of
+    * letting the retry layer resend the same mutation. Only a cancellation whose reasons cover every action of the
+    * request and are all absent or conditional refusals, with at least one refusal, is classified again, and keeping
+    * the tombstone and deleting the copies share one budget of three such rounds.
     */
   private[dynamodb] def writeTombstone(
       persistenceId: PersistenceId,
       sequenceNumber: SequenceNumber,
       keys: Seq[RowKey]
   ): Source[Unit, NotUsed] = {
-    val storedEvent =
-      Condition.And(Condition.AttributeExists(schema.partitionKey), sameEvent(persistenceId, sequenceNumber))
-    val updates = Vector(
+    val knownKeys: Either[Throwable, Vector[RowKey]] = Try {
+      val current = keyOf(persistenceId, sequenceNumber)
+      val ordered =
+        (Vector(current) ++ legacyKeyOf(persistenceId, sequenceNumber).toVector ++ keys.toVector).distinct
+      ordered.foreach { key =>
+        if (key.table != schema.table) {
+          throw new IllegalArgumentException(
+            s"a known key of $persistenceId at $sequenceNumber belongs to table '${key.table.value}', not '${schema.table.value}'"
+          )
+        }
+        if (key.get(schema.partitionKey).isEmpty || key.get(schema.sortKey).isEmpty) {
+          throw new IllegalArgumentException(
+            s"a known key of $persistenceId at $sequenceNumber does not carry the journal key attributes"
+          )
+        }
+      }
+      ordered
+    }.toEither
+    knownKeys match {
+      case Left(failure) => Source.failed(failure)
+      case Right(known)  => confirmHighestTombstone(persistenceId, sequenceNumber, known, rejections = 0)
+    }
+  }
+
+  /** Physically deletes one journal row under the exact key the index returned, for the rows below the highest sequence
+    * number of a hard delete (design 5.8, rule M11.8 of PPD 2.0.0). The conditional delete removes a live row or an
+    * empty tombstone; when the delete is refused, the row is read strongly again, and an absent row or a body-carrying
+    * soft-deleted row counts as settled while any other state fails the delete.
+    */
+  private[dynamodb] def deleteRowByKey(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey
+  ): Source[Long, NotUsed] =
+    if (key.table != schema.table) {
+      Source.failed(
+        new IllegalArgumentException(
+          s"the row key of $persistenceId at $sequenceNumber belongs to table '${key.table.value}', not '${schema.table.value}'"
+        )
+      )
+    } else {
+      run(
+        Operation.Delete(schema.table, key, Some(liveOrTombstoneCondition(persistenceId, sequenceNumber))),
+        writeBackoffConfig
+      ).flatMapConcat {
+        case OperationResult.Written(_) => Source.single(1L)
+        case OperationResult.ConditionRejected(_) =>
+          classifyHighestRow(persistenceId, sequenceNumber, key).map {
+            case HighestAbsent | _: HighestSoft => 0L
+            case _ =>
+              throw new IllegalStateException(
+                s"the row of $persistenceId at $sequenceNumber is still present after its conditional delete was refused"
+              )
+          }
+        case other =>
+          Source.failed(
+            new IllegalStateException(
+              s"unexpected result while deleting the row of $persistenceId at $sequenceNumber: $other"
+            )
+          )
+      }
+    }
+
+  /** Whether the lower rows of a hard delete can be sent through the dedicated one-attempt transport whose automatic
+    * resends are suppressed. Without it a hard delete that knows lower rows is refused before its first mutation (the
+    * lower-delete decision of PR #1077).
+    */
+  private[dynamodb] def oneAttemptLowerDeleteSupported: Boolean = lowerDeleteAdapter.isDefined
+
+  /** Deletes the copies of one lower event of a hard delete, after the highest row has been confirmed. The keys are the
+    * union of the keys the index traversal returned for the number, the current key and the derivable legacy key,
+    * deduplicated by physical identity (table plus canonical key attributes) and sent in a deterministic physical
+    * order. Every Delete is conditional on the persistence id, the sequence number and the row being live or an empty
+    * tombstone, and goes through the dedicated one-attempt adapter: neither the plugin write backoff nor an SDK/HTTP
+    * automatic resend may turn a committed-but-unacknowledged delete into a success and let the next key be sent. A key
+    * the traversal itself returned is deleted directly. A key only the resolvers produce is read strongly first:
+    * absence and a same-event body-carrying soft row are settled without a delete, a live row or an empty tombstone is
+    * then deleted under the same atomic condition, and a foreign, misnumbered or unclassifiable image fails. A refused
+    * delete is classified by a strong read of the base table: only absence and a same-event body-carrying soft row are
+    * settled; anything else fails and stops the remaining keys. The result counts the copies actually deleted.
+    */
+  private[dynamodb] def deleteLowerRow(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      indexedKeys: Seq[RowKey]
+  ): Source[Long, NotUsed] = {
+    // Each key is normalized exactly once, when its canonical identity is first computed; the identity is
+    // then carried together with the original key and reused for the deduplication, the order and the
+    // observed check, instead of normalizing the same key again at every step from the assembly to the
+    // sending (the key-normalization decision of PR #1077).
+    def identified(key: RowKey): (RowKey, (TableName, AttributeMap)) =
+      key -> (key.table -> key.values.sorted)
+    val indexedIdentified                        = indexedKeys.toVector.map(identified)
+    val observed: Set[(TableName, AttributeMap)] = indexedIdentified.iterator.map(_._2).toSet
+    val (_, candidates) = (
+      indexedIdentified ++
+        Vector(keyOf(persistenceId, sequenceNumber)).map(identified) ++
+        legacyKeyOf(persistenceId, sequenceNumber).toVector.map(identified)
+    ).foldLeft(
+      (Set.empty[(TableName, AttributeMap)], Vector.empty[(RowKey, (TableName, AttributeMap))])
+    ) { case ((seen, keys), entry) =>
+      if (seen.contains(entry._2)) (seen, keys) else (seen + entry._2, keys :+ entry)
+    }
+    val ordered = candidates.sortBy(_._2)(physicalKeyOrdering)
+    Source(ordered)
+      .flatMapConcat { case (key, identity) =>
+        deleteLowerKey(persistenceId, sequenceNumber, key, observed = observed.contains(identity))
+      }
+      .fold(0L)(_ + _)
+  }
+
+  /** The total order of physical keys: by table, then by the typed components of the canonical key attributes,
+    * comparing the attribute names and their values separately, so component boundaries are preserved. Two keys order
+    * equal only when they are the same physical key, so the send order of a lower delete never depends on the order in
+    * which the index returned the keys.
+    */
+  private val physicalKeyOrdering: Ordering[(TableName, AttributeMap)] =
+    new Ordering[(TableName, AttributeMap)] {
+      override def compare(x: (TableName, AttributeMap), y: (TableName, AttributeMap)): Int = {
+        val byTable = x._1.value.compareTo(y._1.value)
+        if (byTable != 0) byTable
+        else compareKeyEntries(x._2.entries, y._2.entries)
+      }
+    }
+
+  private def compareKeyEntries(
+      x: Vector[(AttributeName, DdbValue)],
+      y: Vector[(AttributeName, DdbValue)]
+  ): Int =
+    (x.headOption, y.headOption) match {
+      case (None, None) => 0
+      case (None, _)    => -1
+      case (_, None)    => 1
+      case (Some((xName, xValue)), Some((yName, yValue))) =>
+        val byName = xName.value.compareTo(yName.value)
+        if (byName != 0) byName
+        else {
+          val byValue = compareKeyValues(xValue, yValue)
+          if (byValue != 0) byValue else compareKeyEntries(x.tail, y.tail)
+        }
+    }
+
+  private def compareKeyValues(x: DdbValue, y: DdbValue): Int = {
+    def rank(value: DdbValue): Int = value match {
+      case _: DdbValue.Str    => 0
+      case _: DdbValue.Num    => 1
+      case _: DdbValue.Bin    => 2
+      case _: DdbValue.Bool   => 3
+      case _: DdbValue.StrSet => 4
+      case _: DdbValue.NumSet => 5
+      case _: DdbValue.BinSet => 6
+      case _: DdbValue.L      => 7
+      case _: DdbValue.M      => 8
+      case DdbValue.Null      => 9
+    }
+    val byRank = Integer.compare(rank(x), rank(y))
+    if (byRank != 0) byRank
+    else
+      (x, y) match {
+        case (DdbValue.Str(a), DdbValue.Str(b))   => a.compareTo(b)
+        case (DdbValue.Num(a), DdbValue.Num(b))   => a.compare(b)
+        case (DdbValue.Bin(a), DdbValue.Bin(b))   => compareKeyBytes(a, b)
+        case (DdbValue.Bool(a), DdbValue.Bool(b)) => if (a == b) 0 else if (a) 1 else -1
+        case (DdbValue.StrSet(a), DdbValue.StrSet(b)) =>
+          compareKeySequence(a.toVector.sorted, b.toVector.sorted)((p, q) => p.compareTo(q))
+        case (DdbValue.NumSet(a), DdbValue.NumSet(b)) =>
+          compareKeySequence(a.toVector.sorted, b.toVector.sorted)((p, q) => p.compare(q))
+        case (DdbValue.BinSet(a), DdbValue.BinSet(b)) =>
+          compareKeySequence(a.toVector.sorted(keyBytesOrdering), b.toVector.sorted(keyBytesOrdering))(
+            compareKeyBytes
+          )
+        case (DdbValue.L(a), DdbValue.L(b)) => compareKeySequence(a, b)(compareKeyValues)
+        case (DdbValue.M(a), DdbValue.M(b)) =>
+          compareKeySequence(a, b) { case ((aName, aValue), (bName, bValue)) =>
+            val byName = aName.compareTo(bName)
+            if (byName != 0) byName else compareKeyValues(aValue, bValue)
+          }
+        case _ => 0
+      }
+  }
+
+  private val keyBytesOrdering: Ordering[Vector[Byte]] = new Ordering[Vector[Byte]] {
+    override def compare(x: Vector[Byte], y: Vector[Byte]): Int = compareKeyBytes(x, y)
+  }
+
+  private def compareKeyBytes(x: Vector[Byte], y: Vector[Byte]): Int =
+    (x.headOption, y.headOption) match {
+      case (None, None) => 0
+      case (None, _)    => -1
+      case (_, None)    => 1
+      case (Some(a), Some(b)) =>
+        val byByte = java.lang.Byte.compare(a, b)
+        if (byByte != 0) byByte else compareKeyBytes(x.tail, y.tail)
+    }
+
+  private def compareKeySequence[A](x: Vector[A], y: Vector[A])(compareElement: (A, A) => Int): Int =
+    (x.headOption, y.headOption) match {
+      case (None, None) => 0
+      case (None, _)    => -1
+      case (_, None)    => 1
+      case (Some(a), Some(b)) =>
+        val byElement = compareElement(a, b)
+        if (byElement != 0) byElement else compareKeySequence(x.tail, y.tail)(compareElement)
+    }
+
+  private def deleteLowerKey(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey,
+      observed: Boolean
+  ): Source[Long, NotUsed] =
+    if (key.table != schema.table) {
+      Source.failed(
+        new IllegalArgumentException(
+          s"the row key of $persistenceId at $sequenceNumber belongs to table '${key.table.value}', not '${schema.table.value}'"
+        )
+      )
+    } else if (lowerDeleteAdapter.isEmpty) {
+      Source.failed(
+        new UnsupportedOperationException(
+          s"the journal client of $persistenceId cannot suppress automatic resends of a lower hard delete; " +
+          "refusing to delete the row at " + sequenceNumber
+        )
+      )
+    } else if (observed) {
+      // The traversal saw a live row or an empty tombstone under this key; the conditional delete rechecks
+      // the state atomically.
+      sendLowerDelete(persistenceId, sequenceNumber, key)
+    } else {
+      classifyHighestRow(persistenceId, sequenceNumber, key).flatMapConcat {
+        case HighestAbsent | _: HighestSoft => Source.single(0L)
+        case _: HighestLive | _: HighestTombstone =>
+          sendLowerDelete(persistenceId, sequenceNumber, key)
+      }
+    }
+
+  private def sendLowerDelete(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey
+  ): Source[Long, NotUsed] =
+    lowerDeleteAdapter match {
+      case None =>
+        Source.failed(
+          new UnsupportedOperationException(
+            s"the journal client of $persistenceId cannot suppress automatic resends of a lower hard delete; " +
+            "refusing to delete the row at " + sequenceNumber
+          )
+        )
+      case Some(transport) =>
+        transport
+          .run(Operation.Delete(schema.table, key, Some(liveOrTombstoneCondition(persistenceId, sequenceNumber))))
+          .flatMapConcat {
+            case OperationResult.Written(_) => Source.single(1L)
+            case OperationResult.ConditionRejected(_) =>
+              classifyHighestRow(persistenceId, sequenceNumber, key).map {
+                case HighestAbsent | _: HighestSoft => 0L
+                case _ =>
+                  throw new IllegalStateException(
+                    s"the row of $persistenceId at $sequenceNumber is still present after its conditional delete was refused"
+                  )
+              }
+            case other =>
+              Source.failed(
+                new IllegalStateException(
+                  s"unexpected result while deleting the row of $persistenceId at $sequenceNumber: $other"
+                )
+              )
+          }
+    }
+
+  private sealed trait HighestRowClass {
+    def stored: Option[AttributeMap]
+  }
+
+  private case object HighestAbsent extends HighestRowClass {
+    override val stored: Option[AttributeMap] = None
+  }
+
+  private final case class HighestLive(storedItem: AttributeMap) extends HighestRowClass {
+    override val stored: Option[AttributeMap] = Some(storedItem)
+  }
+
+  private final case class HighestTombstone(storedItem: AttributeMap) extends HighestRowClass {
+    override val stored: Option[AttributeMap] = Some(storedItem)
+  }
+
+  private final case class HighestSoft(storedItem: AttributeMap) extends HighestRowClass {
+    override val stored: Option[AttributeMap] = Some(storedItem)
+  }
+
+  private def classifyHighestRow(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey
+  ): Source[HighestRowClass, NotUsed] =
+    run(Operation.Get(schema.table, key, consistentRead = true), readBackoffConfig).map {
+      case OperationResult.Item(Some(item)) =>
+        val storedId      = item.get(schema.persistenceId).collect { case DdbValue.Str(value) => value }
+        val storedSeqNr   = item.get(schema.sequenceNr).collect { case DdbValue.Num(value) => value }
+        val storedDeleted = item.get(schema.deleted).collect { case DdbValue.Bool(value) => value }
+        val storedMessage = item.get(schema.message).collect { case DdbValue.Bin(value) => value }
+        (storedId, storedSeqNr, storedDeleted, storedMessage) match {
+          case (Some(id), _, _, _) if id != persistenceId.asString =>
+            throw new JournalRowStoreException.KeyConflict(
+              persistenceId.asString,
+              sequenceNumber.value,
+              Some(id),
+              keyDescription(key)
+            )
+          case (Some(_), Some(number), Some(deleted), Some(message)) if number == BigDecimal(sequenceNumber.value) =>
+            (deleted, message.isEmpty) match {
+              case (false, false) => HighestLive(item)
+              case (true, true)   => HighestTombstone(item)
+              case (true, false)  => HighestSoft(item)
+              case (false, true) =>
+                throw new IllegalStateException(
+                  s"the live row of $persistenceId at $sequenceNumber carries an empty message"
+                )
+            }
+          case (Some(_), Some(number), _, _) if number != BigDecimal(sequenceNumber.value) =>
+            throw new IllegalStateException(
+              s"the key of $persistenceId at $sequenceNumber holds the row of sequence number $number"
+            )
+          case _ =>
+            throw new IllegalStateException(
+              s"the row of $persistenceId at $sequenceNumber cannot be classified from its stored attributes"
+            )
+        }
+      case OperationResult.Item(None) => HighestAbsent
+      case other =>
+        throw new IllegalStateException(
+          s"unexpected result while reading the row of $persistenceId at $sequenceNumber: $other"
+        )
+    }
+
+  private def classifyHighestRows(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      keys: Vector[RowKey]
+  ): Source[Vector[(RowKey, HighestRowClass)], NotUsed] =
+    Source(keys)
+      .flatMapMerge(keys.size, key => classifyHighestRow(persistenceId, sequenceNumber, key).map(row => key -> row))
+      .fold(Map.empty[RowKey, HighestRowClass])((byKey, entry) => byKey + entry)
+      .map(byKey => keys.map(key => key -> byKey(key)))
+
+  private def deletedIs(flag: Boolean): Condition =
+    Condition.Compare(Operand.Column(schema.deleted), CompareOp.Eq, Operand.Literal(DdbValue.Bool(flag)))
+
+  private def messageIsEmptyBin: Condition =
+    Condition.Compare(Operand.Column(schema.message), CompareOp.Eq, Operand.Literal(DdbValue.Bin(Vector.empty)))
+
+  private def messageIsNonEmptyBin: Condition =
+    Condition.Compare(Operand.Column(schema.message), CompareOp.Gt, Operand.Literal(DdbValue.Bin(Vector.empty)))
+
+  private def liveRowCondition(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): Condition =
+    Condition.And(
+      Condition.And(sameEvent(persistenceId, sequenceNumber), deletedIs(false)),
+      messageIsNonEmptyBin
+    )
+
+  private def absentRowCondition: Condition =
+    Condition.AttributeNotExists(schema.partitionKey)
+
+  private def liveOrTombstoneCondition(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): Condition =
+    Condition.And(
+      sameEvent(persistenceId, sequenceNumber),
+      Condition.Or(
+        Condition.And(deletedIs(false), messageIsNonEmptyBin),
+        Condition.And(deletedIs(true), messageIsEmptyBin)
+      )
+    )
+
+  private def tombstoneUpdateActions: Vector[AttributeUpdate] =
+    Vector(
       AttributeUpdate.Set(schema.deleted, DdbValue.Bool(true)),
       AttributeUpdate.Set(schema.message, DdbValue.Bin(Vector.empty)),
       AttributeUpdate.Remove(schema.tags),
       AttributeUpdate.Remove(schema.writeToken)
     )
 
-    // Step 2 of design 5.8, M11: the copies under the other keys are deleted under the condition that they hold
-    // the same event; a copy that the condition refuses is left as it is and does not fail the delete.
-    def deleteCopies(tombstoneKey: RowKey): Source[Unit, NotUsed] = {
-      val copies = keys.filter(_ != tombstoneKey)
-      if (copies.isEmpty) {
-        Source.single(())
-      } else {
-        Source(copies.toVector)
-          .flatMapMerge(
-            batchWriteLimit,
-            key =>
-              run(
-                Operation.Delete(schema.table, key, Some(sameEvent(persistenceId, sequenceNumber))),
-                writeBackoffConfig
-              ).map {
-                case OperationResult.Written(_) | OperationResult.ConditionRejected(_) => ()
-                case other => throw new IllegalStateException(s"unexpected result for a delete: $other")
-              }
+  private def tombstoneItem(persistenceId: PersistenceId, sequenceNumber: SequenceNumber, key: RowKey): AttributeMap =
+    rowCodec.encode(
+      JournalRow(persistenceId, sequenceNumber, deleted = true, Array.emptyByteArray, ordering = 0L),
+      key
+    )
+
+  private def confirmHighestTombstone(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      knownKeys: Vector[RowKey],
+      rejections: Int
+  ): Source[Unit, NotUsed] =
+    classifyHighestRows(persistenceId, sequenceNumber, knownKeys).flatMapConcat { classified =>
+      val softKeys      = classified.collect { case (key, _: HighestSoft) => key }
+      val tombstoneKeys = classified.collect { case (key, _: HighestTombstone) => key }
+      val liveKeys      = classified.collect { case (key, _: HighestLive) => key }
+      if (softKeys.nonEmpty || tombstoneKeys.nonEmpty) {
+        // A retained row already keeps the highest sequence number. With one known key there is nothing to send;
+        // with several, the plan checks the keeper and every soft or absent key and deletes only the copies: a
+        // live row anywhere, and an empty tombstone anywhere but at the keeper when no soft row keeps the event.
+        val keeper = if (softKeys.nonEmpty) softKeys.head else tombstoneKeys.head
+        val deletesCopy = classified.exists { case (key, rowClass) =>
+          rowClass match {
+            case _: HighestLive      => true
+            case _: HighestTombstone => softKeys.nonEmpty || key != keeper
+            case _                   => false
+          }
+        }
+        if (!deletesCopy && knownKeys.size == 1) {
+          Source.single(())
+        } else {
+          runTombstonePlan(persistenceId, sequenceNumber, knownKeys, rejections, classified, done = true)
+        }
+      } else if (liveKeys.nonEmpty) {
+        val keeper = liveKeys.head
+        if (knownKeys.size == 1) {
+          runTombstoneSingle(
+            persistenceId,
+            sequenceNumber,
+            knownKeys,
+            rejections,
+            Operation.Update(
+              schema.table,
+              keeper,
+              tombstoneUpdateActions,
+              Some(liveRowCondition(persistenceId, sequenceNumber))
+            )
           )
-          .fold(())((_, _) => ())
+        } else {
+          val copiesRemain = classified.exists { case (key, rowClass) =>
+            key != keeper && (rowClass.isInstanceOf[HighestLive] || rowClass.isInstanceOf[HighestTombstone])
+          }
+          runTombstonePlan(persistenceId, sequenceNumber, knownKeys, rejections, classified, done = !copiesRemain)
+        }
+      } else {
+        val current = knownKeys.head
+        if (knownKeys.size == 1) {
+          runTombstoneSingle(
+            persistenceId,
+            sequenceNumber,
+            knownKeys,
+            rejections,
+            Operation.Put(schema.table, tombstoneItem(persistenceId, sequenceNumber, current), Some(absentRowCondition))
+          )
+        } else {
+          runTombstonePlan(persistenceId, sequenceNumber, knownKeys, rejections, classified, done = true)
+        }
       }
     }
 
-    // Step 1 of design 5.8, M11: the conditional UpdateItem goes to the keys in order, a key whose condition
-    // refuses it is passed over for the next key, and the first key that accepts it ends the updates: no further
-    // UpdateItem is sent. When every key refuses, the operation fails here; the strongly read fallback Put of
-    // step 3 belongs to stage 4b-2 and is not part of this operation.
-    def attempt(remaining: Vector[RowKey]): Source[Unit, NotUsed] =
-      if (remaining.isEmpty) {
-        Source.failed(
-          new IllegalStateException(
-            s"no key holds the event $sequenceNumber of $persistenceId to turn into a tombstone"
-          )
-        )
-      } else {
-        val key = remaining.head
-        run(Operation.Update(schema.table, key, updates, Some(storedEvent)), writeBackoffConfig).flatMapConcat {
-          case OperationResult.Written(_)           => deleteCopies(key)
-          case OperationResult.ConditionRejected(_) => attempt(remaining.tail)
-          case other =>
-            Source.failed[Unit](new IllegalStateException(s"unexpected result for a tombstone update: $other"))
+  /** Sends one round of the highest-row confirmation as a validated hard-delete plan through the internal transport of
+    * the wrapped adapter, without write backoff: a lost response surfaces instead of letting a retry layer resend the
+    * same mutation. The plan construction itself rejects an oversized known key set, an excess total size and any
+    * observation that does not correspond to the frozen keys, before anything is sent.
+    */
+  private def runTombstonePlan(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      knownKeys: Vector[RowKey],
+      rejections: Int,
+      classified: Vector[(RowKey, HighestRowClass)],
+      done: Boolean
+  ): Source[Unit, NotUsed] = {
+    val observations = classified.map { case (key, rowClass) => key -> rowClass.stored }
+    HardDeletePlan.prepare(
+      schema.table,
+      hardDeleteColumns,
+      persistenceId.asString,
+      sequenceNumber.value,
+      knownKeys,
+      observations
+    ) match {
+      case Left(failure) => Source.failed(failure)
+      case Right(plan) =>
+        Try(HardDeleteExecutor.run(adapter, plan)) match {
+          case Failure(failure) => Source.failed(failure)
+          case Success(sent) =>
+            sent.flatMapConcat {
+              case OperationResult.TransactionCommitted(_) =>
+                if (done) {
+                  Source.single(())
+                } else {
+                  confirmHighestTombstone(persistenceId, sequenceNumber, knownKeys, rejections)
+                }
+              case OperationResult.TransactionRejected(reasons) =>
+                afterTombstoneRejection(persistenceId, sequenceNumber, knownKeys, rejections, reasons, plan.slots.size)
+              case other =>
+                Source.failed(
+                  new IllegalStateException(
+                    s"unexpected result while keeping the tombstone of $persistenceId at $sequenceNumber: $other"
+                  )
+                )
+            }
         }
-      }
+    }
+  }
 
-    attempt(keys.toVector)
+  private def runTombstoneSingle(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      knownKeys: Vector[RowKey],
+      rejections: Int,
+      operation: Operation
+  ): Source[Unit, NotUsed] =
+    Try(adapter.run(operation)) match {
+      case Failure(failure) => Source.failed(failure)
+      case Success(sent) =>
+        sent.flatMapConcat {
+          case OperationResult.Written(_) => Source.single(())
+          case OperationResult.ConditionRejected(reasons) =>
+            afterTombstoneRejection(persistenceId, sequenceNumber, knownKeys, rejections, reasons, itemCount = 1)
+          case other =>
+            Source.failed(
+              new IllegalStateException(
+                s"unexpected result while keeping the tombstone of $persistenceId at $sequenceNumber: $other"
+              )
+            )
+        }
+    }
+
+  private def afterTombstoneRejection(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      knownKeys: Vector[RowKey],
+      rejections: Int,
+      reasons: Vector[ConditionFailure],
+      itemCount: Int
+  ): Source[Unit, NotUsed] = {
+    val classifiable =
+      reasons.size == itemCount &&
+      reasons.forall(reason => reason.code == "None" || reason.code == "ConditionalCheckFailed") &&
+      reasons.exists(_.code == "ConditionalCheckFailed")
+    if (!classifiable) {
+      Source.failed(
+        new IllegalStateException(
+          s"the mutation that keeps the tombstone of $persistenceId at $sequenceNumber was cancelled with reasons that cannot be classified: ${reasons.map(_.code).mkString(", ")}"
+        )
+      )
+    } else if (rejections + 1 >= JournalRowStore.MaxTombstoneRejections) {
+      Source.failed(
+        new IllegalStateException(
+          s"keeping the tombstone of $persistenceId at $sequenceNumber used its budget of ${JournalRowStore.MaxTombstoneRejections} rejected rounds"
+        )
+      )
+    } else {
+      confirmHighestTombstone(persistenceId, sequenceNumber, knownKeys, rejections + 1)
+    }
   }
 
   def highestSequenceNr(
@@ -1159,23 +1709,89 @@ final class JournalRowStore(
       )
     }
 
-  private def queryPages(query: Operation.Query, max: Option[Long]): Source[AttributeMap, NotUsed] = {
-    def loop(next: Option[AttributeMap], remaining: Option[Long]): Source[AttributeMap, NotUsed] = {
-      val request = next.fold(query)(key => query.copy(exclusiveStartKey = Some(key)))
-      run(request, readBackoffConfig).flatMapConcat {
-        case OperationResult.Items(values, lastEvaluatedKey) =>
-          val page = remaining match {
-            case None        => values
-            case Some(limit) => values.take(math.min(limit, Int.MaxValue.toLong).toInt)
+  private def queryPages(query: Operation.Query, max: Option[Long]): Source[AttributeMap, NotUsed] =
+    Source.fromGraph(new QueryPagesStage(query, max))
+
+  /** Supplies the items of one paginated query. One page is requested at a time and the page buffer is dropped before
+    * the next request is sent, so consuming a page never keeps that page, or any earlier page, reachable through a
+    * chain of nested sources while the traversal continues (the traversal decision of PR #1077). The range, the
+    * continuation key, empty pages and the limit keep the behaviour of one request per page, and a result of any other
+    * kind fails the traversal. The stage owns the request it has in flight, retries included: when the stage stops, for
+    * any reason, it shuts that request down, so a failure that arrives afterwards cannot start another attempt.
+    */
+  private final class QueryPagesStage(query: Operation.Query, max: Option[Long])
+      extends GraphStage[SourceShape[AttributeMap]] {
+    private val out: Outlet[AttributeMap]         = Outlet("queryPages")
+    override val shape: SourceShape[AttributeMap] = SourceShape(out)
+
+    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+      new GraphStageLogic(shape) {
+        private var nextKey: Option[AttributeMap]           = None
+        private var remaining: Option[Long]                 = max
+        private var page: Vector[AttributeMap]              = Vector.empty
+        private var pageIndex: Int                          = 0
+        private var lastPageSeen: Boolean                   = false
+        private var requestInFlight: Boolean                = false
+        private var requestSwitch: Option[UniqueKillSwitch] = None
+
+        private val pageArrived = getAsyncCallback[Try[OperationResult]] {
+          case Success(OperationResult.Items(values, lastEvaluatedKey)) =>
+            requestInFlight = false
+            requestSwitch = None
+            val limited = remaining match {
+              case None        => values
+              case Some(limit) => values.take(math.min(limit, Int.MaxValue.toLong).toInt)
+            }
+            val continue = lastEvaluatedKey.nonEmpty && remaining.forall(_ > values.size)
+            remaining = remaining.map(_ - limited.size)
+            nextKey = if (continue) lastEvaluatedKey else None
+            lastPageSeen = !continue
+            page = limited
+            pageIndex = 0
+            pump()
+          case Success(other) =>
+            requestSwitch = None
+            failStage(new IllegalStateException(s"unexpected result for a query: $other"))
+          case Failure(failure) =>
+            requestSwitch = None
+            failStage(failure)
+        }
+
+        private def pump(): Unit =
+          if (isAvailable(out)) {
+            if (pageIndex < page.size) {
+              val item = page(pageIndex)
+              pageIndex += 1
+              if (pageIndex == page.size) page = Vector.empty
+              push(out, item)
+            } else if (lastPageSeen) {
+              completeStage()
+            } else if (!requestInFlight) {
+              requestInFlight = true
+              page = Vector.empty
+              pageIndex = 0
+              val request = nextKey.fold(query)(key => query.copy(exclusiveStartKey = Some(key)))
+              val (switch, pageArrivedFuture) = run(request, readBackoffConfig)
+                .viaMat(KillSwitches.single)(Keep.right)
+                .toMat(Sink.head)(Keep.both)
+                .run()(materializer)
+              requestSwitch = Some(switch)
+              pageArrivedFuture.onComplete(pageArrived.invoke)(materializer.executionContext)
+            }
           }
-          val continue      = lastEvaluatedKey.nonEmpty && remaining.forall(_ > values.size)
-          val nextRemaining = remaining.map(_ - page.size)
-          Source(page).concat(if (continue) loop(lastEvaluatedKey, nextRemaining) else Source.empty)
-        case other =>
-          Source.failed(new IllegalStateException(s"unexpected result for a query: $other"))
+
+        override def postStop(): Unit = {
+          requestSwitch.foreach(_.shutdown())
+          requestSwitch = None
+        }
+
+        setHandler(
+          out,
+          new OutHandler {
+            override def onPull(): Unit = pump()
+          }
+        )
       }
-    }
-    loop(None, max)
   }
 
   private def keyOf(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): RowKey =
@@ -1232,6 +1848,11 @@ final class JournalRowStore(
 }
 
 object JournalRowStore {
+
+  /** The number of rejected rounds that keeping the highest tombstone and deleting its copies may use before the delete
+    * fails (design 5.8, rule M11.5 of PPD 2.0.0).
+    */
+  private val MaxTombstoneRejections: Int = 3
 
   def fromPluginContext(pluginContext: JournalPluginContext, adapter: DdbClientAdapter): JournalRowStore = {
     val config = pluginContext.pluginConfig

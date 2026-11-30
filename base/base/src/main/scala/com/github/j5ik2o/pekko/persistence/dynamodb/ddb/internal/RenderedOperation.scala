@@ -107,6 +107,11 @@ sealed trait RenderedTransactItem {
 }
 
 object RenderedTransactItem {
+  final case class ConditionCheck(table: TableName, key: AttributeMap, condition: Option[RenderedExpression])
+      extends RenderedTransactItem {
+    override def normalized: RenderedTransactItem = ConditionCheck(table, key.sorted, condition.map(_.normalized))
+  }
+
   final case class Put(table: TableName, item: AttributeMap, condition: Option[RenderedExpression])
       extends RenderedTransactItem {
     override def normalized: RenderedTransactItem = Put(table, item.sorted, condition.map(_.normalized))

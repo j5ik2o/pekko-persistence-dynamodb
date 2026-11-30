@@ -17,6 +17,7 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v2
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ AttributeName, DdbValue, EncodeError, Operation }
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.{
+  HardDeletePlan,
   OperationPlanner,
   RenderedExpression,
   RenderedOperation,
@@ -25,6 +26,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.{
 import software.amazon.awssdk.services.dynamodb.model.{
   AttributeValue,
   BatchWriteItemRequest,
+  ConditionCheck,
   DeleteItemRequest,
   DeleteRequest,
   GetItemRequest,
@@ -51,6 +53,9 @@ object V2OperationRenderer {
 
   def render(operation: Operation): Either[EncodeError, V2RenderedOperation] =
     OperationPlanner.plan(operation).map(renderPlan)
+
+  private[v2] def renderHardDelete(plan: HardDeletePlan): Either[EncodeError, V2RenderedOperation] =
+    OperationPlanner.planHardDelete(plan).map(renderPlan)
 
   private def renderPlan(plan: RenderedOperation): V2RenderedOperation = plan match {
     case RenderedOperation.Put(table, item, condition) =>
@@ -134,6 +139,15 @@ object V2OperationRenderer {
   }
 
   private def renderTransactItem(item: RenderedTransactItem): TransactWriteItem = item match {
+    case RenderedTransactItem.ConditionCheck(table, key, condition) =>
+      val builder = ConditionCheck.builder().tableName(table.value).key(V2AttributeValues.toItem(key))
+      condition.foreach { c =>
+        builder.conditionExpression(c.expression)
+        if (c.names.nonEmpty) builder.expressionAttributeNames(names(c))
+        if (c.values.nonEmpty) builder.expressionAttributeValues(values(c))
+      }
+      TransactWriteItem.builder().conditionCheck(builder.build()).build()
+
     case RenderedTransactItem.Put(table, attributes, condition) =>
       val builder = TransactionPut.builder().tableName(table.value).item(V2AttributeValues.toItem(attributes))
       condition.foreach { c =>

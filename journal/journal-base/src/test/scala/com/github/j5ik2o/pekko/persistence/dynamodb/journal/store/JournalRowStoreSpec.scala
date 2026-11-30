@@ -34,8 +34,15 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{
   Operand,
   Operation,
   OperationResult,
+  RowKey,
   TableName,
   TransactItem
+}
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.{
+  HardDeleteColumns,
+  HardDeletePlan,
+  HardDeleteSlot,
+  HardDeleteTransport
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{ JournalHeadColumnsDefConfig, JournalHeadConfig }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.PersistenceIdWithSeqNr
@@ -103,18 +110,30 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
       delegate: InMemoryDdbAdapter,
       results: Seq[OperationResult],
       onTransaction: Int => Unit
-  ) extends DdbClientAdapter {
+  ) extends DdbClientAdapter
+      with HardDeleteTransport {
     private val pending = scala.collection.mutable.Queue(results: _*)
     val transactions: scala.collection.mutable.ArrayBuffer[Operation.TransactWrite] =
       scala.collection.mutable.ArrayBuffer.empty
+
+    val hardDeletes: scala.collection.mutable.ArrayBuffer[HardDeletePlan] = scala.collection.mutable.ArrayBuffer.empty
+
+    override private[dynamodb] def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed] = {
+      hardDeletes += plan
+      nextResult()
+    }
+
+    private def nextResult(): Source[OperationResult, NotUsed] = {
+      onTransaction(transactions.size + hardDeletes.size)
+      Source.single(pending.dequeue())
+    }
 
     override val capabilities: CapabilityProfile = delegate.capabilities
 
     override def run(operation: Operation): Source[OperationResult, NotUsed] = operation match {
       case transaction: Operation.TransactWrite =>
         transactions += transaction
-        onTransaction(transactions.size)
-        Source.single(pending.dequeue())
+        nextResult()
       case _ =>
         delegate.run(operation)
     }
@@ -1260,6 +1279,467 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
     storedAt(adapter, "k-account-", 1L).flatMap(_.get(schema.message)) shouldBe Some(
       DdbValue.Bin("z1".getBytes("UTF-8").toVector)
     )
+  }
+
+  private def tombstoneKey(partition: String, seq: Long): RowKey =
+    RowKey(
+      schema.table,
+      AttributeMap.of(
+        schema.partitionKey -> DdbValue.Str(partition),
+        schema.sortKey      -> DdbValue.Str("%019d".format(seq))
+      )
+    )
+
+  private def assertTombstone(item: AttributeMap, id: PersistenceId, seq: Long): Unit = {
+    item.get(schema.persistenceId) shouldBe Some(DdbValue.Str(id.asString))
+    item.get(schema.sequenceNr) shouldBe Some(DdbValue.Num(seq))
+    item.get(schema.deleted) shouldBe Some(DdbValue.Bool(true))
+    item.get(schema.message) shouldBe Some(DdbValue.Bin(Vector.empty))
+    item.get(schema.tags) shouldBe None
+    item.get(schema.writeToken) shouldBe None
+  }
+
+  "a hard delete tombstone" - {
+    val seq     = SequenceNumber(1L)
+    val current = tombstoneKey("k-account-1", 1)
+    val old     = tombstoneKey("k-account-", 1)
+    val indexed = tombstoneKey("unresolvable", 1)
+
+    "survives the undo of a persistAll that fails after the index read, in either order" - {
+      for (undoFirst <- Seq(false, true)) {
+        s"undo first = $undoFirst" in {
+          val table      = newFixture().adapter
+          val (_, store) = legacyStores(table)
+          var keys       = Vector.empty[RowKey]
+          val call = interleaved(
+            table,
+            accountX,
+            "k-account-1",
+            () =>
+              store.readRowsWithKeys(accountX, SequenceNumber(Long.MaxValue), deleted = false).flatMapConcat { batch =>
+                keys = batch.map(_._2).toVector
+                if (undoFirst) Source.single(()) else store.writeTombstone(accountX, seq, keys)
+              }
+          )
+          keys shouldBe Vector(current)
+          call.failure.getMessage should include("the PutItem of 2")
+          call.undidKey("k-account-1", 1L) shouldBe true
+          if (undoFirst) {
+            storedAt(table, "k-account-1", 1) shouldBe None
+            run(store.writeTombstone(accountX, seq, keys))
+          }
+          assertTombstone(storedAt(table, "k-account-1", 1).get, accountX, 1)
+          run(store.highestSequenceNr(accountX, None, None)) shouldBe Vector(Some(1L))
+          run(store.read(accountX, None, seq, None, Some(false))) shouldBe empty
+        }
+      }
+    }
+
+    "commits or rejects all conditional mutations in the row fixture together" in {
+      val table           = newFixture().adapter
+      val (before, store) = legacyStores(table)
+      val event           = JournalTestSupport.row(accountX, 1, "payload", tags = Some("blue"))
+      run(before.write(Seq(event)))
+      run(store.write(Seq(event)))
+      val live   = storedAt(table, "k-account-1", 1).get
+      val copy   = storedAt(table, "k-account-", 1).get
+      val exists = Condition.AttributeExists(schema.partitionKey)
+      val update = TransactItem.Update(
+        schema.table,
+        current,
+        Vector(AttributeUpdate.Set(schema.deleted, DdbValue.Bool(true))),
+        Some(exists)
+      )
+      def transaction(guard: Condition) =
+        run(table.run(Operation.TransactWrite(Vector(update, TransactItem.Delete(schema.table, old, Some(guard))))))
+      transaction(Condition.AttributeNotExists(schema.partitionKey)) shouldBe Vector(
+        OperationResult.TransactionRejected(
+          Vector(ConditionFailure(0, "None"), ConditionFailure(1, "ConditionalCheckFailed"))
+        )
+      )
+      storedAt(table, "k-account-1", 1) shouldBe Some(live)
+      storedAt(table, "k-account-", 1) shouldBe Some(copy)
+      transaction(exists) shouldBe Vector(OperationResult.TransactionCommitted(2))
+      storedAt(table, "k-account-1", 1) shouldBe Some(live.updated(schema.deleted, DdbValue.Bool(true)))
+      storedAt(table, "k-account-", 1) shouldBe None
+    }
+
+    "roll back the highest update when the checked key appears at either slot" in {
+      val columns = HardDeleteColumns(
+        schema.partitionKey,
+        schema.sortKey,
+        schema.persistenceId,
+        schema.sequenceNr,
+        schema.deleted,
+        schema.message,
+        schema.ordering,
+        schema.tags,
+        schema.writeToken
+      )
+      for (occupied <- Vector(current, old)) {
+        val table            = newFixture().adapter
+        val (before, store)  = legacyStores(table)
+        val alternate        = if (occupied == current) old else current
+        val (writer, copier) = if (occupied == current) (store, before) else (before, store)
+        val event            = JournalTestSupport.row(accountX, 1, "payload", tags = Some("blue"))
+        run(writer.write(Seq(event)))
+
+        def image(key: RowKey): Option[AttributeMap] =
+          run(table.run(Operation.Get(schema.table, key, consistentRead = true))).head match {
+            case OperationResult.Item(row) => row
+            case result                    => fail(s"unexpected Get result $result")
+          }
+
+        val keys = Vector(current, old)
+        val live = image(occupied).get
+        image(alternate) shouldBe empty
+        val plan = HardDeletePlan
+          .prepare(schema.table, columns, accountX.asString, seq.value, keys, keys.map(key => key -> image(key))).fold(
+            e => throw e,
+            identity
+          )
+        run(copier.write(Seq(event)))
+        val late = image(alternate).get
+        val reasons = keys.zipWithIndex.map { case (key, i) =>
+          ConditionFailure(i, if (key == alternate) "ConditionalCheckFailed" else "None")
+        }
+        run(table.confirm(plan)) shouldBe Vector(OperationResult.TransactionRejected(reasons))
+        image(occupied) shouldBe Some(live)
+        image(alternate) shouldBe Some(late)
+
+        run(table.run(Operation.Delete(schema.table, alternate)))
+        run(table.confirm(plan)) shouldBe Vector(OperationResult.TransactionCommitted(2))
+        image(occupied) shouldBe Some(
+          live
+            .updated(schema.deleted, DdbValue.Bool(true))
+            .updated(schema.message, DdbValue.Bin(Vector.empty)).removed(schema.tags).removed(schema.writeToken)
+        )
+        image(alternate) shouldBe empty
+      }
+    }
+
+    // Read candidates once. The base table can change before the highest-row Update or the copy Delete arrives.
+    for (softCopy <- Seq(false, true)) {
+      s"preserves the bytes of a candidate soft deleted after the index read (duplicate copy = $softCopy)" in {
+        val table           = newFixture().adapter
+        val (before, store) = legacyStores(table)
+        val event           = JournalTestSupport.row(accountX, 1, "payload", tags = Some("blue"))
+        run(store.write(Seq(event)))
+        if (softCopy) run(before.write(Seq(event)))
+        val candidates = run(store.readRowsWithKeys(accountX, seq, deleted = false)).flatten.map(_._2)
+        candidates.toSet shouldBe (if (softCopy) Set(current, old) else Set(current))
+        val partition = if (softCopy) "k-account-" else "k-account-1"
+        val initial   = storedAt(table, partition, 1).get
+        table.seed(schema.table, initial.updated(schema.deleted, DdbValue.Bool(true)))
+        val expected = initial.updated(schema.deleted, DdbValue.Bool(true))
+        // Success requires a retained watermark, no new tombstone, and no remaining live copy.
+        Await.result(
+          store.writeTombstone(accountX, seq, candidates.sortBy(k => if (k == current) 0 else 1)).runWith(Sink.ignore),
+          5.seconds
+        )
+        val preserved = storedAt(table, partition, 1)
+        preserved.flatMap(_.get(schema.message)) shouldBe initial.get(schema.message)
+        preserved shouldBe Some(expected)
+        run(store.highestSequenceNr(accountX, None, None)) shouldBe Vector(Some(1L))
+        run(store.read(accountX, None, seq, None, None)).size shouldBe 1
+        run(store.read(accountX, None, seq, None, Some(false))) shouldBe empty
+      }
+    }
+
+    "empties a tagged live row with a write token and removes the duplicate" in {
+      val table           = newFixture().adapter
+      val (before, store) = legacyStores(table)
+      val event           = JournalTestSupport.row(accountX, 1, "tagged", tags = Some("blue"))
+      run(store.write(Seq(event)))
+      run(before.write(Seq(event)))
+      val live = storedAt(table, "k-account-1", 1).get
+      live.get(schema.writeToken) should not be empty
+      live.get(schema.tags) should not be empty
+      run(store.writeTombstone(accountX, seq, Seq(current, old)))
+      val expected = live
+        .updated(schema.deleted, DdbValue.Bool(true))
+        .updated(schema.message, DdbValue.Bin(Vector.empty)).removed(schema.tags).removed(schema.writeToken)
+      storedAt(table, "k-account-1", 1) shouldBe Some(expected)
+      storedAt(table, "k-account-", 1) shouldBe None
+    }
+
+    for (
+      variant <- com.github.j5ik2o.pekko.persistence.dynamodb.ddb.ClientVariant.all
+        .filterNot(_.capabilities.transactWrite)
+    ) {
+      s"refuses the two-key operation on ${variant.clientVersion} without the private hard-delete capability before mutation" in {
+        val table       = newFixture().adapter
+        val (_, writer) = legacyStores(table)
+        run(writer.write(Seq(JournalTestSupport.row(accountX, 1, "retain"))))
+        val initial   = storedAt(table, "k-account-1", 1)
+        val alternate = storedAt(table, "k-account-", 1)
+        val mutations = new AtomicInteger()
+        val adapter = new DdbClientAdapter {
+          override def capabilities: CapabilityProfile                             = variant.capabilities
+          override def queryAll(q: Operation.Query): Source[AttributeMap, NotUsed] = table.queryAll(q)
+          override def close(): Unit                                               = ()
+          override def run(op: Operation): Source[OperationResult, NotUsed] =
+            com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.OperationCapabilities
+              .validate(capabilities, op) match {
+              case Left(error) => Source.failed(new IllegalArgumentException(error.detail))
+              case Right(_) =>
+                if (!op.isInstanceOf[Operation.Get]) mutations.incrementAndGet()
+                table.run(op)
+            }
+        }
+        val (_, store) = legacyStores(adapter)
+        val cause      = intercept[Exception](run(store.writeTombstone(accountX, seq, Seq(current))))
+        cause.getMessage.toLowerCase(java.util.Locale.ROOT) should include("support")
+        storedAt(table, "k-account-", 1) shouldBe alternate
+        mutations.get() shouldBe 0
+        storedAt(table, "k-account-1", 1) shouldBe initial
+      }
+    }
+
+    for (
+      (name, codes) <- Seq(
+        "no reasons"       -> Vector.empty[String],
+        "missing slot"     -> Vector("ConditionalCheckFailed"),
+        "unknown slot"     -> Vector("ConditionalCheckFailed", "Unrecognized"),
+        "no rejected slot" -> Vector("None", "None")
+      )
+    ) {
+      s"stops after a cancelled highest transaction with $name" in {
+        val table            = newFixture().adapter
+        val (before, writer) = legacyStores(table)
+        val event            = JournalTestSupport.row(accountX, 1, "preserve")
+        run(before.write(Seq(event)))
+        run(writer.write(Seq(event)))
+        val live = storedAt(table, "k-account-1", 1).get
+        val soft = storedAt(table, "k-account-", 1).get.updated(schema.deleted, DdbValue.Bool(true))
+        table.seed(schema.table, soft)
+        val reasons = codes.zipWithIndex.map { case (code, i) => ConditionFailure(i, code) }
+        val adapter = new ScriptedTransactionAdapter(table, Seq(OperationResult.TransactionRejected(reasons)), _ => ())
+        val (_, store) = legacyStores(adapter)
+        intercept[Exception](run(store.writeTombstone(accountX, seq, Seq(current))))
+        adapter.hardDeletes.size shouldBe 1
+        val slots = adapter.hardDeletes.head.slots
+        slots.size shouldBe 2
+        slots.headOption.collect { case HardDeleteSlot.DeleteCopy(delete) => delete.key } shouldBe Some(current)
+        slots.lastOption.collect { case HardDeleteSlot.ConditionCheck(key, _) => key } shouldBe Some(old)
+        adapter.transactions shouldBe empty
+        storedAt(table, "k-account-1", 1) shouldBe Some(live)
+        storedAt(table, "k-account-", 1) shouldBe Some(soft)
+      }
+    }
+
+    "does not remove a foreign copy when its key was reassigned after the read" in {
+      val table           = newFixture().adapter
+      val (before, store) = legacyStores(table)
+      run(store.write(Seq(JournalTestSupport.row(accountX, 1, "ours", tags = Some("blue")))))
+      run(before.write(Seq(JournalTestSupport.row(accountZ, 1, "foreign"))))
+      val foreign = storedAt(table, "k-account-", 1)
+      intercept[Exception](run(store.writeTombstone(accountX, seq, Seq(current, old))))
+      run(store.highestSequenceNr(accountX, None, None)) shouldBe Vector(Some(1L))
+      storedAt(table, "k-account-", 1) shouldBe foreign
+    }
+
+    "marks the legacy event found by a strong read after every indexed key refused the update" in {
+      val table           = newFixture().adapter
+      val (before, store) = legacyStores(table)
+      run(before.write(Seq(JournalTestSupport.row(accountX, 1, "old"))))
+      run(store.writeTombstone(accountX, seq, Seq(indexed)))
+      assertTombstone(storedAt(table, "k-account-", 1).get, accountX, 1)
+      storedAt(table, "k-account-1", 1) shouldBe None
+    }
+
+    def classifyWithoutMutation(table: InMemoryDdbAdapter, key: RowKey): IllegalStateException = {
+      val readsOnly = new DdbClientAdapter with HardDeleteTransport {
+        override val capabilities: CapabilityProfile = table.capabilities
+        override def run(op: Operation): Source[OperationResult, NotUsed] = op match {
+          case g: Operation.Get if g.consistentRead => table.run(g)
+          case other                                => fail(s"unexpected request during classification: $other")
+        }
+        override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] =
+          fail(s"unexpected index query during classification: $query")
+        override private[dynamodb] def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed] =
+          fail(s"unexpected highest transaction during classification: $plan")
+        override def close(): Unit = ()
+      }
+      val (_, store) = legacyStores(readsOnly)
+      intercept[IllegalStateException](run(store.writeTombstone(accountX, seq, Seq(key))))
+    }
+
+    "fails without changing an indexed row whose payload is missing or has the wrong type" in {
+      for (payload <- Seq(None, Some(DdbValue.Str("unclassified")))) {
+        val table      = newFixture().adapter
+        val (_, store) = legacyStores(table)
+        run(store.write(Seq(JournalTestSupport.row(accountX, 1, "one"))))
+        val initial   = storedAt(table, "k-account-1", 1).get.removed(schema.message)
+        val malformed = payload.fold(initial)(value => initial.updated(schema.message, value))
+        table.seed(schema.table, malformed)
+        val failure = classifyWithoutMutation(table, current)
+        failure.getMessage should include("cannot be classified")
+        storedAt(table, "k-account-1", 1) shouldBe Some(malformed)
+        storedAt(table, "k-account-", 1) shouldBe None
+      }
+    }
+
+    "identifies a different stored sequence number and leaves the entire row intact" in {
+      val table      = newFixture().adapter
+      val (_, store) = legacyStores(table)
+      run(store.write(Seq(JournalTestSupport.row(accountX, 1, "one"))))
+      val different = storedAt(table, "k-account-1", 1).get.updated(schema.sequenceNr, DdbValue.Num(99))
+      table.seed(schema.table, different)
+      val failure = classifyWithoutMutation(table, current)
+      failure.getMessage should include("sequence number 99")
+      storedAt(table, "k-account-1", 1) shouldBe Some(different)
+      storedAt(table, "k-account-", 1) shouldBe None
+    }
+
+    "reports a key conflict without overwriting a foreign current row" in {
+      val table           = newFixture().adapter
+      val (before, store) = legacyStores(table)
+      run(before.write(Seq(JournalTestSupport.row(accountY, 1, "foreign"))))
+      val initial = storedAt(table, "k-account-1", 1)
+      intercept[JournalRowStoreException.KeyConflict](run(store.writeTombstone(accountX, seq, Seq(indexed))))
+      storedAt(table, "k-account-1", 1) shouldBe initial
+    }
+
+    for (reuse <- Seq(false, true)) {
+      s"close every resource after repeated close failures (same exception instance=$reuse)" in {
+        val first     = new IllegalStateException("first close")
+        val second    = if (reuse) first else new IllegalStateException("second close")
+        val different = new IllegalArgumentException("another close")
+        val steps     = scala.collection.mutable.ArrayBuffer.empty[Int]
+        def close(n: Int, error: Option[Throwable]): () => Unit = () => {
+          steps += n
+          error.foreach(e => throw e)
+        }
+        val failure = intercept[RuntimeException] {
+          com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.OneAttemptLowerDelete.closeAll(
+            close(1, Some(first)),
+            close(2, Some(second)),
+            close(3, Some(different)),
+            close(4, None)
+          )
+        }
+        info(s"close order=$steps first=$failure suppressed=${failure.getSuppressed.toVector}")
+        steps.toVector shouldBe Vector(1, 2, 3, 4)
+        (failure eq first) shouldBe true
+        failure.getSuppressed.toVector shouldBe (if (reuse) Vector(different) else Vector(second, different))
+      }
+    }
+
+    "stores distinct composite keys even when their printed values collide" in {
+      val table = newFixture().adapter
+      val p     = schema.partitionKey
+      val s     = schema.sortKey
+      val a     = AttributeMap.of(p -> DdbValue.Str("a)&" + s.value + "=Str(b"), s -> DdbValue.Str("c"))
+      val b     = AttributeMap.of(p -> DdbValue.Str("a"), s -> DdbValue.Str("b)&" + s.value + "=Str(c"))
+      val request =
+        Operation.TransactWrite(Vector(TransactItem.Put(schema.table, a), TransactItem.Put(schema.table, b)))
+      run(table.run(request))
+      for (row <- Seq(a, b)) {
+        run(table.run(Operation.Get(schema.table, RowKey(schema.table, row), consistentRead = true))) shouldBe
+        Vector(OperationResult.Item(Some(row)))
+      }
+      val pid   = DdbValue.Str("pages")
+      val first = a.updated(schema.persistenceId, pid)
+      val last  = b.updated(schema.persistenceId, pid)
+      table.seed(schema.table, first)
+      table.seed(schema.table, last)
+      val page = Operation.Query(schema.table, None, schema.persistenceId -> pid, limit = Some(1))
+      run(table.run(page)) shouldBe Vector(OperationResult.Items(Vector(first), Some(a)))
+      run(table.run(page.copy(exclusiveStartKey = Some(AttributeMap(a.entries.reverse))))) shouldBe
+      Vector(OperationResult.Items(Vector(last), None))
+      run(table.run(page.copy(exclusiveStartKey = Some(b)))) shouldBe Vector(OperationResult.Items(Vector.empty, None))
+      run(table.run(Operation.Delete(schema.table, RowKey(schema.table, a))))
+      run(table.run(Operation.Get(schema.table, RowKey(schema.table, b), consistentRead = true))) shouldBe
+      Vector(OperationResult.Item(Some(last)))
+    }
+
+    "rejects a repeated physical key in a transaction even when its attributes are reversed" in {
+      val table    = newFixture().adapter
+      val key      = current.values
+      val original = key.updated(schema.message, DdbValue.Str("original"))
+      val reversed = RowKey(schema.table, AttributeMap(key.entries.reverse))
+      table.seed(schema.table, original)
+      val request = Operation.TransactWrite(
+        Vector(
+          TransactItem.Put(schema.table, key.updated(schema.message, DdbValue.Str("replacement"))),
+          TransactItem.Delete(schema.table, reversed)
+        )
+      )
+      val failure = intercept[IllegalArgumentException](run(table.run(request)))
+      failure.getMessage should include("two transaction actions address the same item")
+      run(table.run(Operation.Get(schema.table, reversed, consistentRead = true))) shouldBe
+      Vector(OperationResult.Item(Some(original)))
+    }
+
+    for (scenario <- Seq("read fails", "put races", "put always refused", "update fails", "put fails")) {
+      scenario in {
+        val table = newFixture().adapter
+        val reads = new java.util.concurrent.ConcurrentLinkedQueue[Operation.Get]()
+        val puts  = new AtomicInteger()
+
+        var verifiedReads = 0
+        val injected      = new IllegalStateException(scenario)
+        val adapter = new DdbClientAdapter with HardDeleteTransport {
+          override val capabilities: CapabilityProfile                                 = table.capabilities
+          override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = table.queryAll(query)
+          override def close(): Unit                                                   = ()
+          override def run(op: Operation): Source[OperationResult, NotUsed] = op match {
+            case g: Operation.Get =>
+              reads.add(g)
+              if (scenario == "read fails") Source.failed(injected) else table.run(g)
+            case other => table.run(other)
+          }
+
+          override private[dynamodb] def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed] = {
+            val allReads     = reads.toArray(Array.empty[Operation.Get]).toVector
+            val attemptReads = allReads.drop(verifiedReads)
+            attemptReads.map(_.key) should contain theSameElementsAs Seq(current, old, indexed)
+            all(attemptReads.map(_.consistentRead)) shouldBe true
+            verifiedReads = allReads.size
+            val put = plan.slots.zipWithIndex.collectFirst { case (HardDeleteSlot.PutTombstone(item), slot) =>
+              item -> slot
+            }
+            put match {
+              case Some((item, slot)) =>
+                val attempt = puts.incrementAndGet()
+                plan.slots.size shouldBe 3
+                item.condition shouldBe Some(Condition.AttributeNotExists(schema.partitionKey))
+                if (scenario == "put fails") Source.failed(injected)
+                else if (scenario == "put always refused" || (scenario == "put races" && attempt == 1))
+                  Source.single(OperationResult.TransactionRejected(plan.slots.indices.map { i =>
+                    ConditionFailure(i, if (i == slot) "ConditionalCheckFailed" else "None")
+                  }.toVector))
+                else table.confirm(plan)
+              case None if scenario == "update fails" && plan.slots.exists(_.isInstanceOf[HardDeleteSlot.EmptyLive]) =>
+                Source.failed(injected)
+              case None => table.confirm(plan)
+            }
+          }
+        }
+        val (_, store) = legacyStores(adapter)
+        if (scenario == "update fails") run(store.write(Seq(JournalTestSupport.row(accountX, 1, "live"))))
+        def write(): Unit = { run(store.writeTombstone(accountX, seq, Seq(indexed))); () }
+        scenario match {
+          case "put races" =>
+            write()
+            puts.get() shouldBe 2
+            reads.size() should be >= 6
+            assertTombstone(storedAt(table, "k-account-1", 1).get, accountX, 1)
+          case "put always refused" =>
+            intercept[Exception](write())
+            puts.get() should be >= 2
+            puts.get() should be <= 3
+          case _ =>
+            val failure = intercept[Exception](write())
+            Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toList should contain(injected)
+            puts.get() shouldBe (if (scenario == "put fails") 1 else 0)
+        }
+        val gets = reads.toArray(Array.empty[Operation.Get]).toVector
+        all(gets.map(_.consistentRead)) shouldBe true
+        if (puts.get() > 0) gets.map(_.key).toSet shouldBe Set(current, old, indexed)
+      }
+    }
   }
 
   /** Review of #1055: call A puts the new event of `account-1` at 1, and before A fails at 2, another call soft deletes

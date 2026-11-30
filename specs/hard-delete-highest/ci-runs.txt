@@ -1,0 +1,10 @@
+# The joint run exercises the seven designLeg invariants and the physical row refinement in each sample.
+pass indexedDelete.qnt --main combined --invariants original revised --max-samples 30000 --max-steps 30 --seed 0x4b11
+# Negative controls: removing the high watermark, and using only pid and sequence in a stale candidate's condition.
+violation hardDeleteHighest.qnt --main current --invariants H1 H2 H3 H4 H6 H7 H8 --max-samples 30000 --max-steps 30 --seed 0x4b12
+violation indexedDelete.qnt --main unguarded --invariant H8 --max-samples 30000 --max-steps 30 --seed 0x4b13
+
+# The same lower-row inputs distinguish the approved plan from each regression.
+pass lowerDelete.qnt --main knownLower --invariant safe --max-samples 3000 --max-steps 12 --seed 0x1077
+violation lowerDelete.qnt --main indexedLowerOnly --invariant noLiveCopyAfterSuccess --max-samples 3000 --max-steps 12 --seed 0x1077
+violation lowerDelete.qnt --main maskedLowerLoss --invariant noHiddenLoss --max-samples 3000 --max-steps 12 --seed 0x1077

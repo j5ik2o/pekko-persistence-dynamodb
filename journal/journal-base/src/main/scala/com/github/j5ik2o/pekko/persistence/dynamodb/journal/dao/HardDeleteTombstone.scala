@@ -18,12 +18,21 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao
 import org.apache.pekko.NotUsed
 import org.apache.pekko.stream.scaladsl.Source
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ ClientVariant, RowKey }
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.JournalRow
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
 
-/** A journal row together with the key of the base table that the journal rows index returned for it. */
-private[dynamodb] final case class KeyedJournalRow(row: JournalRow, key: RowKey)
+/** The classification of one journal row that a hard delete works on, together with the key of the base table that the
+  * journal rows index returned for it: the key, the sequence number, whether the row is soft deleted and whether it
+  * still carries the event body. The body itself is not part of the record: a traversal classifies each row as it is
+  * consumed and drops it, so the rows of every page are not accumulated with their decoded bodies (the traversal
+  * decision of PR #1077).
+  */
+private[dynamodb] final case class KeyedJournalRow(
+    key: RowKey,
+    sequenceNumber: SequenceNumber,
+    deleted: Boolean,
+    carriesBody: Boolean
+)
 
 /** The capability of keeping the highest sequence number of a persistence id when every event of it is hard deleted, by
   * leaving the last deleted row as an empty tombstone (design 5.8 of PPD 2.0.0). Only the drivers of
@@ -42,6 +51,15 @@ private[dynamodb] trait HardDeleteTombstone {
       deleted: Boolean
   ): Source[Seq[KeyedJournalRow], NotUsed]
 
+  /** Reads every row up to `toSequenceNr` in one index traversal, whatever its deleted state, so that a hard delete
+    * observes its candidates (live rows and empty tombstones) and the lower keys from the same pages (the lower-delete
+    * decision of PR #1077).
+    */
+  private[dynamodb] def getJournalRowsWithKeys(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber
+  ): Source[Seq[KeyedJournalRow], NotUsed]
+
   private[dynamodb] def writeTombstone(
       persistenceId: PersistenceId,
       sequenceNumber: SequenceNumber,
@@ -50,6 +68,35 @@ private[dynamodb] trait HardDeleteTombstone {
 
   private[dynamodb] def deleteJournalRows(
       keys: Seq[PersistenceIdWithSeqNr]
+  ): Source[Long, NotUsed]
+
+  /** Physically deletes the one journal row under the exact `key` the index returned, for the rows below the highest
+    * sequence number of a hard delete (design 5.8, rule M11.8 of PPD 2.0.0). The result is 1 when the row was deleted
+    * and 0 when the row was already absent or had become a body-carrying soft-deleted row.
+    */
+  private[dynamodb] def deleteJournalRowByKey(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey
+  ): Source[Long, NotUsed]
+
+  /** Whether the lower rows of a hard delete can be sent with automatic resends suppressed (neither the plugin write
+    * backoff nor an SDK/HTTP resend). A driver whose journal client comes from a custom factory cannot prove that
+    * suppression, so it answers false and a hard delete with known lower rows is refused before its first mutation (the
+    * lower-delete decision of PR #1077).
+    */
+  private[dynamodb] def oneAttemptLowerDeleteSupported: Boolean
+
+  /** Deletes the copies of one lower event under every known key (the keys the index traversal returned, the current
+    * key and the derivable legacy key), in a deterministic physical order, after the highest row has been confirmed.
+    * Each delete is conditional on the persistence id, the sequence number and a live or empty-tombstone state, and is
+    * sent once: a refusal is classified by a strong read, and anything but absence or a same-event body-carrying soft
+    * row fails and stops the remaining keys. The result counts the copies actually deleted.
+    */
+  private[dynamodb] def deleteLowerRow(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      indexedKeys: Seq[RowKey]
   ): Source[Long, NotUsed]
 }
 

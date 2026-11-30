@@ -16,7 +16,11 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v2
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
-import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.OperationCapabilities
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.{
+  HardDeletePlan,
+  HardDeleteTransport,
+  OperationCapabilities
+}
 import org.apache.pekko.NotUsed
 import org.apache.pekko.stream.scaladsl.Source
 import software.amazon.awssdk.services.dynamodb.model.{ ConditionalCheckFailedException, TransactionCanceledException }
@@ -51,6 +55,37 @@ final class V2ClientAdapter(
       .flatMap(_ => V2OperationRenderer.render(operation)) match {
       case Left(error)     => Source.failed(new IllegalArgumentException(error.detail))
       case Right(rendered) => Source.future(execute(rendered))
+    }
+
+  /** The view of this adapter that the journal binding uses for the hard delete (design 5.8, rule M11.6 of PPD 2.0.0).
+    * The wrapper delegates every public operation and `close` to this same client and adds the internal transport that
+    * sends one validated hard-delete plan. The adapter itself keeps only the four public methods.
+    */
+  private[dynamodb] def forHardDelete: DdbClientAdapter = new DdbClientAdapter with HardDeleteTransport {
+    override def capabilities: CapabilityProfile                             = V2ClientAdapter.this.capabilities
+    override def run(op: Operation): Source[OperationResult, NotUsed]        = V2ClientAdapter.this.run(op)
+    override def queryAll(q: Operation.Query): Source[AttributeMap, NotUsed] = V2ClientAdapter.this.queryAll(q)
+    override def close(): Unit                                               = V2ClientAdapter.this.close()
+
+    override private[dynamodb] def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed] =
+      V2ClientAdapter.this.confirmHardDelete(plan)
+  }
+
+  /** The DAX variant is not certified for the hard-delete transaction and fails before anything is sent; the ordinary
+    * v2 variant sends the plan as its one transactional write.
+    */
+  private def confirmHardDelete(plan: HardDeletePlan): Source[OperationResult, NotUsed] =
+    if (variant == ClientVariant.V2Dax) {
+      Source.failed(
+        new UnsupportedOperationException(
+          "the v2-dax client does not support the hard-delete transaction that keeps the highest sequence number"
+        )
+      )
+    } else {
+      V2OperationRenderer.renderHardDelete(plan) match {
+        case Left(error)     => Source.failed(new IllegalArgumentException(error.detail))
+        case Right(rendered) => Source.future(execute(rendered))
+      }
     }
 
   override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = {

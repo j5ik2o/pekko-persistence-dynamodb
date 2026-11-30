@@ -437,7 +437,9 @@ final class JournalHeadMigrationSpec extends JournalHeadSpecSupport {
         expectStopped(probe, actor)
       }
 
-      journalRows(pid) shouldBe empty
+      journalSequenceNrs(pid) shouldBe Seq(3L)
+      // A pre-tombstone deployment can leave only the head. Recreate that migration input.
+      deleteJournalRows(pid)
       val snapshots = dynamoDBClient.scan(
         new ScanRequest()
           .withTableName(snapshotTableName)

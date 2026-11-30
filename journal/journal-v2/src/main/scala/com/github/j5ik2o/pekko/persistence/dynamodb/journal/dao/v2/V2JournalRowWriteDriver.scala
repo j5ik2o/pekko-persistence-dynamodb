@@ -19,15 +19,16 @@ import org.apache.pekko.NotUsed
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.stream.{ Materializer, SystemMaterializer }
 import org.apache.pekko.stream.scaladsl.{ Flow, Sink, Source }
-import com.github.j5ik2o.pekko.persistence.dynamodb.client.Backoff
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.v2.StreamWriteClient
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v2.{ V2ClientAdapter, V2OperationRenderer, V2RenderedOperation }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal._
+import com.github.j5ik2o.pekko.persistence.dynamodb.utils.V2ClientUtils
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
   HardDeleteTombstone,
   JournalRowWriteDriver,
   KeyedJournalRow,
+  OneAttemptLowerDelete,
   PersistenceIdWithSeqNr,
   StrongRowReads,
   StrongRowState
@@ -83,10 +84,27 @@ final class V2JournalRowWriteDriver(
         )
       )
 
+  // The dedicated one-attempt transport of the lower deletes, acquired lazily on the first lower delete.
+  // Only the standard driver factory arranges it, and only for a binding that owns the ordinary client it
+  // created through the default client factory (the lower-delete decision of PR #1077).
+  private val oneAttemptLowerDelete = new OneAttemptLowerDelete(() =>
+    V2ClientUtils.createV2OneAttemptAdapter(
+      pluginContext,
+      clientVariant,
+      pluginExecutor,
+      pluginConfig.configRootPath
+    )
+  )
+
   private val store = JournalRowStore.fromPluginContext(
     pluginContext,
-    new V2ClientAdapter(clientVariant, asyncClient, syncClient, pluginExecutor)
+    new V2ClientAdapter(clientVariant, asyncClient, syncClient, pluginExecutor).forHardDelete
   )
+
+  private[dynamodb] def arrangeOneAttemptLowerDelete(): Unit =
+    store.lowerDeleteAdapter = Some(oneAttemptLowerDelete)
+
+  private val headSupport = new V2HeadWriteSupport(pluginContext, store)
 
   private val readDriver: V2JournalRowReadDriver = new V2JournalRowReadDriver(
     pluginContext,
@@ -106,8 +124,14 @@ final class V2JournalRowWriteDriver(
   ): Source[Seq[KeyedJournalRow], NotUsed] =
     store
       .readRowsWithKeys(persistenceId, toSequenceNr, deleted).map(_.map { case (row, key) =>
-        KeyedJournalRow(row, key)
+        KeyedJournalRow(key, row.sequenceNumber, row.deleted, row.message.nonEmpty)
       })
+
+  override private[dynamodb] def getJournalRowsWithKeys(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber
+  ): Source[Seq[KeyedJournalRow], NotUsed] =
+    store.readAllRowsWithKeys(persistenceId, toSequenceNr)
 
   override private[dynamodb] def writeTombstone(
       persistenceId: PersistenceId,
@@ -119,13 +143,26 @@ final class V2JournalRowWriteDriver(
       keys: Seq[PersistenceIdWithSeqNr]
   ): Source[Long, NotUsed] = store.delete(keys)
 
-  override def dispose(): Unit = {
-    (asyncClient, syncClient) match {
-      case (Some(a), _) => a.close()
-      case (_, Some(s)) => s.close()
-      case _            =>
-    }
-  }
+  override private[dynamodb] def deleteJournalRowByKey(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey
+  ): Source[Long, NotUsed] = store.deleteRowByKey(persistenceId, sequenceNumber, key)
+
+  override private[dynamodb] def oneAttemptLowerDeleteSupported: Boolean = store.oneAttemptLowerDeleteSupported
+
+  override private[dynamodb] def deleteLowerRow(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      indexedKeys: Seq[RowKey]
+  ): Source[Long, NotUsed] = store.deleteLowerRow(persistenceId, sequenceNumber, indexedKeys)
+
+  override def dispose(): Unit =
+    OneAttemptLowerDelete.closeAll(
+      () => oneAttemptLowerDelete.closeAcquired(),
+      () => asyncClient.foreach(_.close()),
+      () => syncClient.foreach(_.close())
+    )
 
   override def getJournalRows(
       persistenceId: PersistenceId,
@@ -203,16 +240,16 @@ final class V2JournalRowWriteDriver(
             Source.future(classifyTransactionCancellation(request, canceled)).flatMapConcat {
               case TransactionCancellation.Rejected(journalHeadException) =>
                 Source.failed(journalHeadException)
-              case TransactionCancellation.Retryable(_) if attempt < maxWriteAttempts =>
+              case TransactionCancellation.Retryable(_) if attempt < headSupport.maxWriteAttempts =>
                 val next = executeTransaction(request, transactWriteItemsRequest, attempt + 1)
                 if (pluginConfig.writeBackoffConfig.enabled)
-                  Source.single(()).initialDelay(backoffDelay(attempt)).flatMapConcat(_ => next)
+                  Source.single(()).initialDelay(headSupport.backoffDelay(attempt)).flatMapConcat(_ => next)
                 else next
               case TransactionCancellation.Retryable(reason) =>
                 Source.failed(
                   new JournalHeadConcurrentWriteException(
                     request.head.persistenceId.asString,
-                    maxWriteAttempts,
+                    headSupport.maxWriteAttempts,
                     reason
                   )
                 )
@@ -221,19 +258,6 @@ final class V2JournalRowWriteDriver(
             }
         }
       )
-
-  /** The cancellations DynamoDB can report for this transaction, as the write acts on them. */
-  private sealed trait TransactionCancellation
-  private object TransactionCancellation {
-    final case class Rejected(exception: JournalHeadException) extends TransactionCancellation
-    final case class Retryable(reason: String) extends TransactionCancellation
-    case object Unclassified extends TransactionCancellation
-  }
-
-  private val maxWriteAttempts: Int = math.max(0, pluginConfig.writeBackoffConfig.maxRestarts) + 1
-
-  private def backoffDelay(attempt: Int): FiniteDuration =
-    Backoff.backoffDelay(pluginConfig.writeBackoffConfig, attempt)
 
   /** The async client fails the future with the SDK exception, sometimes wrapped in another exception. */
   @scala.annotation.tailrec
@@ -253,7 +277,7 @@ final class V2JournalRowWriteDriver(
     val keyedRows: Either[WriteRejection, Vector[(JournalRow, RowKey)]] =
       request.rows.foldLeft[Either[WriteRejection, Vector[(JournalRow, RowKey)]]](Right(Vector.empty)) {
         case (Right(acc), row) =>
-          keyOf(row).map(key => acc :+ (row -> key))
+          headSupport.keyOf(row).map(key => acc :+ (row -> key))
         case (left @ Left(_), _) =>
           left
       }
@@ -323,16 +347,12 @@ final class V2JournalRowWriteDriver(
     }
   }
 
-  private def keyOf(row: JournalRow): Either[WriteRejection, RowKey] =
-    store.keyCodec
-      .keyOf(row.persistenceId, row.sequenceNumber, partitionKeyResolver, sortKeyResolver)
-      .left
-      .map(error =>
-        WriteRejection.UnkeyableRow(
-          row.persistenceId.asString,
-          s"cannot build the journal row key: $error"
-        )
-      )
+  private sealed trait TransactionCancellation
+  private object TransactionCancellation {
+    final case class Rejected(exception: JournalHeadException) extends TransactionCancellation
+    final case class Retryable(reason: String) extends TransactionCancellation
+    case object Unclassified extends TransactionCancellation
+  }
 
   /** Maps a cancelled transaction to what the write does next. The JournalHead table is read back so that "the head has
     * not been migrated yet" can be told apart from "the head did not continue from this write".
@@ -390,7 +410,6 @@ final class V2JournalRowWriteDriver(
       Future.successful(cancellation)
     }
   }
-
   override def headSequenceNr(persistenceId: PersistenceId): Source[Option[Long], NotUsed] =
     store.headSequenceNr(persistenceId)
 

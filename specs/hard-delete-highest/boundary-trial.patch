@@ -1,0 +1,246 @@
+--- /dev/null
++++ b/base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/internal/HardDeleteTrial.scala
+@@ -0,0 +1,100 @@
++package com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal
++
++import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
++import org.apache.pekko.NotUsed
++import org.apache.pekko.stream.scaladsl.Source
++import scala.util.Try
++
++// Isolated type experiment for one live row and one absent row.
++private[dynamodb] final case class HardDeleteColumns(
++    hash: AttributeName,
++    sort: AttributeName,
++    pid: AttributeName,
++    seq: AttributeName,
++    deleted: AttributeName,
++    body: AttributeName,
++    order: AttributeName,
++    tags: AttributeName,
++    token: AttributeName
++)
++private[dynamodb] sealed trait HardDeleteSlot
++private[dynamodb] object HardDeleteSlot {
++  final case class ConditionCheck(key: RowKey, condition: Condition) extends HardDeleteSlot
++  final case class EmptyLive(update: TransactItem.Update) extends HardDeleteSlot
++  final case class PutTombstone(put: TransactItem.Put) extends HardDeleteSlot
++  final case class DeleteCopy(delete: TransactItem.Delete) extends HardDeleteSlot
++}
++private[dynamodb] final class HardDeletePlan private (
++    table: TableName,
++    c: HardDeleteColumns,
++    pid: String,
++    seq: Long,
++    known: Vector[RowKey],
++    observations: Vector[(RowKey, Option[AttributeMap])]
++) {
++  val slots: Vector[HardDeleteSlot] = {
++    def physical(k: RowKey) = k.values.sorted
++    require(known.size >= 2 && known.size <= ItemSize.MaxItemsPerTransaction)
++    require(known.forall(k => k.table == table && k.values.names.toSet == Set(c.hash, c.sort)))
++    require(known.map(physical).distinct.size == known.size)
++    require(observations.forall(_._1.table == table))
++    require(
++      observations.size == known.size && observations.map(pair => physical(pair._1)).toSet == known.map(physical).toSet
++    )
++    val images = observations.flatMap(_._2)
++    require(images.forall(item => ItemSize.of(item) <= ItemSize.MaxItemSizeBytes))
++    require(images.map(item => ItemSize.of(item).toLong).sum <= ItemSize.MaxTransactionSizeBytes)
++    def eqColumn(name: AttributeName, value: DdbValue): Condition =
++      Condition.Compare(Operand.Column(name), CompareOp.Eq, Operand.Literal(value))
++    val byKey = observations.map { case (key, image) => physical(key) -> image }.toMap
++    val slots = known.map(key => key -> byKey(physical(key))).map {
++      case (key, None) => HardDeleteSlot.ConditionCheck(key, Condition.AttributeNotExists(c.hash))
++      case (key, Some(item)) =>
++        require(key.values.entries.forall { case (n, v) => item.get(n).contains(v) })
++        require(item.get(c.pid).contains(DdbValue.Str(pid)) && item.get(c.seq).contains(DdbValue.Num(seq)))
++        require(item.get(c.deleted).contains(DdbValue.Bool(false)))
++        require(item.get(c.body).exists { case DdbValue.Bin(bytes) => bytes.nonEmpty; case _ => false })
++        val guard = Condition.And(
++          Condition.And(eqColumn(c.pid, DdbValue.Str(pid)), eqColumn(c.seq, DdbValue.Num(seq))),
++          Condition.And(
++            eqColumn(c.deleted, DdbValue.Bool(false)),
++            Condition.Compare(Operand.Column(c.body), CompareOp.Gt, Operand.Literal(DdbValue.Bin(Vector.empty)))
++          )
++        )
++        HardDeleteSlot.EmptyLive(
++          TransactItem.Update(
++            table,
++            key,
++            Vector(
++              AttributeUpdate.Set(c.deleted, DdbValue.Bool(true)),
++              AttributeUpdate.Set(c.body, DdbValue.Bin(Vector.empty)),
++              AttributeUpdate.Remove(c.tags),
++              AttributeUpdate.Remove(c.token)
++            ),
++            Some(guard)
++          )
++        )
++    }
++    require(images.size == 1, "only one live image is exercised by the isolated trial")
++    slots
++  }
++}
++private[dynamodb] object HardDeletePlan {
++  def prepare(
++      table: TableName,
++      c: HardDeleteColumns,
++      pid: String,
++      seq: Long,
++      known: Vector[RowKey],
++      observations: Vector[(RowKey, Option[AttributeMap])]
++  ): Either[Throwable, HardDeletePlan] = Try(new HardDeletePlan(table, c, pid, seq, known, observations)).toEither
++}
++private[dynamodb] trait HardDeleteTransport {
++  private[dynamodb] def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed]
++}
++private[dynamodb] object HardDeleteExecutor {
++  def run(adapter: DdbClientAdapter, plan: HardDeletePlan): Source[OperationResult, NotUsed] = adapter match {
++    case transport: HardDeleteTransport => transport.confirm(plan)
++    case _                              => Source.failed(new UnsupportedOperationException("no internal transport"))
++  }
++}
+--- a/base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/DdbClientAdapter.scala
++++ b/base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/DdbClientAdapter.scala
+@@ -32,23 +32,6 @@
+
+   def run(operation: Operation): Source[OperationResult, NotUsed]
+
+-  /** Sends the one transaction of a hard delete that keeps the highest sequence number (design 5.8, M11 of PPD 2.0.0).
+-    * This is not a general transaction path: the generic capability table is unchanged, and an adapter without the
+-    * private hard-delete capability fails here before anything is sent. The default sends the transaction through `run`
+-    * when the variant carries generic transactional writes, and fails otherwise. The v1 adapter overrides it with the
+-    * internal two-key capability of the ordinary v1 variant.
+-    */
+-  def runHardDeleteTransactWrite(items: Vector[TransactItem]): Source[OperationResult, NotUsed] =
+-    if (capabilities.transactWrite) {
+-      run(Operation.TransactWrite(items))
+-    } else {
+-      Source.failed(
+-        new UnsupportedOperationException(
+-          "this client does not support the hard-delete transaction that keeps the highest sequence number"
+-        )
+-      )
+-    }
+-
+   def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed]
+
+   def close(): Unit
+--- a/base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/Operation.scala
++++ b/base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/Operation.scala
+@@ -55,8 +55,6 @@
+ sealed trait TransactItem
+
+ object TransactItem {
+-  final case class ConditionCheck(key: RowKey, condition: Condition) extends TransactItem
+-
+   final case class Put(table: TableName, item: AttributeMap, condition: Option[Condition] = None) extends TransactItem
+
+   final case class Delete(table: TableName, key: RowKey, condition: Option[Condition] = None) extends TransactItem
+--- a/base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/internal/OperationKeys.scala
++++ b/base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/internal/OperationKeys.scala
+@@ -40,7 +40,6 @@
+   }
+
+   private def validateTransactItem(item: TransactItem): Either[EncodeError, Unit] = item match {
+-    case TransactItem.ConditionCheck(key, _)   => check(key.table, key)
+     case TransactItem.Delete(table, key, _)    => check(table, key)
+     case TransactItem.Update(table, key, _, _) => check(table, key)
+     case TransactItem.Put(_, _, _)             => Right(())
+--- a/base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/internal/OperationPlanner.scala
++++ b/base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/internal/OperationPlanner.scala
+@@ -91,6 +91,15 @@
+       }
+   }
+
++  def planHardDelete(plan: HardDeletePlan): Either[EncodeError, RenderedOperation.TransactWrite] =
++    sequence(plan.slots.map {
++      case HardDeleteSlot.ConditionCheck(k, c) =>
++        Right(RenderedTransactItem.ConditionCheck(k.table, k.values, Some(renderCondition(c))))
++      case HardDeleteSlot.EmptyLive(u)    => renderTransactItem(u)
++      case HardDeleteSlot.PutTombstone(p) => renderTransactItem(p)
++      case HardDeleteSlot.DeleteCopy(d)   => renderTransactItem(d)
++    }).map(RenderedOperation.TransactWrite.apply)
++
+   def renderCondition(condition: Condition): RenderedExpression = {
+     val builder    = new ExpressionBuilder
+     val expression = builder.condition(condition)
+@@ -107,8 +116,6 @@
+     }
+
+   private def renderTransactItem(item: TransactItem): Either[EncodeError, RenderedTransactItem] = item match {
+-    case TransactItem.ConditionCheck(key, condition) =>
+-      Right(RenderedTransactItem.ConditionCheck(key.table, key.values, Some(renderCondition(condition))))
+     case TransactItem.Put(table, attributes, condition) =>
+       Right(RenderedTransactItem.Put(table, attributes, condition.map(renderCondition)))
+     case TransactItem.Delete(table, key, condition) =>
+--- a/base/base-v1/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/v1/V1OperationRenderer.scala
++++ b/base/base-v1/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/v1/V1OperationRenderer.scala
+@@ -35,6 +35,7 @@
+ import com.amazonaws.services.dynamodbv2.model.{ Update => TransactionUpdate }
+ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ AttributeName, DdbValue, EncodeError, Operation }
+ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.{
++  HardDeletePlan,
+   OperationPlanner,
+   RenderedExpression,
+   RenderedOperation,
+@@ -52,6 +53,9 @@
+
+   def render(operation: Operation): Either[EncodeError, V1RenderedOperation] =
+     OperationPlanner.plan(operation).map(renderPlan)
++
++  private[v1] def renderHardDelete(plan: HardDeletePlan): Either[EncodeError, V1RenderedOperation] =
++    OperationPlanner.planHardDelete(plan).map(renderPlan)
+
+   private def renderPlan(plan: RenderedOperation): V1RenderedOperation = plan match {
+     case RenderedOperation.Put(table, item, condition) =>
+--- a/base/base-v1/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/v1/V1ClientAdapter.scala
++++ b/base/base-v1/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/ddb/v1/V1ClientAdapter.scala
+@@ -18,7 +18,11 @@
+ import com.amazonaws.services.dynamodbv2.model.{ ConditionalCheckFailedException, TransactionCanceledException }
+ import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
+ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
+-import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.OperationCapabilities
++import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.{
++  HardDeletePlan,
++  HardDeleteTransport,
++  OperationCapabilities
++}
+ import com.github.j5ik2o.pekko.persistence.dynamodb.utils.CompletableFutureUtils._
+ import org.apache.pekko.NotUsed
+ import org.apache.pekko.stream.scaladsl.Source
+@@ -63,7 +67,17 @@
+     * keys of one event, and the generic capability table still reports no transactional writes for v1. The DAX variant
+     * is not certified for it and fails before anything is sent.
+     */
+-  override def runHardDeleteTransactWrite(items: Vector[TransactItem]): Source[OperationResult, NotUsed] =
++  private[dynamodb] def forHardDelete: DdbClientAdapter = new DdbClientAdapter with HardDeleteTransport {
++    override def capabilities: CapabilityProfile                             = V1ClientAdapter.this.capabilities
++    override def run(op: Operation): Source[OperationResult, NotUsed]        = V1ClientAdapter.this.run(op)
++    override def queryAll(q: Operation.Query): Source[AttributeMap, NotUsed] = V1ClientAdapter.this.queryAll(q)
++    override def close(): Unit                                               = V1ClientAdapter.this.close()
++    override private[dynamodb] def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed] =
++      V1ClientAdapter.this.confirm(plan)
++  }
++
++  private def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed] = {
++    val items = plan.slots
+     if (variant == ClientVariant.V1Dax) {
+       Source.failed(
+         new UnsupportedOperationException(
+@@ -77,11 +91,13 @@
+         )
+       )
+     } else {
+-      V1OperationRenderer.render(Operation.TransactWrite(items)) match {
++      V1OperationRenderer.renderHardDelete(plan) match {
+         case Left(error)     => Source.failed(new IllegalArgumentException(error.detail))
+         case Right(rendered) => Source.future(execute(rendered))
+       }
+     }
++
++  }
+
+   override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = {
+     def loop(next: Option[AttributeMap]): Source[AttributeMap, NotUsed] = {

@@ -18,23 +18,30 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal.store
 import org.apache.pekko.NotUsed
 import org.apache.pekko.stream.scaladsl.Source
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.{ HardDeletePlan, HardDeleteSlot, HardDeleteTransport }
 
 import scala.collection.mutable
 
-final class InMemoryDdbAdapter(keyColumns: Map[TableName, Vector[AttributeName]]) extends DdbClientAdapter {
+final class InMemoryDdbAdapter(keyColumns: Map[TableName, Vector[AttributeName]])
+    extends DdbClientAdapter
+    with HardDeleteTransport {
 
   override val capabilities: CapabilityProfile = CapabilityProfile.V2
 
-  private val tables: mutable.Map[TableName, mutable.LinkedHashMap[String, AttributeMap]] = mutable.Map.empty
+  private val tables: mutable.Map[TableName, mutable.LinkedHashMap[AttributeMap, AttributeMap]] = mutable.Map.empty
 
-  def seed(table: TableName, item: AttributeMap): Unit = {
-    tableItems(table).update(itemId(table, item), item)
+  def seed(table: TableName, item: AttributeMap): Unit = synchronized {
+    tableItems(table).update(keysOf(table, item), item)
     ()
   }
 
-  override def run(operation: Operation): Source[OperationResult, NotUsed] = Source.single(apply(operation))
+  override def run(operation: Operation): Source[OperationResult, NotUsed] = synchronized {
+    Source.single(apply(operation))
+  }
 
-  override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = Source(select(query).values)
+  override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = synchronized {
+    Source(select(query).values)
+  }
 
   override def close(): Unit = ()
 
@@ -43,23 +50,23 @@ final class InMemoryDdbAdapter(keyColumns: Map[TableName, Vector[AttributeName]]
 
   private def apply(operation: Operation): OperationResult = operation match {
     case Operation.Put(table, item, condition) =>
-      val existing = tables.get(table).flatMap(_.get(itemId(table, item)))
+      val existing = tables.get(table).flatMap(_.get(keysOf(table, item)))
       if (condition.exists(c => !matchesCondition(existing.getOrElse(AttributeMap.empty), c))) rejected
       else {
-        tableItems(table).update(itemId(table, item), item)
+        tableItems(table).update(keysOf(table, item), item)
         OperationResult.Written(1)
       }
     case Operation.Get(table, key, _) =>
-      OperationResult.Item(tables.get(table).flatMap(_.get(id(key.values.entries))))
+      OperationResult.Item(tables.get(table).flatMap(_.get(keysOf(table, key.values))))
     case Operation.Delete(table, key, condition) =>
-      val existing = tables.get(table).flatMap(_.get(id(key.values.entries)))
+      val existing = tables.get(table).flatMap(_.get(keysOf(table, key.values)))
       if (condition.exists(c => !matchesCondition(existing.getOrElse(AttributeMap.empty), c))) rejected
       else {
-        tables.get(table).foreach(_.remove(id(key.values.entries)))
+        tables.get(table).foreach(_.remove(keysOf(table, key.values)))
         OperationResult.Written(1)
       }
     case Operation.Update(table, key, updates, condition) =>
-      val existing = tables.get(table).flatMap(_.get(id(key.values.entries)))
+      val existing = tables.get(table).flatMap(_.get(keysOf(table, key.values)))
       val current  = existing.getOrElse(key.values)
       if (condition.exists(c => !matchesCondition(existing.getOrElse(AttributeMap.empty), c))) {
         OperationResult.ConditionRejected(Vector(ConditionFailure(0, "ConditionalCheckFailed")))
@@ -68,17 +75,63 @@ final class InMemoryDdbAdapter(keyColumns: Map[TableName, Vector[AttributeName]]
           case (item, AttributeUpdate.Set(name, value)) => item.updated(name, value)
           case (item, AttributeUpdate.Remove(name))     => item.removed(name)
         }
-        tableItems(table).update(id(key.values.entries), updated)
+        tableItems(table).update(keysOf(table, key.values), updated)
         OperationResult.Written(1)
       }
     case query: Operation.Query =>
       select(query)
     case Operation.BatchWrite(table, puts, deletes) =>
-      puts.foreach(item => tableItems(table).update(itemId(table, item), item))
-      deletes.foreach(key => tables.get(table).foreach(_.remove(id(key.values.entries))))
+      puts.foreach(item => tableItems(table).update(keysOf(table, item), item))
+      deletes.foreach(key => tables.get(table).foreach(_.remove(keysOf(table, key.values))))
       OperationResult.Written(puts.size + deletes.size)
     case Operation.TransactWrite(items) =>
+      transact(items)(applyMutation)
+  }
+
+  override private[dynamodb] def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed] = synchronized {
+    val result = transact(plan.slots) {
+      case (staged, HardDeleteSlot.ConditionCheck(key, condition)) =>
+        val id  = keysOf(key.table, key.values)
+        val row = staged.tables.get(key.table).flatMap(_.get(id)).getOrElse(AttributeMap.empty)
+        (key.table, id, if (matchesCondition(row, condition)) OperationResult.Written(0) else rejected)
+      case (staged, HardDeleteSlot.PutTombstone(put))  => applyMutation(staged, put)
+      case (staged, HardDeleteSlot.EmptyLive(update))  => applyMutation(staged, update)
+      case (staged, HardDeleteSlot.DeleteCopy(delete)) => applyMutation(staged, delete)
+    }
+    Source.single(result)
+  }
+
+  private def applyMutation(
+      staged: InMemoryDdbAdapter,
+      item: TransactItem
+  ): (TableName, AttributeMap, OperationResult) =
+    item match {
+      case TransactItem.Put(table, row, condition) =>
+        (table, keysOf(table, row), staged.apply(Operation.Put(table, row, condition)))
+      case TransactItem.Update(table, key, changes, condition) =>
+        (table, keysOf(table, key.values), staged.apply(Operation.Update(table, key, changes, condition)))
+      case TransactItem.Delete(table, key, condition) =>
+        (table, keysOf(table, key.values), staged.apply(Operation.Delete(table, key, condition)))
+    }
+
+  // Evaluate every slot so the cancellation reasons retain their original positions.
+  private def transact[A](items: Vector[A])(
+      applyItem: (InMemoryDdbAdapter, A) => (TableName, AttributeMap, OperationResult)
+  ): OperationResult = {
+    val staged = new InMemoryDdbAdapter(keyColumns)
+    tables.foreach { case (name, rows) => rows.values.foreach(staged.seed(name, _)) }
+    val touched = mutable.Set.empty[(TableName, AttributeMap)]
+    val reasons = items.zipWithIndex.map { case (item, index) =>
+      val (table, key, result) = applyItem(staged, item)
+      require(touched.add(table -> key), "two transaction actions address the same item")
+      ConditionFailure(index, if (result == rejected) "ConditionalCheckFailed" else "None")
+    }
+    if (reasons.exists(_.code != "None")) OperationResult.TransactionRejected(reasons)
+    else {
+      tables.clear()
+      tables ++= staged.tables
       OperationResult.TransactionCommitted(items.size)
+    }
   }
 
   private def select(query: Operation.Query): OperationResult.Items = {
@@ -99,8 +152,8 @@ final class InMemoryDdbAdapter(keyColumns: Map[TableName, Vector[AttributeName]]
       case None =>
         directed
       case Some(startKey) =>
-        val startId = itemId(query.table, startKey)
-        val index   = directed.indexWhere(item => itemId(query.table, item) == startId)
+        val startId = keysOf(query.table, startKey)
+        val index   = directed.indexWhere(item => keysOf(query.table, item) == startId)
         if (index >= 0) directed.drop(index + 1) else directed
     }
     val page = query.limit.fold(after)(limit => after.take(limit))
@@ -111,20 +164,15 @@ final class InMemoryDdbAdapter(keyColumns: Map[TableName, Vector[AttributeName]]
     OperationResult.Items(page, lastEvaluatedKey)
   }
 
-  private def tableItems(table: TableName): mutable.LinkedHashMap[String, AttributeMap] =
-    tables.getOrElseUpdate(table, mutable.LinkedHashMap.empty[String, AttributeMap])
+  private def tableItems(table: TableName): mutable.LinkedHashMap[AttributeMap, AttributeMap] =
+    tables.getOrElseUpdate(table, mutable.LinkedHashMap.empty[AttributeMap, AttributeMap])
 
   private def columnsOf(table: TableName): Vector[AttributeName] = keyColumns.getOrElse(table, Vector.empty)
 
   private def keyEntries(table: TableName, item: AttributeMap): Vector[(AttributeName, DdbValue)] =
     columnsOf(table).flatMap(name => item.get(name).map(value => name -> value))
 
-  private def itemId(table: TableName, item: AttributeMap): String = id(keyEntries(table, item))
-
   private def keysOf(table: TableName, item: AttributeMap): AttributeMap = AttributeMap(keyEntries(table, item))
-
-  private def id(entries: Vector[(AttributeName, DdbValue)]): String =
-    entries.map { case (name, value) => s"${name.value}=$value" }.mkString("&")
 
   private def numberAt(item: AttributeMap, name: AttributeName): BigDecimal =
     item.get(name).collect { case DdbValue.Num(value) => value }.getOrElse(BigDecimal(0))
@@ -160,16 +208,24 @@ final class InMemoryDdbAdapter(keyColumns: Map[TableName, Vector[AttributeName]]
 
   private def compareOperation(left: DdbValue, operator: CompareOp, right: DdbValue): Boolean = operator match {
     case CompareOp.Eq         => left == right
-    case CompareOp.Lt         => compare(left, right) < 0
-    case CompareOp.Le         => compare(left, right) <= 0
-    case CompareOp.Gt         => compare(left, right) > 0
-    case CompareOp.Ge         => compare(left, right) >= 0
+    case CompareOp.Lt         => comparable(left, right) && compare(left, right) < 0
+    case CompareOp.Le         => comparable(left, right) && compare(left, right) <= 0
+    case CompareOp.Gt         => comparable(left, right) && compare(left, right) > 0
+    case CompareOp.Ge         => comparable(left, right) && compare(left, right) >= 0
     case CompareOp.BeginsWith => matchesSortKey(left, SortKeyCondition.BeginsWith(right))
+  }
+
+  private def comparable(left: DdbValue, right: DdbValue): Boolean = (left, right) match {
+    case (_: DdbValue.Num, _: DdbValue.Num) | (_: DdbValue.Str, _: DdbValue.Str) | (_: DdbValue.Bin, _: DdbValue.Bin) =>
+      true
+    case _ => false
   }
 
   private def compare(left: DdbValue, right: DdbValue): Int = (left, right) match {
     case (DdbValue.Num(actual), DdbValue.Num(expected)) => actual.compare(expected)
     case (DdbValue.Str(actual), DdbValue.Str(expected)) => actual.compareTo(expected)
-    case _                                              => 0
+    case (DdbValue.Bin(actual), DdbValue.Bin(expected)) =>
+      java.util.Arrays.compareUnsigned(actual.toArray, expected.toArray)
+    case _ => 0
   }
 }

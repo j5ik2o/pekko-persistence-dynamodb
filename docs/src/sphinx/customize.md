@@ -239,7 +239,7 @@ an event back when it receives the remove of its row, and must not drop the late
 A write that succeeds sends the same requests as in 1.4.0. Each refused row costs one strongly consistent `GetItem`
 (one read capacity unit per 4 KB), and each row of a failed write that is deleted again costs one conditional
 `DeleteItem`. The IAM policy needs `dynamodb:PutItem`, `dynamodb:DeleteItem`, and `dynamodb:GetItem` on the journal
-table, as from 1.3.0.
+table, as from 1.3.0. For a 2.0 hard-delete deployment, see {ref}`permissions for multiple known highest keys <hard-delete-highest-iam>`.
 
 (journal-write-call-timeout)=
 
@@ -1330,6 +1330,31 @@ j5ik2o.dynamo-db-????? {
 ```
 
 ## Towards Pekko 2.0
+
+(hard-delete-highest-iam)=
+
+### IAM for journal hard delete with multiple known keys
+
+Before enabling this hard-delete path with the ordinary v1 or v2 SDK, grant the journal role
+`dynamodb:ConditionCheckItem` on the **journal table ARN**. When the highest sequence number has several
+known physical keys, its transaction can contain a standalone `ConditionCheck` on an alternate key,
+even when that key is empty. DynamoDB authorizes this check on the base table. With insufficient
+permission the highest transaction fails and deletion of lower rows cannot start. The conditional Delete of a lower
+row uses the journal role's existing `dynamodb:DeleteItem` permission.
+[AWS transaction IAM permissions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html)
+
+If the journal role uses the `dynamodb:EnclosingOperation` condition, check that its table policy
+allows the `PutItem`, `UpdateItem` and `DeleteItem` actions used inside `TransactWriteItems`,
+as well as `ConditionCheckItem`. An allow for standalone writes can exclude those same writes
+inside a transaction. Also keep the permissions for standalone reads and writes. The request
+shapes were verified on DynamoDB Local. Authorization by a live AWS role remains unverified.
+
+Keep the table permissions for the underlying `GetItem`, `PutItem`, `UpdateItem` and `DeleteItem`
+operations and the `Query` permission on the journal index. A single known highest key uses its
+conditional single-item write. The approved local scenarios cover two known highest keys for
+ordinary v1 and bounded known-key plans for ordinary v2. See the {ref}`2.0 hard-delete decision
+<hard-delete-release-decision>` for deployment and migration limits.
+
 
 ### `queue-overflow-strategy = "dropnew"`
 

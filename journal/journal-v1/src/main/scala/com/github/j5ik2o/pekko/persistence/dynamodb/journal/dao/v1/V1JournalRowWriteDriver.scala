@@ -20,6 +20,7 @@ import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.stream.scaladsl.{ Flow, Source }
 import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.ClientVariant
+import com.github.j5ik2o.pekko.persistence.dynamodb.utils.V1ClientUtils
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1.V1ClientAdapter
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal._
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.RowKey
@@ -27,6 +28,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
   HardDeleteTombstone,
   JournalRowWriteDriver,
   KeyedJournalRow,
+  OneAttemptLowerDelete,
   PersistenceIdWithSeqNr,
   StrongRowReads,
   StrongRowState
@@ -65,10 +67,28 @@ final class V1JournalRowWriteDriver(
         )
       )
 
+  // The dedicated one-attempt transport of the lower deletes, acquired lazily on the first lower delete.
+  // Only the standard driver factory arranges it, and only when it created the ordinary client through the
+  // default client factory: that is the one construction path that proves this binding owns the client it
+  // created. A driver that the public constructor or a DAX factory made is never arranged, so its hard deletes
+  // refuse known lower rows before any mutation instead of replacing a client it does not own (the
+  // lower-delete decision of PR #1077).
+  private val oneAttemptLowerDelete = new OneAttemptLowerDelete(() =>
+    V1ClientUtils.createV1OneAttemptAdapter(
+      pluginContext,
+      clientVariant,
+      pluginExecutor,
+      pluginConfig.configRootPath
+    )
+  )
+
   private val store = JournalRowStore.fromPluginContext(
     pluginContext,
-    new V1ClientAdapter(clientVariant, asyncClient, syncClient, pluginExecutor)
+    new V1ClientAdapter(clientVariant, asyncClient, syncClient, pluginExecutor).forHardDelete
   )
+
+  private[dynamodb] def arrangeOneAttemptLowerDelete(): Unit =
+    store.lowerDeleteAdapter = Some(oneAttemptLowerDelete)
 
   private val readDriver = new V1JournalRowReadDriver(
     pluginContext,
@@ -88,8 +108,14 @@ final class V1JournalRowWriteDriver(
   ): Source[Seq[KeyedJournalRow], NotUsed] =
     store
       .readRowsWithKeys(persistenceId, toSequenceNr, deleted).map(_.map { case (row, key) =>
-        KeyedJournalRow(row, key)
+        KeyedJournalRow(key, row.sequenceNumber, row.deleted, row.message.nonEmpty)
       })
+
+  override private[dynamodb] def getJournalRowsWithKeys(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber
+  ): Source[Seq[KeyedJournalRow], NotUsed] =
+    store.readAllRowsWithKeys(persistenceId, toSequenceNr)
 
   override private[dynamodb] def writeTombstone(
       persistenceId: PersistenceId,
@@ -101,13 +127,26 @@ final class V1JournalRowWriteDriver(
       keys: Seq[PersistenceIdWithSeqNr]
   ): Source[Long, NotUsed] = store.delete(keys)
 
-  override def dispose(): Unit = {
-    (asyncClient, syncClient) match {
-      case (Some(a), _) => a.shutdown()
-      case (_, Some(s)) => s.shutdown()
-      case _            =>
-    }
-  }
+  override private[dynamodb] def deleteJournalRowByKey(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey
+  ): Source[Long, NotUsed] = store.deleteRowByKey(persistenceId, sequenceNumber, key)
+
+  override private[dynamodb] def oneAttemptLowerDeleteSupported: Boolean = store.oneAttemptLowerDeleteSupported
+
+  override private[dynamodb] def deleteLowerRow(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      indexedKeys: Seq[RowKey]
+  ): Source[Long, NotUsed] = store.deleteLowerRow(persistenceId, sequenceNumber, indexedKeys)
+
+  override def dispose(): Unit =
+    OneAttemptLowerDelete.closeAll(
+      () => oneAttemptLowerDelete.closeAcquired(),
+      () => asyncClient.foreach(_.shutdown()),
+      () => syncClient.foreach(_.shutdown())
+    )
 
   override def getJournalRows(
       persistenceId: PersistenceId,
