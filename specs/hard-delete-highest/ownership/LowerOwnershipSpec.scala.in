@@ -250,6 +250,92 @@ class LowerOwnershipSpec
     }
   }
 
+  "ownership probe normalizes each indexed lower key once across assembly and sending" in {
+    checkAgent()
+    val proxy = new LowerDeleteReplyProxy(dynamoDBPort)
+    try {
+      val ctx = context(config("v2", "sync", proxy.port))
+      try {
+        val keys = Vector.tabulate(48)(i => (f"copy-${(i * 17) % 48}%04d", "5"))
+        keys.foreach(seed("normalization", 5, _))
+        val input = keys.map(keyValue)
+        val calls = new java.util.IdentityHashMap[AnyRef, java.util.concurrent.atomic.AtomicInteger]()
+        input.foreach(k => calls.put(k.values, new java.util.concurrent.atomic.AtomicInteger()))
+        OwnershipAgent.onSorted = map => Option(calls.get(map)).foreach(_.incrementAndGet())
+        input.foreach(_.values.sorted)
+        assert(calls.values().asScala.forall(_.getAndSet(0) == 1))
+        proxy.arm(None)
+        val driver = ctx.journalRowWriteDriver.asInstanceOf[HardDeleteTombstone]
+        val result = Await.result(driver.deleteLowerRow(PersistenceId("normalization"), SequenceNumber(5), input)
+          .runWith(Sink.head), deadline)
+        val counts = input.map(k => calls.get(k.values).get())
+        info(s"actual normalizations inputs=${input.size} total=${counts.sum} min=${counts.min} max=${counts.max}")
+        assert(result == input.size)
+        assert(proxy.trace.filter(_.operation == "DeleteItem").flatMap(_.key) == keys.sorted)
+        assert(counts.forall(_ == 1), counts)
+      } finally ctx.journalRowWriteDriver.dispose()
+    } finally { cleanObservation(); proxy.close() }
+  }
+
+  "ownership probe releases earlier index page bodies while an all-soft DAO traversal is in progress" in {
+    checkAgent()
+    val size = 248 * 1024
+    type Samples = java.util.concurrent.ConcurrentLinkedQueue[java.lang.ref.WeakReference[AnyRef]]
+    val raw = new Samples
+    val decoded = new Samples
+    val firstMarkers = java.util.concurrent.ConcurrentHashMap.newKeySet[Byte]()
+    val pages = new java.util.concurrent.atomic.AtomicInteger()
+    val retained = new java.util.concurrent.atomic.AtomicInteger(-1)
+    val sampled = new java.util.concurrent.atomic.AtomicInteger()
+    val rawRetained = new java.util.concurrent.atomic.AtomicInteger(-1)
+    val proxy = new LowerDeleteReplyProxy(dynamoDBPort, beforeQuery = () => {
+      val page = pages.incrementAndGet()
+      if (page == 6) {
+        val control = new java.lang.ref.WeakReference[AnyRef](new Object)
+        val limit = 3.seconds.fromNow
+        while (control.get() != null && limit.hasTimeLeft()) { System.gc(); Thread.sleep(20L) }
+        require(control.get() == null, "the reference collection control did not clear")
+        sampled.set(raw.size() + decoded.size())
+        rawRetained.set(raw.asScala.count(_.get() != null))
+        retained.set(rawRetained.get() + decoded.asScala.count(_.get() != null))
+      }
+    })
+    try {
+      val ctx = context(config("v2", "sync", proxy.port))
+      try {
+        val id = "retained-page-images"
+        val keys = Vector.tabulate(32)(n => (s"soft-copy-$n", "10"))
+        keys.zipWithIndex.foreach { case (key, n) =>
+          val row = new java.util.HashMap(keyMap(key))
+          row.put("persistence-id", new AttributeValue().withS(id))
+          row.put("sequence-nr", new AttributeValue().withN("10"))
+          row.put("ordering", new AttributeValue().withN("10"))
+          row.put("deleted", new AttributeValue().withBOOL(true))
+          val bytes = new Array[Byte](size)
+          bytes(0) = n.toByte
+          row.put("message", new AttributeValue().withB(ByteBuffer.wrap(bytes)))
+          dynamoDBClient.putItem(journalTableName, row)
+        }
+        OwnershipAgent.onPayload = {
+          case v: Vector[_] if v.size == size && pages.get() == 1 =>
+            firstMarkers.add(v.head.asInstanceOf[Byte])
+            raw.add(new java.lang.ref.WeakReference[AnyRef](v))
+            ()
+          case a: Array[Byte] if a.length == size && firstMarkers.contains(a(0)) =>
+            decoded.add(new java.lang.ref.WeakReference[AnyRef](a))
+            ()
+          case _ => ()
+        }
+        proxy.arm(None)
+        assert(daoDelete(ctx, id) == 0L)
+        info(s"all-soft index pages=${pages.get()} first-page raw=${raw.size} decoded=${decoded.size} retained at page 6 total=${retained.get()} raw=${rawRetained.get()}")
+        assert(pages.get() >= 6 && sampled.get() > 0)
+        assert(proxy.trace.forall(t => t.operation == "Query" && t.status == 200))
+        assert(retained.get() == 0, s"earlier page bodies still reachable: ${retained.get()}")
+      } finally ctx.journalRowWriteDriver.dispose()
+    } finally { cleanObservation(); proxy.close() }
+  }
+
   "ownership probe counts canonical set lookups on the same distinct keys" in {
     checkAgent()
     def measure(n: Int): Long = {

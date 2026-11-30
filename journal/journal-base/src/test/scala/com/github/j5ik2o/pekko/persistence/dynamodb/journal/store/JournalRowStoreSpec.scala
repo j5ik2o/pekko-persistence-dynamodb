@@ -1601,6 +1601,31 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
       storedAt(table, "k-account-1", 1) shouldBe initial
     }
 
+    for (reuse <- Seq(false, true)) {
+      s"close every resource after repeated close failures (same exception instance=$reuse)" in {
+        val first     = new IllegalStateException("first close")
+        val second    = if (reuse) first else new IllegalStateException("second close")
+        val different = new IllegalArgumentException("another close")
+        val steps     = scala.collection.mutable.ArrayBuffer.empty[Int]
+        def close(n: Int, error: Option[Throwable]): () => Unit = () => {
+          steps += n
+          error.foreach(e => throw e)
+        }
+        val failure = intercept[RuntimeException] {
+          com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.OneAttemptLowerDelete.closeAll(
+            close(1, Some(first)),
+            close(2, Some(second)),
+            close(3, Some(different)),
+            close(4, None)
+          )
+        }
+        info(s"close order=$steps first=$failure suppressed=${failure.getSuppressed.toVector}")
+        steps.toVector shouldBe Vector(1, 2, 3, 4)
+        (failure eq first) shouldBe true
+        failure.getSuppressed.toVector shouldBe (if (reuse) Vector(different) else Vector(second, different))
+      }
+    }
+
     "stores distinct composite keys even when their printed values collide" in {
       val table = newFixture().adapter
       val p     = schema.partitionKey

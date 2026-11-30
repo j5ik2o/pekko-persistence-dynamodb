@@ -6,12 +6,17 @@ import com.typesafe.config.ConfigFactory
 import java.net.{ InetSocketAddress, URI }
 import java.net.http.{ HttpClient, HttpRequest, HttpResponse }
 import java.nio.charset.StandardCharsets
+import java.time.Duration
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicReference }
 import scala.jdk.CollectionConverters._
 
 /** Forwards only to this suite's loopback DynamoDB Local. Drop the response after Local commits a chosen Delete. */
-private[eventsourced] final class LowerDeleteReplyProxy(localPort: Int) extends AutoCloseable {
+private[eventsourced] final class LowerDeleteReplyProxy(
+    localPort: Int,
+    beforeQuery: () => Unit = () => (),
+    requestTimeout: Duration = Duration.ofSeconds(10)
+) extends AutoCloseable {
   private val server               = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
   private val local                = URI.create(s"http://127.0.0.1:$localPort/")
   private val client               = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()
@@ -38,8 +43,8 @@ private[eventsourced] final class LowerDeleteReplyProxy(localPort: Int) extends 
   def port: Int                                = server.getAddress.getPort
 
   private def relay(exchange: HttpExchange): Unit = try {
-    val bytes   = exchange.getRequestBody.readAllBytes()
-    val req     = HttpRequest.newBuilder(local).POST(HttpRequest.BodyPublishers.ofByteArray(bytes))
+    val bytes = exchange.getRequestBody.readAllBytes()
+    val req = HttpRequest.newBuilder(local).timeout(requestTimeout).POST(HttpRequest.BodyPublishers.ofByteArray(bytes))
     val headers = exchange.getRequestHeaders
     headers.asScala.foreach { case (k, values) =>
       if (
@@ -50,6 +55,7 @@ private[eventsourced] final class LowerDeleteReplyProxy(localPort: Int) extends 
         values.asScala.foreach(v => req.header(k, v))
     }
     val op = headers.getFirst("X-Amz-Target").split("\\.").last
+    if (op == "Query") beforeQuery()
     if (op == "PutItem") putPorts.add(exchange.getRemoteAddress.getPort)
     val key = if (op == "DeleteItem") {
       val item = ConfigFactory.parseString(new String(bytes, StandardCharsets.UTF_8)).getConfig("Key")

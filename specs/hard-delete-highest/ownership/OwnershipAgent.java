@@ -63,6 +63,19 @@ public final class OwnershipAgent {
 
     private static final String SELF = "ownership/OwnershipAgent";
     private static final List<Resource> resources = new ArrayList<>();
+    public static volatile java.util.function.Consumer<Object> onSorted;
+    public static volatile java.util.function.Consumer<Object> onPayload;
+
+    public static void normalized(Object map) {
+        java.util.function.Consumer<Object> callback = onSorted;
+        if (callback != null) callback.accept(map);
+    }
+
+    public static void payload(Object value) {
+        java.util.function.Consumer<Object> callback = onPayload;
+        if (callback != null) callback.accept(value);
+    }
+
     public static final AtomicLong keyWork = new AtomicLong();
     public static final AtomicLong componentWork = new AtomicLong();
     public static volatile boolean countComponents;
@@ -76,6 +89,8 @@ public final class OwnershipAgent {
         admissionGate = null;
         if (gate != null) gate.release();
         resources.clear();
+        onSorted = null;
+        onPayload = null;
         failPrivateClose = false;
         closeFaults = 0;
         countComponents = false;
@@ -166,6 +181,8 @@ public final class OwnershipAgent {
 
     private static String kindOf(String name) {
         if (name.equals("com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/OneAttemptLowerDelete")) return "admission";
+        if (name.equals("com/github/j5ik2o/pekko/persistence/dynamodb/ddb/DdbValue$Bin")
+                || name.equals("com/github/j5ik2o/pekko/persistence/dynamodb/journal/JournalRow")) return "payload";
         if (name.equals("com/github/j5ik2o/pekko/persistence/dynamodb/ddb/AttributeMap")) return "key";
         if (name.startsWith("com/amazonaws/services/dynamodbv2/AmazonDynamoDB") && name.endsWith("ClientBuilder"))
             return "sdk";
@@ -189,12 +206,26 @@ public final class OwnershipAgent {
         boolean close = (kind.equals("close") && method.equals("close"))
                      || (kind.equals("v1 shutdown") && method.equals("shutdown"));
         boolean admission = kind.equals("admission") && method.equals("run");
-        if (!key && !constructed && !close && !admission) return output;
+        boolean payload = kind.equals("payload") && method.equals("<init>");
+        if (!key && !constructed && !close && !admission && !payload) return output;
         return new MethodVisitor(Opcodes.ASM7, output) {
+            @Override
+            public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
+                if (payload && opcode == Opcodes.PUTFIELD && (name.equals("message") || name.equals("value"))) {
+                    super.visitInsn(Opcodes.DUP);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF, "payload", "(Ljava/lang/Object;)V", false);
+                }
+                super.visitFieldInsn(opcode, owner, name, descriptor);
+            }
+
             @Override
             public void visitCode() {
                 super.visitCode();
                 if (admission) super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF, "beforeAcquire", "()V", false);
+                if (key && method.equals("sorted")) {
+                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF, "normalized", "(Ljava/lang/Object;)V", false);
+                }
                 if (key) super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF, "keyOperation", "()V", false);
                 if (close) {
                     super.visitVarInsn(Opcodes.ALOAD, 0);
