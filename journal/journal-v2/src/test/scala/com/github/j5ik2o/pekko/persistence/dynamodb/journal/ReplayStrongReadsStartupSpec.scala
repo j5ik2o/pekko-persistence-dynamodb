@@ -419,10 +419,10 @@ final class ReplayStrongReadsStartupSpec extends AnyFreeSpec with Matchers with 
 
     "logs the wrapper WARN at startup, before any delete" in {
       val expected =
-        "soft-delete = false is set together with journal-row-driver-wrapper-class-name: while a wrapper is set, " +
-        "a hard delete goes through the wrapper as in 1.x and does not keep the highest sequence number of a " +
-        "persistence id whose events are all hard deleted (the fix of G1 does not apply). " +
-        "Remove journal-row-driver-wrapper-class-name to keep it."
+        "soft-delete = false is set together with journal-row-driver-wrapper-class-name: " +
+        "a hard delete goes through the wrapper as in 1.x. " +
+        "With JournalHead disabled, when every event of a persistence id is hard deleted, " +
+        "its highest sequence number can fall and new events can reuse old sequence numbers."
       withJournal("v2", hardDelete + wrapper) { started =>
         isRunning(started) shouldBe true
         eventually {
@@ -435,10 +435,10 @@ final class ReplayStrongReadsStartupSpec extends AnyFreeSpec with Matchers with 
       s"logs the missing-capability WARN at startup for $clientVersion, before any delete" in {
         val expected =
           s"soft-delete = false, but the journal row driver ${classOf[NoStrongReadsDriver].getName} made by " +
-          s"${factoryKeyOf(clientVersion)} cannot keep the tombstone of a hard delete. When every event of a " +
-          "persistence id is hard deleted, its highest sequence number can fall (to 0, or to a tombstone that the " +
-          "standard driver left) and new events reuse old sequence numbers. " +
-          "Use the driver factory of pekko-persistence-dynamodb to keep the highest sequence number."
+          s"${factoryKeyOf(clientVersion)} cannot keep the tombstone of a hard delete. " +
+          "With JournalHead disabled, when every event of a persistence id is hard deleted, " +
+          "its highest sequence number can fall (to 0, or to a tombstone that the standard driver left) " +
+          "and new events can reuse old sequence numbers."
         withJournal(clientVersion, hardDelete + customFactory(clientVersion)) { started =>
           isRunning(started) shouldBe true
           eventually {
