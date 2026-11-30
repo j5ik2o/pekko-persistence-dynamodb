@@ -51,6 +51,16 @@ private[dynamodb] trait HardDeleteTombstone {
   private[dynamodb] def deleteJournalRows(
       keys: Seq[PersistenceIdWithSeqNr]
   ): Source[Long, NotUsed]
+
+  /** Physically deletes the one journal row under the exact `key` the index returned, for the rows below the highest
+    * sequence number of a hard delete (design 5.8, rule M11.8 of PPD 2.0.0). The result is 1 when the row was deleted
+    * and 0 when the row was already absent or had become a body-carrying soft-deleted row.
+    */
+  private[dynamodb] def deleteJournalRowByKey(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey
+  ): Source[Long, NotUsed]
 }
 
 private[dynamodb] object HardDeleteTombstone {

@@ -361,7 +361,7 @@ final class JournalHeadSpec extends JournalHeadSpecSupport {
         probe.expectMsg(60.seconds, Deleted())
       }
 
-      journalSequenceNrs(pid) shouldBe Seq.empty
+      journalSequenceNrs(pid) shouldBe Seq(3L)
       headItem(pid) shouldBe headBefore
       headStreamRecords(pid, 1).size shouldBe 1
     }
@@ -373,12 +373,12 @@ final class JournalHeadSpec extends JournalHeadSpecSupport {
         actor.tell(DeleteTo(3L), probe.ref)
         probe.expectMsg(60.seconds, Deleted())
       }
-      journalSequenceNrs(pid) shouldBe Seq.empty
+      journalSequenceNrs(pid) shouldBe Seq(3L)
       headSequenceNr(pid) shouldBe Some(3L)
 
-      // the journal is empty, but the JournalHead item is the lower bound of the highest sequence number
+      // Recovery includes the deleted row in the highest sequence number.
       persistOk(headEnabledHardDeleteSystem, pid, "e4")
-      journalSequenceNrs(pid) shouldBe Seq(4L)
+      journalSequenceNrs(pid) shouldBe Seq(3L, 4L)
       headSequenceNr(pid) shouldBe Some(4L)
     }
 

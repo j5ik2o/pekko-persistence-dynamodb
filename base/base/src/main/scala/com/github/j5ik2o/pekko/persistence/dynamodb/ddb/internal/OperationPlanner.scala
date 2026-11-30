@@ -91,6 +91,18 @@ private[dynamodb] object OperationPlanner {
       }
   }
 
+  /** Lowers a validated hard-delete plan to the rendered transaction algebra. This is the only source of the rendered
+    * check-only item; the generic planner above handles the public transaction cases only.
+    */
+  def planHardDelete(plan: HardDeletePlan): Either[EncodeError, RenderedOperation.TransactWrite] =
+    sequence(plan.slots.map {
+      case HardDeleteSlot.ConditionCheck(key, condition) =>
+        Right(RenderedTransactItem.ConditionCheck(key.table, key.values, Some(renderCondition(condition))))
+      case HardDeleteSlot.PutTombstone(put)  => renderTransactItem(put)
+      case HardDeleteSlot.EmptyLive(update)  => renderTransactItem(update)
+      case HardDeleteSlot.DeleteCopy(delete) => renderTransactItem(delete)
+    }).map(rendered => RenderedOperation.TransactWrite(rendered))
+
   def renderCondition(condition: Condition): RenderedExpression = {
     val builder    = new ExpressionBuilder
     val expression = builder.condition(condition)

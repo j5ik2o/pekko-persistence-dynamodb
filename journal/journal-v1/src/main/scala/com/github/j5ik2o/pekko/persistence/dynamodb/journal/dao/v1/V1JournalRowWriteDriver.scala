@@ -67,7 +67,7 @@ final class V1JournalRowWriteDriver(
 
   private val store = JournalRowStore.fromPluginContext(
     pluginContext,
-    new V1ClientAdapter(clientVariant, asyncClient, syncClient, pluginExecutor)
+    new V1ClientAdapter(clientVariant, asyncClient, syncClient, pluginExecutor).forHardDelete
   )
 
   private val readDriver = new V1JournalRowReadDriver(
@@ -100,6 +100,12 @@ final class V1JournalRowWriteDriver(
   override private[dynamodb] def deleteJournalRows(
       keys: Seq[PersistenceIdWithSeqNr]
   ): Source[Long, NotUsed] = store.delete(keys)
+
+  override private[dynamodb] def deleteJournalRowByKey(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey
+  ): Source[Long, NotUsed] = store.deleteRowByKey(persistenceId, sequenceNumber, key)
 
   override def dispose(): Unit = {
     (asyncClient, syncClient) match {

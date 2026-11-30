@@ -18,7 +18,11 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1
 import com.amazonaws.services.dynamodbv2.model.{ ConditionalCheckFailedException, TransactionCanceledException }
 import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
-import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.OperationCapabilities
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.{
+  HardDeletePlan,
+  HardDeleteTransport,
+  OperationCapabilities
+}
 import com.github.j5ik2o.pekko.persistence.dynamodb.utils.CompletableFutureUtils._
 import org.apache.pekko.NotUsed
 import org.apache.pekko.stream.scaladsl.Source
@@ -56,6 +60,44 @@ final class V1ClientAdapter(
       .flatMap(_ => V1OperationRenderer.render(operation)) match {
       case Left(error)     => Source.failed(new IllegalArgumentException(error.detail))
       case Right(rendered) => Source.future(execute(rendered))
+    }
+
+  /** The view of this adapter that the journal binding uses for the hard delete (design 5.8, rule M11.6 of PPD 2.0.0).
+    * The wrapper delegates every public operation and `close` to this same client and adds the internal transport that
+    * sends one validated hard-delete plan. The adapter itself keeps only the four public methods, and the generic
+    * capability table still reports no transactional writes for v1.
+    */
+  private[dynamodb] def forHardDelete: DdbClientAdapter = new DdbClientAdapter with HardDeleteTransport {
+    override def capabilities: CapabilityProfile                             = V1ClientAdapter.this.capabilities
+    override def run(op: Operation): Source[OperationResult, NotUsed]        = V1ClientAdapter.this.run(op)
+    override def queryAll(q: Operation.Query): Source[AttributeMap, NotUsed] = V1ClientAdapter.this.queryAll(q)
+    override def close(): Unit                                               = V1ClientAdapter.this.close()
+
+    override private[dynamodb] def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed] =
+      V1ClientAdapter.this.confirmHardDelete(plan)
+  }
+
+  /** The internal hard-delete capability of the ordinary v1 variant: it carries at most the two known keys of one
+    * event. The DAX variant is not certified for it and fails before anything is sent.
+    */
+  private def confirmHardDelete(plan: HardDeletePlan): Source[OperationResult, NotUsed] =
+    if (variant == ClientVariant.V1Dax) {
+      Source.failed(
+        new UnsupportedOperationException(
+          "the v1-dax client does not support the hard-delete transaction that keeps the highest sequence number"
+        )
+      )
+    } else if (plan.slots.size > 2) {
+      Source.failed(
+        new IllegalArgumentException(
+          s"the hard-delete transaction of the v1 client carries ${plan.slots.size} items, more than the 2 known keys it supports"
+        )
+      )
+    } else {
+      V1OperationRenderer.renderHardDelete(plan) match {
+        case Left(error)     => Source.failed(new IllegalArgumentException(error.detail))
+        case Right(rendered) => Source.future(execute(rendered))
+      }
     }
 
   override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = {

@@ -154,10 +154,14 @@ abstract class BaseCounterSpec(
       }
 
       if (!softDelete) {
-        assert(items.size == 1)
-        assert(items(0)("persistence-id").getS == Counter.pid(actorId))
-        assert(items(0)("sequence-nr").getN.toInt == 4)
-        assert(items(0)("deleted").getBOOL == false)
+        assert(items.map(_("sequence-nr").getN.toInt) == Vector(3, 4))
+        assert(items.forall(_("persistence-id").getS == Counter.pid(actorId)))
+        val tombstone = items.head
+        assert(tombstone("deleted").getBOOL)
+        assert(tombstone("message").getB.remaining() == 0)
+        assert(!tombstone.contains("tags"))
+        assert(!tombstone.contains("write-token"))
+        assert(!items.last("deleted").getBOOL)
       } else {
         assert(items.size == 4)
         items.zipWithIndex.foreach { case (item, idx) =>

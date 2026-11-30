@@ -468,12 +468,44 @@ final class JournalKeyMigrationSpec extends AnyWordSpec with Matchers with Dynam
     after.lastSequenceNr shouldBe 4L
     events(mode, id) shouldBe Vector.empty // the snapshot at 4 covers every event
     // a hard delete leaves the row that the soft delete marked, as without the migration
-    rows(journalTableName, id).map(_.sequenceNr) shouldBe (if (mode.softDelete) Vector(1L, 3L, 4L) else Vector(3L, 4L))
+    rows(journalTableName, id).map(_.sequenceNr) shouldBe (if (mode.softDelete) Vector(1L, 2L, 3L, 4L)
+                                                           else Vector(2L, 3L, 4L))
     rows(snapshotTableName, id).map(_.sequenceNr) shouldBe Vector(4L)
     underNewKeys(mode, id)
   }
 
   // --- the tests ---------------------------------------------------------------------------------------------------
+
+  "hard delete before key migration" should {
+    for (layout <- Seq("legacy disabled", "issue 831", "old resolver", "both keys")) {
+      s"leave one tombstone and allow migration to finish for $layout" in {
+        val id     = changedId("TombMigration")
+        val writer = if (layout == "old resolver") plain else v130
+        val reader = if (layout == "old resolver") v130 else noLegacy
+        persistOk(writer, id, "one", "two")
+        val stored = journalKey(writer, id, 2)
+        val expected = layout match {
+          case "issue 831" =>
+            val old = (stored._1, "%019d".format(2L))
+            copyRow(journalTableName, stored, old)
+            old
+          case "both keys" =>
+            val current = journalKey(plain, id, 2)
+            copyRow(journalTableName, stored, current, keep = true)
+            current
+          case _ => stored
+        }
+        command(reader.copy(softDelete = false), id, DeleteTo(Long.MaxValue))
+        rows(journalTableName, id).map(r => ((r.pkey, r.skey), r.sequenceNr, r.deleted)) shouldBe
+        Vector((expected, 2L, Some(true)))
+        migrate(plain, Set(id), execute = true)._1.remaining shouldBe empty
+        underNewKeys(plain, id)
+        val recovered = recover(plain, id)
+        recovered.events shouldBe empty
+        recovered.lastSequenceNr shouldBe 2L
+      }
+    }
+  }
 
   "the dry-run" should {
 
@@ -629,7 +661,7 @@ final class JournalKeyMigrationSpec extends AnyWordSpec with Matchers with Dynam
       persistOk(plainHead, id, "e4") shouldBe 4L
       updateEvent(plainHead, id, 4, "e4-updated")
       command(plainHead.copy(softDelete = false), id, DeleteTo(2))
-      rows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(3L, 4L)
+      rows(journalTableName, id).map(_.sequenceNr) shouldBe Vector(2L, 3L, 4L)
       headItem(id).map(_("sequence-nr").getN) shouldBe Some("4")
       underNewKeys(plainHead, id)
     }
@@ -656,7 +688,7 @@ final class JournalKeyMigrationSpec extends AnyWordSpec with Matchers with Dynam
         underNewKeys(mode, id)
         command(mode.copy(softDelete = false), id, DeleteTo(2))
         command(mode, id, DeleteSnapshotsTo(2))
-        rows(journalTableName, id) shouldBe empty
+        rows(journalTableName, id).map(r => r.sequenceNr -> r.deleted) shouldBe Vector(2L -> Some(true))
         rows(snapshotTableName, id) shouldBe empty
       }
     }
@@ -759,10 +791,10 @@ final class JournalKeyMigrationSpec extends AnyWordSpec with Matchers with Dynam
       persistOk(v130, id, "e4")
       events(v130, id).map(_._1) shouldBe Vector(1L, 2L, 3L, 4L)
       events(plain, id).map(_._1) shouldBe Vector(1L, 2L, 3L, 4L)
-      // a hard delete on a 1.3.0 node misses the event that the new node wrote under the new key
+      // a node using the 1.3.0 resolvers tombstones the row under the key returned by the index
       command(v130.copy(softDelete = false), id, DeleteTo(3))
-      events(plain, id).map(_._1) shouldBe Vector(3L, 4L)
-      // the same delete on a new node reaches both keys
+      events(plain, id).map(_._1) shouldBe Vector(4L)
+      // repeating the delete on a new node preserves the watermark
       command(plainHard, id, DeleteTo(3))
       events(plain, id).map(_._1) shouldBe Vector(4L)
       // after the migration, the rows that the 1.3.0 node wrote are under the new keys too
@@ -819,6 +851,7 @@ final class JournalKeyMigrationSpec extends AnyWordSpec with Matchers with Dynam
       command(v130, id, DeleteTo(3))
       command(v130, id, DeleteSnapshotAt(3))
       rows(journalTableName, id).map(r => r.sequenceNr -> r.deleted) shouldBe Vector(
+        2L -> Some(true),
         3L -> Some(true),
         4L -> Some(false)
       )

@@ -15,6 +15,7 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal
 
+import software.amazon.awssdk.core.SdkRequest
 import software.amazon.awssdk.core.interceptor.{ Context, ExecutionAttributes, ExecutionInterceptor }
 import software.amazon.awssdk.metrics.{ MetricCollection, MetricPublisher }
 
@@ -32,14 +33,25 @@ final class RequestCounter extends ExecutionInterceptor with MetricPublisher {
   override def close(): Unit                                     = ()
 
   override def beforeExecution(context: Context.BeforeExecution, executionAttributes: ExecutionAttributes): Unit =
-    RequestCounter.record(context.request().getClass.getSimpleName.stripSuffix("Request"))
+    RequestCounter.record(context.request())
 }
 
 object RequestCounter {
   private val counts = new ConcurrentHashMap[String, AtomicLong]()
 
-  private def record(operation: String): Unit =
-    counts.computeIfAbsent(operation, _ => new AtomicLong()).incrementAndGet()
+  @volatile private var hook = PartialFunction.empty[SdkRequest, Unit]
+
+  def withRequestHook[T](intercept: PartialFunction[SdkRequest, Unit])(action: => T): T = {
+    hook = intercept
+    try action
+    finally hook = PartialFunction.empty
+  }
+
+  private def record(request: SdkRequest): Unit = {
+    counts
+      .computeIfAbsent(request.getClass.getSimpleName.stripSuffix("Request"), _ => new AtomicLong()).incrementAndGet()
+    hook.applyOrElse(request, (_: SdkRequest) => ())
+  }
 
   def current(): Map[String, Long] = counts.asScala.map { case (k, v) => k -> v.get() }.toMap
 
