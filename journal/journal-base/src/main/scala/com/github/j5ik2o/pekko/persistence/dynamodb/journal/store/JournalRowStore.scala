@@ -16,9 +16,9 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal.store
 
 import org.apache.pekko.NotUsed
-import org.apache.pekko.stream.scaladsl.{ RestartSource, Sink, Source }
+import org.apache.pekko.stream.scaladsl.{ Keep, RestartSource, Sink, Source }
 import org.apache.pekko.stream.stage.{ GraphStage, GraphStageLogic, OutHandler }
-import org.apache.pekko.stream.{ Attributes, Outlet, SourceShape }
+import org.apache.pekko.stream.{ Attributes, KillSwitches, Outlet, SourceShape, UniqueKillSwitch }
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.Backoff
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.BackoffConfig
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
@@ -1716,7 +1716,8 @@ final class JournalRowStore(
     * the next request is sent, so consuming a page never keeps that page, or any earlier page, reachable through a
     * chain of nested sources while the traversal continues (the traversal decision of PR #1077). The range, the
     * continuation key, empty pages and the limit keep the behaviour of one request per page, and a result of any other
-    * kind fails the traversal.
+    * kind fails the traversal. The stage owns the request it has in flight, retries included: when the stage stops, for
+    * any reason, it shuts that request down, so a failure that arrives afterwards cannot start another attempt.
     */
   private final class QueryPagesStage(query: Operation.Query, max: Option[Long])
       extends GraphStage[SourceShape[AttributeMap]] {
@@ -1725,16 +1726,18 @@ final class JournalRowStore(
 
     override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
       new GraphStageLogic(shape) {
-        private var nextKey: Option[AttributeMap] = None
-        private var remaining: Option[Long]       = max
-        private var page: Vector[AttributeMap]    = Vector.empty
-        private var pageIndex: Int                = 0
-        private var lastPageSeen: Boolean         = false
-        private var requestInFlight: Boolean      = false
+        private var nextKey: Option[AttributeMap]           = None
+        private var remaining: Option[Long]                 = max
+        private var page: Vector[AttributeMap]              = Vector.empty
+        private var pageIndex: Int                          = 0
+        private var lastPageSeen: Boolean                   = false
+        private var requestInFlight: Boolean                = false
+        private var requestSwitch: Option[UniqueKillSwitch] = None
 
         private val pageArrived = getAsyncCallback[Try[OperationResult]] {
           case Success(OperationResult.Items(values, lastEvaluatedKey)) =>
             requestInFlight = false
+            requestSwitch = None
             val limited = remaining match {
               case None        => values
               case Some(limit) => values.take(math.min(limit, Int.MaxValue.toLong).toInt)
@@ -1747,8 +1750,10 @@ final class JournalRowStore(
             pageIndex = 0
             pump()
           case Success(other) =>
+            requestSwitch = None
             failStage(new IllegalStateException(s"unexpected result for a query: $other"))
           case Failure(failure) =>
+            requestSwitch = None
             failStage(failure)
         }
 
@@ -1766,11 +1771,19 @@ final class JournalRowStore(
               page = Vector.empty
               pageIndex = 0
               val request = nextKey.fold(query)(key => query.copy(exclusiveStartKey = Some(key)))
-              run(request, readBackoffConfig)
-                .runWith(Sink.head)(materializer)
-                .onComplete(pageArrived.invoke)(materializer.executionContext)
+              val (switch, pageArrivedFuture) = run(request, readBackoffConfig)
+                .viaMat(KillSwitches.single)(Keep.right)
+                .toMat(Sink.head)(Keep.both)
+                .run()(materializer)
+              requestSwitch = Some(switch)
+              pageArrivedFuture.onComplete(pageArrived.invoke)(materializer.executionContext)
             }
           }
+
+        override def postStop(): Unit = {
+          requestSwitch.foreach(_.shutdown())
+          requestSwitch = None
+        }
 
         setHandler(
           out,
