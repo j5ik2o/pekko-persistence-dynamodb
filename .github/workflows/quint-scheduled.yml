@@ -1,0 +1,246 @@
+name: Quint scheduled
+permissions: {}
+on:
+  schedule:
+    - cron: "41 19 * * 6"
+  workflow_dispatch:
+    inputs:
+      seed:
+        type: string
+        default: ''
+        description: '空なら作る。0x と 1〜16桁の16進数（小文字）'
+      samples_factor:
+        type: choice
+        options: ['1', '2', '3', '4', '5']
+        default: '3'
+        description: '--max-samples に掛ける倍率'
+      sha:
+        type: string
+        default: ''
+        description: '空なら ref の先端。ref の祖先の 40桁の SHA'
+concurrency:
+  group: quint-scheduled-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == 'j5ik2o/pekko-persistence-dynamodb'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.inputs.outputs.sha }}
+      seed: ${{ steps.inputs.outputs.seed }}
+      factor: ${{ steps.inputs.outputs.factor }}
+      findings: ${{ steps.classify.outputs.findings }}
+      warnings: ${{ steps.classify.outputs.warnings }}
+      broken: ${{ steps.classify.outputs.broken }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inputs
+        id: inputs
+        env:
+          SEED: ${{ inputs.seed || '' }}
+          SAMPLES_FACTOR: ${{ inputs.samples_factor || '3' }}
+          SHA: ${{ inputs.sha || '' }}
+        run: bash tools/quint-scheduled-steps.sh inputs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      # Worst case of the waits between retries: 10 + 60 + 60 seconds.
+      - name: npm ci
+        run: npm ci --no-audit --no-fund --fetch-retries=3 --fetch-retry-mintimeout=10000 --fetch-retry-maxtimeout=60000
+      # quint's default backend is a Rust evaluator that quint downloads on first
+      # use through the unauthenticated GitHub releases API, and only from the
+      # first page of that listing. The evaluator is cached here, and fetched with
+      # the job token on a cache miss, so quint finds it and never calls the API.
+      # quint looks in $QUINT_HOME, else ~/.quint; this job does not set QUINT_HOME.
+      # The release assets are mutable, so the archive and the executable are
+      # checked against sha256 digests pinned per evaluator version.
+      #
+      # To upgrade quint: change package.json and run npm install; read
+      # QUINT_EVALUATOR_VERSION from node_modules/@informalsystems/quint/dist/src/rust/binaryManager.js;
+      # if it changed, download quint_evaluator-x86_64-unknown-linux-gnu.tar.gz of
+      # evaluator/<version> with gh release download, and add the sha256 of the
+      # archive and of the extracted quint_evaluator below; then run
+      # tools/quint-check-specs.sh and update the counts in ci-runs.txt, because a
+      # new evaluator can draw other random choices from the same seed. When a
+      # digest below changes, change the copies in the quint_seed job and in
+      # quint-scheduled.yml as well.
+      - name: Rust evaluator version
+        id: evaluator
+        run: |
+          if [ "$RUNNER_OS" != Linux ] || [ "$RUNNER_ARCH" != X64 ]; then
+            echo "::error::the evaluator digests below are for x86_64 Linux, not $RUNNER_OS $RUNNER_ARCH"
+            exit 1
+          fi
+          version=$(node -p "require('@informalsystems/quint/dist/src/rust/binaryManager.js').QUINT_EVALUATOR_VERSION")
+          case $version in
+            v0.6.0)
+              archive_sha256=61755a09d5052d93a4e75e840059edfd0d3674aeda164b9d2464be3d6e21b1c2
+              executable_sha256=b2efdeac5713d153e41bf2143b94ed75d888fdd5637f4a5d61a04c695313510a
+              ;;
+            *)
+              echo "::error::no pinned digests for Rust evaluator $version; add them to ci.yml"
+              exit 1
+              ;;
+          esac
+          {
+            echo "version=$version"
+            echo "dir=$HOME/.quint/rust-evaluator-$version"
+            echo "archive_sha256=$archive_sha256"
+            echo "executable_sha256=$executable_sha256"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: evaluator_cache
+        with:
+          path: ${{ steps.evaluator.outputs.dir }}
+          key: quint-evaluator-${{ runner.os }}-${{ runner.arch }}-${{ steps.evaluator.outputs.version }}-${{ steps.evaluator.outputs.executable_sha256 }}
+      # A failed download is tried again; a digest that does not match is not,
+      # because the asset changed.
+      - name: Fetch the Rust evaluator
+        if: steps.evaluator_cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.evaluator.outputs.version }}
+          DIR: ${{ steps.evaluator.outputs.dir }}
+          ARCHIVE_SHA256: ${{ steps.evaluator.outputs.archive_sha256 }}
+          FETCH_ATTEMPTS: '3'
+          FETCH_RETRY_DELAY: '30'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/quint_evaluator.tar.gz"
+          for (( attempt = 1; ; attempt++ )); do
+            # A failed attempt can leave part of the archive.
+            rm -f "$archive"
+            if gh release download "evaluator/$VERSION" --repo informalsystems/quint \
+                 --pattern quint_evaluator-x86_64-unknown-linux-gnu.tar.gz --output "$archive" --clobber; then
+              break
+            fi
+            if (( attempt >= FETCH_ATTEMPTS )); then
+              echo "::error::Could not download the Rust evaluator $VERSION after $attempt attempts."
+              exit 1
+            fi
+            delay=$(( attempt * FETCH_RETRY_DELAY ))
+            echo "::warning::Attempt $attempt to download the Rust evaluator failed; retrying in ${delay}s."
+            sleep "$delay"
+          done
+          echo "$ARCHIVE_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$DIR"
+          tar -xzf "$archive" -C "$DIR"
+      - name: Check the Rust evaluator
+        env:
+          DIR: ${{ steps.evaluator.outputs.dir }}
+          EXECUTABLE_SHA256: ${{ steps.evaluator.outputs.executable_sha256 }}
+        run: |
+          set -euo pipefail
+          test -x "$DIR/quint_evaluator"
+          echo "$EXECUTABLE_SHA256  $DIR/quint_evaluator" | sha256sum -c -
+      - name: Check the Quint specs with a random seed
+        id: specs
+        timeout-minutes: 55
+        env:
+          QUINT_SEED: ${{ steps.inputs.outputs.seed }}
+          QUINT_SAMPLES_FACTOR: ${{ steps.inputs.outputs.factor }}
+          QUINT_FINDINGS: ${{ runner.temp }}/quint-findings
+        run: |
+          set +e
+          bash tools/quint-check-specs.sh
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Classify
+        id: classify
+        if: always()
+        env:
+          STATUS: ${{ steps.specs.outputs.status }}
+          SPECS_OUTCOME: ${{ steps.specs.outcome }}
+          FINDINGS_DIR: ${{ runner.temp }}/quint-findings
+        run: bash "$RUNNER_TEMP/quint-scheduled-steps.sh" classify
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quint-findings
+          path: ${{ runner.temp }}/quint-findings
+          retention-days: 30
+      - name: Fail on findings or broken
+        if: always()
+        env:
+          FINDINGS: ${{ steps.classify.outputs.findings }}
+          BROKEN: ${{ steps.classify.outputs.broken }}
+          WARNINGS: ${{ steps.classify.outputs.warnings }}
+        run: |
+          missing=()
+          reasons=()
+          if [[ -z "${FINDINGS:-}" ]]; then
+            missing+=("findings")
+          elif [[ "$FINDINGS" == "true" ]]; then
+            reasons+=("findings")
+          fi
+          if [[ -z "${BROKEN:-}" ]]; then
+            missing+=("broken")
+          elif [[ "$BROKEN" == "true" ]]; then
+            reasons+=("broken")
+          fi
+          status=0
+          lines=()
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            status=1
+            for flag in "${missing[@]}"; do
+              lines+=("Missing classify output: $flag")
+            done
+          fi
+          if [[ ${#reasons[@]} -gt 0 ]]; then
+            status=1
+            lines+=("Result: ${reasons[*]}")
+          fi
+          if [[ $status -eq 0 ]]; then
+            if [[ "${WARNINGS:-}" == "true" ]]; then
+              lines+=("Result: warnings")
+            else
+              lines+=("Result: ok")
+            fi
+          fi
+          for line in "${lines[@]}"; do
+            echo "$line"
+            echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit $status
+  report:
+    needs: check
+    if: always() && github.repository == 'j5ik2o/pekko-persistence-dynamodb'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        continue-on-error: ${{ needs.check.outputs.findings != 'true' && needs.check.outputs.warnings != 'true' }}
+        with:
+          name: quint-findings
+          path: ${{ runner.temp }}/quint-findings
+      - name: File the findings as issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ needs.check.outputs.sha }}
+          SEED: ${{ needs.check.outputs.seed }}
+          FACTOR: ${{ needs.check.outputs.factor }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          FINDINGS: ${{ needs.check.outputs.findings }}
+          WARNINGS: ${{ needs.check.outputs.warnings }}
+          BROKEN: ${{ needs.check.outputs.broken }}
+          BROKEN_EVENTS: schedule
+          FINDINGS_DIR: ${{ runner.temp }}/quint-findings
+        run: bash tools/quint-file-findings.sh

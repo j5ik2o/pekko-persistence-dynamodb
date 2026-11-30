@@ -36,8 +36,15 @@ import subprocess
 import tempfile
 import unittest
 
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
 ROOT = Path(__file__).resolve().parents[2]
 STEPS = ROOT / "tools" / "quint-scheduled-steps.sh"
+WORKFLOWS = ROOT / ".github" / "workflows"
+SCHEDULED = WORKFLOWS / "quint-scheduled.yml"
 WORKERS = 4
 CLEARED_ENV = ("SEED", "SAMPLES_FACTOR", "SHA", "STATUS", "SPECS_OUTCOME", "FINDINGS_DIR", "GITHUB_OUTPUT",
                "GITHUB_STEP_SUMMARY", "RUNNER_TEMP", "FINDINGS", "WARNINGS", "BROKEN")
@@ -65,6 +72,217 @@ def clean_env(**env):
     full = {k: v for k, v in os.environ.items() if k not in CLEARED_ENV}
     full.update(env)
     return full
+
+
+def scheduled_verdict(findings, broken, warnings):
+    """Expected exit code, true classification results, and missing outputs for R-17."""
+    results = {"FINDINGS": findings, "BROKEN": broken}
+    reasons = [key.lower() for key, value in results.items() if value == "true"]
+    missing = [key for key, value in results.items() if value == ""]
+    if reasons or missing:
+        return 1, reasons, missing
+    return 0, ["warnings" if warnings == "true" else "ok"], []
+
+
+@unittest.skipUnless(yaml is not None, "requires PyYAML==6.0.2 (as installed by tools-tests.yml)")
+class ScheduledWorkflowTests(unittest.TestCase):
+    """R-14 and R-17 exercise quint-scheduled.yml and its final bash step."""
+
+    def setUp(self):
+        self.assertTrue(SCHEDULED.is_file(), f"{SCHEDULED.relative_to(ROOT)} does not exist yet")
+        self.workflow = yaml.safe_load(SCHEDULED.read_text())
+
+    def step(self, job, **fields):
+        steps = self.workflow["jobs"][job]["steps"]
+        matches = [step for step in steps if all(step.get(key) == value for key, value in fields.items())]
+        self.assertEqual(len(matches), 1, f"Expected one step in {job} with {fields}")
+        return matches[0]
+
+    def assert_condition(self, job_or_step, expected):
+        condition = job_or_step["if"].strip()
+        if condition.startswith("${{") and condition.endswith("}}"):
+            condition = condition[3:-2]
+        self.assertEqual(" ".join(condition.split()), expected)
+
+    def test_only_runs_on_the_weekly_schedule_or_manual_dispatch(self):
+        # PyYAML SafeLoader uses YAML 1.1 and recognizes an unquoted `on` as True.
+        triggers = self.workflow.get("on", self.workflow.get(True))
+        self.assertEqual(set(triggers), {"schedule", "workflow_dispatch"})
+        self.assertEqual(triggers["schedule"], [{"cron": "41 19 * * 6"}])
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"seed", "samples_factor", "sha"})
+        for key in ("seed", "sha"):
+            with self.subTest(input=key):
+                self.assertEqual(inputs[key]["type"], "string")
+                self.assertEqual(inputs[key]["default"], "")
+        factor = inputs["samples_factor"]
+        self.assertEqual(factor["type"], "choice")
+        self.assertEqual(factor["options"], ["1", "2", "3", "4", "5"])
+        self.assertEqual(factor["default"], "3")
+        for key, value in inputs.items():
+            self.assertIs(value.get("required", False), False, key)
+
+    def test_queues_runs_by_ref_without_cancelling_in_progress(self):
+        self.assertEqual(self.workflow["concurrency"], {
+            "group": "quint-scheduled-${{ github.ref }}",
+            "cancel-in-progress": False,
+        })
+        self.assertIs(self.workflow["concurrency"]["cancel-in-progress"], False)
+
+    def test_limits_permissions_and_guards_both_jobs_against_forks(self):
+        self.assertEqual(self.workflow["permissions"], {})
+        jobs = self.workflow["jobs"]
+        self.assertEqual(set(jobs), {"check", "report"})
+        repository_guard = "github.repository == 'j5ik2o/pekko-persistence-dynamodb'"
+        self.assert_condition(jobs["check"], repository_guard)
+        self.assert_condition(jobs["report"], f"always() && {repository_guard}")
+        self.assertEqual(jobs["check"]["permissions"], {"contents": "read"})
+        self.assertEqual(jobs["report"]["permissions"], {"contents": "read", "issues": "write"})
+        self.assertIn(jobs["report"]["needs"], ("check", ["check"]))
+
+    def test_uses_the_trigger_sha_without_persisting_checkout_credentials(self):
+        for job in ("check", "report"):
+            with self.subTest(job=job):
+                checkout = self.step(job, uses="actions/checkout@v5")["with"]
+                self.assertEqual(checkout["ref"], "${{ github.sha }}")
+                self.assertIs(checkout["persist-credentials"], False)
+                if job == "check":
+                    self.assertEqual(checkout["fetch-depth"], 0)
+
+    def test_passes_dispatch_inputs_as_environment_variables(self):
+        inputs = self.step("check", name="Inputs")
+        self.assertEqual(inputs["id"], "inputs")
+        self.assertEqual(inputs["env"], {
+            "SEED": "${{ inputs.seed || '' }}",
+            "SAMPLES_FACTOR": "${{ inputs.samples_factor || '3' }}",
+            "SHA": "${{ inputs.sha || '' }}",
+        })
+        for job, config in self.workflow["jobs"].items():
+            for step in config["steps"]:
+                with self.subTest(job=job, step=step.get("name", step.get("uses"))):
+                    self.assertNotIn("${{", step.get("run", ""))
+
+    def test_only_passes_the_token_to_fetch_and_filing_and_only_files_breakage_on_schedule(self):
+        report_steps = self.workflow["jobs"]["report"]["steps"]
+        reporters = [step for step in report_steps if step.get("run", "").strip() == "bash tools/quint-file-findings.sh"]
+        self.assertEqual(len(reporters), 1, "Expected one step to run tools/quint-file-findings.sh")
+        reporter = reporters[0]
+        fetch = self.step("check", name="Fetch the Rust evaluator")
+        self.assertEqual(reporter["env"]["BROKEN_EVENTS"], "schedule")
+        self.assertNotIn("GH_TOKEN", self.workflow.get("env", {}))
+        steps_with_token = []
+        for job in self.workflow["jobs"].values():
+            self.assertNotIn("GH_TOKEN", job.get("env", {}))
+            steps_with_token.extend(step for step in job["steps"] if "GH_TOKEN" in step.get("env", {}))
+        self.assertCountEqual(steps_with_token, [fetch, reporter])
+        for step in (fetch, reporter):
+            self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
+
+    def test_fails_report_on_missing_artifact_when_findings_or_warnings_are_known(self):
+        download = self.step("report", uses="actions/download-artifact@v4")
+        reporter = self.step("report", name="File the findings as issues")
+        steps = self.workflow["jobs"]["report"]["steps"]
+        self.assertLess(steps.index(download), steps.index(reporter))
+        self.assertNotIn("if", reporter, "Filing should use the default success() condition")
+        self.assertEqual(reporter["env"]["FINDINGS"], "${{ needs.check.outputs.findings }}")
+        self.assertEqual(reporter["env"]["WARNINGS"], "${{ needs.check.outputs.warnings }}")
+        self.assertEqual(reporter["env"]["BROKEN"], "${{ needs.check.outputs.broken }}")
+        self.assertEqual(download["with"]["path"], reporter["env"]["FINDINGS_DIR"])
+        # GitHub ignores continue-on-error on success. On failure it must allow
+        # filing only when neither output says there is a result to retrieve.
+        condition = " ".join(str(download.get("continue-on-error", False)).split())
+        self.assertEqual(
+            condition,
+            "${{ needs.check.outputs.findings != 'true' && needs.check.outputs.warnings != 'true' }}",
+        )
+
+    def test_leaves_time_to_classify_upload_and_fail_after_a_timed_out_check(self):
+        jobs = self.workflow["jobs"]
+        self.assertEqual(jobs["check"]["timeout-minutes"], 65)
+        self.assertEqual(jobs["report"]["timeout-minutes"], 10)
+        specs = self.step("check", id="specs")
+        self.assertEqual(specs["timeout-minutes"], 55)
+        classify = self.step("check", id="classify")
+        upload = self.step("check", uses="actions/upload-artifact@v4")
+        verdict = self.step("check", name="Fail on findings or broken")
+        for step in (classify, upload, verdict):
+            with self.subTest(step=step.get("name", step.get("uses"))):
+                self.assert_condition(step, "always()")
+        order = [jobs["check"]["steps"].index(step) for step in (specs, classify, upload, verdict)]
+        self.assertEqual(order, sorted(order))
+        self.assertIs(specs.get("continue-on-error", False), False)
+        self.assertIs(verdict.get("continue-on-error", False), False)
+
+    def test_copies_node_setup_npm_and_the_consecutive_evaluator_steps_from_ci(self):
+        ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]["quint"]["steps"]
+        scheduled = self.workflow["jobs"]["check"]["steps"]
+
+        def evaluator_steps(steps):
+            first = next(i for i, step in enumerate(steps) if step.get("name") == "Rust evaluator version")
+            last = next(i for i, step in enumerate(steps) if step.get("name") == "Check the Rust evaluator")
+            return steps[first:last + 1]
+
+        self.step("check", name="Rust evaluator version")
+        self.step("check", name="Check the Rust evaluator")
+        self.assertEqual(evaluator_steps(scheduled), evaluator_steps(ci))
+        for key, value in (("uses", "actions/setup-node@v4"), ("name", "npm ci")):
+            with self.subTest(step=value):
+                self.assertEqual(self.step("check", **{key: value}), next(step for step in ci if step.get(key) == value))
+
+    def test_verdict_exits_and_reports_reasons_for_all_18_classifications(self):
+        step = self.step("check", name="Fail on findings or broken")
+        for key in ("FINDINGS", "BROKEN", "WARNINGS"):
+            self.assertEqual(step["env"][key], "${{ steps.classify.outputs." + key.lower() + " }}")
+        self.assertNotIn("${{", step["run"])
+        flags = ("true", "false", "")
+        for findings, broken, warnings in itertools.product(flags, flags, ("true", "false")):
+            with self.subTest(findings=findings, broken=broken, warnings=warnings):
+                code, reasons, missing = scheduled_verdict(findings, broken, warnings)
+                with tempfile.TemporaryDirectory() as temp:
+                    summary = Path(temp) / "summary"
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", step["run"]], cwd=temp, timeout=10, text=True,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        env={"PATH": os.defpath, "FINDINGS": findings, "BROKEN": broken, "WARNINGS": warnings,
+                             "GITHUB_STEP_SUMMARY": str(summary)},
+                    )
+                    self.assertEqual(result.returncode, code, result.stdout)
+                    self.assertTrue(summary.is_file(), f"No job summary\n{result.stdout}")
+                    for destination, content in (("log", result.stdout), ("summary", summary.read_text())):
+                        with self.subTest(destination=destination):
+                            self.assert_verdict_reasons(content, reasons, missing)
+
+    def assert_verdict_reasons(self, content, reasons, missing):
+        # Allow prose, annotations, and Result lines. A missing output's label
+        # does not itself report a finding or a broken check.
+        verdict = content.lower().replace("`", "")
+        absence = r"(?:missing|empty|absent|unset|unavailable|not (?:set|reported|available))"
+        flags = [key.lower() for key in missing]
+        if len(flags) == 2:
+            separator = r"(?:\s*,\s*|\s+and\s+|\s*/\s*)"
+            pair = rf"(?:findings{separator}broken|broken{separator}findings)"
+            if re.search(self.missing_output_pattern(absence, pair), verdict):
+                flags = []
+        for flag in flags:
+            mention = self.missing_output_pattern(absence, flag)
+            self.assertRegex(verdict, mention)
+            verdict = re.sub(mention, "", verdict)
+        words = {
+            "findings": r"\b(?:findings?|violations?|counterexamples?)\b",
+            "broken": r"\b(?:broken|breakage)\b",
+            "warnings": r"\b(?:warnings?|warned)\b",
+            "ok": r"\b(?:ok|clean|pass(?:ed)?|success(?:ful)?|no (?:issues|findings|violations))\b",
+        }
+        for reason in reasons:
+            positive = words[reason]
+            if reason != "ok":
+                positive = rf"(?<!no )(?<!not ){positive}(?!\s*(?:[:=]\s*)?false\b)"
+            self.assertRegex(verdict, positive)
+
+    def missing_output_pattern(self, absence, flag):
+        return (rf"\b{absence}(?: (?:classify|classification|outputs?|for|the))*[ :]+{flag}\b"
+                rf"|\b{flag}(?: (?:outputs?|are|were|is|was))*[ :=<]+{absence}\b"
+                rf"|\bno\s+{flag}\s+outputs?\b")
 
 
 def read_output(path):
@@ -759,6 +977,22 @@ class FileFindingsTests(unittest.TestCase):
                 self.assertEqual(exit_code, 0, output)
                 self.assertEqual(sorted(i["labels"][0] for i in created(state)),
                                  [LABELS["finding"], LABELS["warning"]], output)
+
+    def test_files_quint_reports_with_and_without_the_downloaded_artifact(self):
+        require_file_findings(self)
+        cases = (
+            ("downloaded finding", dict(findings=[INVARIANT_ROW]), [LABELS["finding"]]),
+            ("downloaded warning", dict(warnings=[WITNESS_ROW]), [LABELS["warning"]]),
+            ("scheduled check stopped before classification",
+             dict(artifact=False, broken="", check_result="cancelled"), [LABELS["broken"]]),
+            ("manual check stopped before classification",
+             dict(artifact=False, broken="", check_result="cancelled", event="workflow_dispatch"), []),
+        )
+        results = self.run_all([args for _, args, _ in cases])
+        for (case, _, labels), (exit_code, output, state, _) in zip(cases, results):
+            with self.subTest(case=case):
+                self.assertEqual(exit_code, 0, output)
+                self.assertEqual([issue["labels"][0] for issue in created(state)], labels, output)
 
     def assert_fenced(self, text, tag, context):
         """The shown lines of the counterexample sit inside one fence longer than every run of
