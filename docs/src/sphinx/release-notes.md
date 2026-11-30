@@ -11,6 +11,61 @@ gh release create v1.5.0 --target <SHA> --generate-notes
 
 Replace `v1.5.0` and `<SHA>` with the approved version and commit. If `git ls-remote` exits with a status other than 0, stop: a failed lookup also prints no rows. If it exits with 0 and returns no rows, continue. For a lightweight tag, compare the SHA on its row with `<SHA>`; for an annotated tag, compare the SHA on the `^{}` row. Continue only on a match; otherwise stop. `--target` selects the commit only when `gh release create` creates a missing tag. Confirm that the `publish` workflow succeeds. Tag pushes publish the artifacts to Maven Central automatically. After the new version is on Maven Central, set `mimaPreviousVersion` in `build.sbt` to that version in a pull request, and remove the `mimaBinaryIssueFilters` entries for changes that the new version contains. MiMa in CI compares each published module with that version, so do not set it before the artifacts resolve.
 
+(hard-delete-release-decision)=
+
+## 2.0 hard-delete compatibility under review
+
+Direct users of `WriteJournalDao.deleteMessages` receive a count. A persistent actor receives
+`DeleteMessagesSuccess` or `DeleteMessagesFailure` with the requested upper bound. Pekko's
+`asyncDeleteMessagesTo` maps a successful DAO result to `Unit`. A retained highest tombstone,
+multiple physical copies of one event, and a Delete whose acknowledgement was lost can therefore
+affect DAO and actor callers differently. Before upgrading a role that uses multiple known highest
+keys, apply the {ref}`journal table IAM change <hard-delete-highest-iam>`.
+
+The following comparisons use identical inputs on DynamoDB Local. The baseline is `e7e173aa`,
+and `533a0b69` is the reviewed PR revision. Counts of physical deletes exclude the highest row
+when it becomes an empty tombstone. Requests include the DAO's reads and mutations and exclude
+test setup and independent observations. Billed read and write units were not measured.
+
+| Input and measurement | Baseline | Reviewed PR | Revised product candidate |
+| --- | --- | --- | --- |
+| Single known key per number, live 5, 6, 10, normal reply | DAO 3, three physical deletes, 4 requests | DAO 2, two physical deletes, 6 requests, highest retained | Pending measurement |
+| Same input, connection lost after Local deletes 5 | DAO 3, three physical deletes, 5 requests, including a second Delete of 5 | DAO 1, two physical deletes, 8 requests, including a second Delete of 5 and a strong Get | Pending measurement |
+| Explicit repeat after the lost reply | DAO 0, 1 request | DAO 0, 3 requests | Pending measurement |
+| Index shows current 5 and 10, an omitted legacy 5 is live | DAO 2, three physical deletes, 1 Query and 4 Deletes | DAO 1, one physical delete, 2 Queries, 2 strong Gets, 1 highest transaction and 1 Delete. Legacy 5 survives | Pending measurement |
+| Same index, legacy 5 absent | DAO 2, two physical deletes, 5 requests | DAO 1, one physical delete, 6 requests | Pending measurement |
+| Same index, legacy 5 has a soft-deleted payload | DAO 2, three physical deletes including the soft row, 5 requests | DAO 1, one physical delete, 6 requests. All soft attributes survive | Pending measurement |
+| Standard driver with a custom SDK factory, one key per number, live 5 and 10 | DAO 2, one Query and two Deletes, both rows gone | DAO 1, two Queries, one strong Get, one Update and one Delete. Highest retained | Pending measurement |
+| Same factory with only live 10 | DAO 1, one Query and one Delete | DAO 0, two Queries, one strong Get and one Update. Highest retained | Pending measurement |
+
+When the hidden legacy key for 5 held a foreign owner, a different sequence number or a malformed
+payload, both revisions returned success and deleted the subsequent 6. The old DAO returned 3 and
+the reviewed DAO returned 2. Only the old revision deleted the malformed image. In a separate v1
+actor test a response handler lost the committed reply with plugin backoff enabled and SDK retries
+disabled. Both revisions reported initial success. A retry through 10 after actor restart failed on
+the old revision (last sequence number 0) and succeeded on the reviewed revision (highest retained).
+
+The revised design requires a Delete with an unknown outcome to fail the initial call and stop before
+sending the next lower Delete. A caller can retry explicitly. The release decision needs the observed
+DAO count, actor result, retained images and request breakdown on these inputs, including the cost
+of checking each additional known key. A formerly successful multi-key hard delete can fail before
+mutation on a DAX multi-key path, for more than two known ordinary v1 highest keys, or for a plan beyond its action
+or size limit. This observable change also needs a 2.0 compatibility decision.
+[PR and review](https://github.com/j5ik2o/pekko-persistence-dynamodb/pull/1077)
+
+With a custom SDK factory that cannot guarantee one attempt, the proposed standard driver must
+refuse a request that needs lower deletes once it knows the observed numbers. In the one-page
+fixture this means zero mutations and both full rows preserved. On the actor input with events
+1 and 2, all four ordinary v1/v2 sync/async bindings previously reported `DeleteMessagesSuccess(2)`
+through the supplied factory. The proposed caller-visible result is `DeleteMessagesFailure` for 2.
+A highest-only request and ordinary Put and Query calls can still use that factory. The configured
+journal-row-driver wrapper uses the existing legacy delete flow and its startup warning. Its own
+delete operation provides no single-attempt guarantee.
+
+The wire comparison covered ordinary v1 and v2 sync and async clients on Local. Live AWS authorization,
+billing, DAX, other SDK retry configurations, keys outside the observed or derivable set, and migration
+of two retained payload-bearing soft rows in one table remain unverified.
+
 ## 1.5.0
 
 ```{admonition} A change of the default behavior: a new journal event is written only into a key that holds no row
