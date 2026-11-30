@@ -17,8 +17,9 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao
 
 import org.apache.pekko.NotUsed
 import org.apache.pekko.stream.scaladsl.Source
-import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.RowKey
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ ClientVariant, RowKey }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.JournalRow
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
 
 /** A journal row together with the key of the base table that the journal rows index returned for it. */
@@ -50,4 +51,43 @@ private[dynamodb] trait HardDeleteTombstone {
   private[dynamodb] def deleteJournalRows(
       keys: Seq[PersistenceIdWithSeqNr]
   ): Source[Long, NotUsed]
+}
+
+private[dynamodb] object HardDeleteTombstone {
+
+  /** The warning of a hard delete whose tombstone is not kept, at journal startup, before any delete (design 5.8 of PPD
+    * 2.0.0, stage 4b-1). The journal still starts in both cases. With a wrapper, a hard delete goes through the wrapper
+    * as in 1.x; with a driver that the configured factory made and that does not implement the capability, a hard
+    * delete keeps the current behaviour and the highest sequence number can fall. A soft delete, and a driver with the
+    * capability and no wrapper, warn about nothing.
+    */
+  def startupWarning(pluginConfig: JournalPluginConfig, driver: JournalRowWriteDriver): Option[String] =
+    if (pluginConfig.softDeleted) {
+      None
+    } else if (pluginConfig.journalRowDriverWrapperClassName.isDefined) {
+      Some(
+        "soft-delete = false is set together with journal-row-driver-wrapper-class-name: while a wrapper is set, " +
+        "a hard delete goes through the wrapper as in 1.x and does not keep the highest sequence number of a " +
+        "persistence id whose events are all hard deleted (the fix of G1 does not apply). " +
+        "Remove journal-row-driver-wrapper-class-name to keep it."
+      )
+    } else {
+      driver match {
+        case _: HardDeleteTombstone => None
+        case _ =>
+          val factoryKey = pluginConfig.clientVariant match {
+            case ClientVariant.V1    => "v1-journal-row-write-driver-factory-class-name"
+            case ClientVariant.V1Dax => "v1-dax-journal-row-write-driver-factory-class-name"
+            case ClientVariant.V2    => "v2-journal-row-write-driver-factory-class-name"
+            case ClientVariant.V2Dax => "v2-dax-journal-row-write-driver-factory-class-name"
+          }
+          Some(
+            s"soft-delete = false, but the journal row driver ${driver.getClass.getName} made by " +
+            s"$factoryKey cannot keep the tombstone of a hard delete. When every event of a " +
+            "persistence id is hard deleted, its highest sequence number can fall (to 0, or to a tombstone that the " +
+            "standard driver left) and new events reuse old sequence numbers. " +
+            "Use the driver factory of pekko-persistence-dynamodb to keep the highest sequence number."
+          )
+      }
+    }
 }

@@ -254,21 +254,16 @@ final class WriteJournalDaoImpl(
     * 2.0.0, M13). Stage 4b-2 writes the tombstone first, inside this same request.
     */
   private def internalHardDeleteStream(request: HardDeleteRequest): Future[Done] = {
-    val batches = request.keys.grouped(pluginConfig.clientConfig.batchWriteItemLimit).toVector
-    batches
-      .foldLeft(Future.successful(0L)) { (total, batch) =>
-        total.flatMap { sum =>
-          request.capability.deleteJournalRows(batch).runWith(Sink.head).map(sum + _)
-        }
-      }
-      .map { total =>
-        request.promise.success(total)
-        Done
-      }
-      .recover { case t =>
-        request.promise.failure(t)
-        Done
-      }
+    // The request is materialized once, as its own stream (design 5.8 of PPD 2.0.0, M8 and L21): inside that one
+    // stream the keys are grouped by the batch write limit, the batches run one after another, and their counts are
+    // summed.
+    val s = Source(request.keys.toVector)
+      .grouped(pluginConfig.clientConfig.batchWriteItemLimit)
+      .flatMapConcat(batch => request.capability.deleteJournalRows(batch))
+      .fold(0L)(_ + _)
+    s.map(result => request.promise.success(result))
+      .recover { case t => request.promise.failure(t) }
+      .runWith(Sink.ignore)
   }
 
   private def hardDeleteBy(
