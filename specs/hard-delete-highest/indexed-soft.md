@@ -13,3 +13,19 @@ For lower keys, carry the canonical identity with its original key through dedup
 When closing owned resources, attempt every remaining close after a non-fatal failure. Return the original first throwable and append distinct later failures as suppressed. A repeat of the first throwable must leave that throwable intact and allow cleanup to continue.
 
 The fixed v2 Local run visited seven index pages. At the sixth request, five first-page neutral binary vectors and the five decoded message arrays for those same physical rows were still reachable. Check both representations: merely dropping the decoded array from an accumulator would leave the page vectors unchecked. Preserve pagination, full-base-image confirmation and ordinary journal replay while changing the internal deletion traversal. These observations measure retained objects, not billed capacity or total process heap.
+
+## Cancellation of a paginated journal read
+
+The page query and its read-backoff retries belong to the materialized journal stream that requested the page. Normal completion releases the completed query before requesting the next page. A temporary failure may retry the current query within the configured limit while the stream is active. Exhausting that limit fails the read with the query error and terminates its attempts. Cancelling the downstream read must also cancel the in-flight query and its retry source. A late failure after that cancellation must not start another adapter call. Each materialization owns its own pending query.
+
+`JournalQueryPagesSpec` exercises the public store read using the neutral adapter. Its cancellation case waits for the first query to materialize, shuts down the downstream stream, and checks that the query source received cancellation. It then tries to deliver a late failure and counts physical adapter calls. The successful and exhausted retry controls observe the termination of both attempt sources. The pagination control puts an empty page before the first matching result and checks the exact continuation key, unchanged range, returned sequence and request limit.
+
+Keep the page lifetime control in `LowerOwnershipSpec` alongside these checks. Its seven-page Local traversal must leave zero live first-page raw binary vectors and zero decoded message arrays by the sixth request, with no writes. These controls measure adapter calls and object reachability. They do not measure cancellation of an already-issued AWS HTTP request, billing, or total heap.
+
+| Product revision | Cancel reached the pending query | Late failure accepted | Adapter Query calls after cancellation / total | Live raw vectors / decoded arrays from page one at page six |
+|:--|:--|:--|:--|:--|
+| `8258c285` | yes | no | 0 / 1 | 5 / 5 |
+| `e4ec66e5` | no | yes | 1 / 2 | 0 / 0 |
+| Required behavior | yes | no | 0 / 1 | 0 / 0 |
+
+Run `sbt -batch 'journal-base/testOnly *JournalQueryPagesSpec'` for the replay controls, and `bash specs/hard-delete-highest/ownership/run.sh` for the Local page-lifetime control.
