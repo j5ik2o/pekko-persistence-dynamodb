@@ -95,6 +95,10 @@ cannot deserialize those rows.
     `StrongRowReads` fails journal startup with `IllegalArgumentException`.
   - Setting `replay-batch-refresh-interval` with `journal-row-driver-wrapper-class-name` logs a startup warning because
     strong reads go directly to the underlying driver, not through the wrapper.
+  - Known limitation: if the end of the replay range is a deleted row (`deleted = true`) and an earlier undeleted row
+    (for example, one left behind by an interrupted `deleteMessagesTo` or index lag during deletion, tracked in
+    [#1070](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1070)) is not yet visible in the index, recovery
+    can succeed without waiting for or delivering that row.
 - **Pekko 2.0 runtime behavior**: Pekko 2.0 replays events in windows (`ReplayMessagesWithBatching`), stops a persistent
   actor if an exception is thrown while handling `RecoveryCompleted`, and changes the default `replay-dispatcher`
   behavior. Review the Apache Pekko 2.0 migration guide if you customize `replay-dispatcher` or `RecoveryCompleted`

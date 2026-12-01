@@ -1514,3 +1514,7 @@ Note these operational limits:
 - If `replay-batch-refresh-interval` is set together with `journal-row-driver-wrapper-class-name`, the journal logs a
   startup warning: strong reads go directly to the driver created by the driver factory, not through the wrapper. Make
   sure the wrapper delegates to the driver it receives rather than reading or writing another table.
+- If the end of the replay range is a deleted row (`deleted = true`) and an earlier undeleted row is not yet visible in
+  the `persistence-id` index, recovery can succeed without waiting for or delivering that row. That sequence number was
+  covered by an earlier `deleteMessagesTo` and can remain undeleted after an interrupted delete or index lag during
+  deletion ([#1070](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1070)).
