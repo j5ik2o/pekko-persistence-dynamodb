@@ -39,8 +39,8 @@ violation windowedReplay.qnt --init initNoCapAsAbsent --invariant noReplayWithou
 # remaining without re-reading, or ignore UNKNOWN_CAP each violate their invariant.
 pass windowedReplay.qnt --init initGallMem --invariants R1 R2 R3 R5 R5unknown R8 R8any R8win noUnboundedWait failOnlyOnLag noReplayWithoutCapability --max-samples 40000 --max-steps 30 --seed 0x5c01 --witnesses wRemembered wMultipleRemembered wDrainedRemembered wVanishedRemembered wSucceededAfterVanish wStallReset wFailedByTimeout wFailedByUnknownCap wGallWaitsOnLagOnly wUnknownWaited wFailedOnUnknown
 violation windowedReplay.qnt --init initGallMemNoReread --invariant failOnlyOnLag --max-samples 40000 --max-steps 30 --seed 0x5c02
-violation windowedReplay.qnt --init initGallMemWaitOnRemaining --invariant failOnlyOnLag --max-samples 100000 --max-steps 30 --seed 0x1
-violation windowedReplay.qnt --init initGallMemNoUnknownCap --invariant R5unknown --max-samples 100000 --max-steps 30 --seed 0x5c04
+violation windowedReplay.qnt --init initGallMemWaitOnRemaining --invariant failOnlyOnLag --max-samples 100000 --max-steps 30 --seed 0x6fbcc2
+violation windowedReplay.qnt --init initGallMemNoUnknownCap --invariant R5unknown --max-samples 100000 --max-steps 30 --seed 0x92478b
 # review of PR #1069 (C): with the filter on soft deleted numbers removed, Gall misses a lagging live number below a
 # deleted one (inside a requested delete range): the guarantee before the narrowing is broken on purpose...
 violation windowedReplay.qnt --init initGall --invariant R8anyFull --max-samples 40000 --max-steps 30 --seed 0x6c01
