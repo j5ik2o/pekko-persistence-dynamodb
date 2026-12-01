@@ -1,4 +1,4 @@
-"""Check the repository's adoption of the canonical aislop gate (j5ik2o/ci, tag aislop-check-v6).
+"""Check the repository's adoption of the canonical aislop gate (j5ik2o/ci, tag aislop-check-v8).
 
 The canonical checker and bootstrap live in j5ik2o/ci. This repository keeps
 only its own data (the accepted list) and a verbatim copy of the bootstrap.
@@ -20,10 +20,10 @@ PIN = SCRIPTS / "aislop-check-pin.json"
 ACCEPTED = SCRIPTS / "aislop-accepted.json"
 PACKAGE = ROOT / "package.json"
 
-PINNED_REF = "aislop-check-v6"
-PINNED_BOOTSTRAP_SHA256 = "58a6946d3eb48733e8e2536ef0c5b9a91545c5fac5dd5a87114cc982b49c4ae5"
-PINNED_CHECKER_SHA256 = "1eaa5b36136bf79669264fd53e04c694278c91558f4148d89542dec5d3e84e82"
-PINNED_TEST_SHA256 = "f15430a1affbfba3bb96cd9a2fa5173f0eaf9849db1ed89fd2667c2436c9ac33"
+PINNED_REF = "aislop-check-v8"
+PINNED_BOOTSTRAP_SHA256 = "3b9687a00459eb4ee84148eb76350e1e9ddcefe82b734337ee469194d427f57d"
+PINNED_CHECKER_SHA256 = "e4d261ba7970e07f2e8c4c5f91bd8ed9d4b7762d5f21f15a0fed72fb92fe4437"
+PINNED_TEST_SHA256 = "0af09dbe52df884a005cf1dc4fe334d626e4b36e9b184a18e5914d07c8ab6b22"
 
 V2_HASHES = {
     "3cb6f3059008382927c73f10be2ea2cdede9c31ff4821f36c6cb074f9873453a",
@@ -44,6 +44,7 @@ def sha256(path):
 class BootstrapCopyTest(unittest.TestCase):
     def test_bootstrap_is_checked_in(self):
         self.assertTrue(BOOTSTRAP.is_file(), f"missing {BOOTSTRAP.relative_to(ROOT)}")
+        self.assertFalse(BOOTSTRAP.is_symlink(), f"{BOOTSTRAP.relative_to(ROOT)} must be a regular file")
 
     def test_bootstrap_is_the_pinned_copy(self):
         self.assertEqual(sha256(BOOTSTRAP), PINNED_BOOTSTRAP_SHA256)
@@ -78,6 +79,8 @@ class PinTest(unittest.TestCase):
         self.assertNotIn("aislop-check-v2", joined)
 
     def test_pin_covers_exactly_the_canonical_files(self):
+        self.assertFalse(PIN.is_symlink(), f"{PIN.relative_to(ROOT)} must be a regular file")
+        self.assertFalse(PIN.read_bytes().startswith(b"\xef\xbb\xbf"), f"{PIN.relative_to(ROOT)} must not have a UTF-8 BOM")
         self.assertEqual(sorted(self.pin), ["files", "ref"])
         self.assertEqual(
             sorted(self.pin["files"]),
