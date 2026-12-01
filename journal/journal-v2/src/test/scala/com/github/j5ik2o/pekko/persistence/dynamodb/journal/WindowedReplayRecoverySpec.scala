@@ -206,7 +206,10 @@ final class WindowedReplayRecoverySpec
     }
   }
 
-  private def uniqueId(tag: String): String = s"win-$tag-${idCounter.incrementAndGet()}"
+  private def uniqueId(tag: String): String = {
+    val sanitized = tag.replace("-", "")
+    s"win-$sanitized${idCounter.incrementAndGet()}"
+  }
 
   private def start(system: ActorSystem, persistenceId: String, recovery: Recovery = Recovery()): ActorHandle = {
     val probe = TestProbe()(system)

@@ -39,7 +39,7 @@ object TypedWindowedReplaySupport extends Matchers {
 
   private def retainedCounter(id: UUID): Behavior[Command] =
     EventSourcedBehavior[Command, Counter.Event, SnapState](
-      persistenceId = PersistenceId.ofUniqueId(s"typed-win-retained-${id.toString.replaceAll("-", "")}"),
+      persistenceId = PersistenceId.ofUniqueId(s"typedwin-retained${id.toString.replaceAll("-", "")}"),
       emptyState = SnapState(0),
       commandHandler = {
         case (state, CounterProtocol.GetValue(replyTo)) =>
