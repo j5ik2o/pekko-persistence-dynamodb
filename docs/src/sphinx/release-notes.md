@@ -65,9 +65,32 @@ factory to the standard factory. The recording factory delegated client construc
 builder. In all four ordinary v1/v2 sync/async combinations, the recording factory returned a lower
 delete failure after one Query and preserved rows 5 and 10. After removing that factory override,
 the ordinary driver read the same rows, retained 10 and deleted 5. The DAO returned 1 after a Query,
-a strong Get, an Update and a Delete. This covers connection settings expressible by the standard
-builder in this fixture. Migration of applications that rely on custom credentials, HTTP transports
-or other factory behavior still needs a 2.0 release decision.
+a strong Get, an Update and a Delete.
+
+To support custom credentials, HTTP/TLS/proxy settings, alternate v2 HTTP clients, and v1 async `ExecutorFactory`
+without replacing the default factory, the plugin now provides the
+{ref}`SDK Builder and HTTP Customizer SPI <sdk-builder-http-customizer>` (six optional keys under
+`dynamo-db-client`: `v1.{sync,async}-client-builder-customizer-class-name`,
+`v2.{sync,async}.http-client-builder-provider-class-name`, and `v2.{sync,async}.client-builder-customizer-class-name`).
+Across all four ordinary v1/v2 sync/async bindings on DynamoDB Local, tests verified:
+
+- Standard custom credentials (STS `SessionCredentials` sending `x-amz-security-token`) and standard HTTP settings
+  on both ordinary `PutItem`/`Query` calls (retries preserved) and dedicated lower-row hard deletes (one attempt on
+  reply loss).
+- Custom HTTP forward-proxy routing and builder customization through the six SPI keys, with post-customizer retry
+  enforcement neutralizing retry re-enablement attempts and releasing dedicated HTTP clients (v2) and `ExecutorService`
+  (v1 async) on disposal.
+- Immediate rollback (closing the newly built v2 HTTP client) when a second credentials acquisition fails during
+  dedicated one-attempt client construction while keeping the ordinary client usable.
+- Continued fail-before-mutation refusal (`UnsupportedOperationException`, zero writes, all rows preserved) when a
+  black-box `*ClientFactory` is configured even alongside the new customizer keys.
+
+The following boundaries remain unresolvable through the SPI or unverified locally and still require an explicit 2.0
+release decision before 2.0.0: arbitrary black-box `*ClientFactory` implementations (including subclasses of
+`*ClientFactory$Default`), pre-built SDK clients passed directly to `V1JournalRowWriteDriver` /
+`V2JournalRowWriteDriver` constructors, DAX (`v1-dax` / `v2-dax`), `journal-row-driver-wrapper-class-name` (legacy
+delete flow with startup warning), direct DI container instance injection, v2 `SdkPlugin` on the dedicated one-attempt
+client, and live AWS / DAX / corporate proxy / mTLS / billing verification.
 
 The candidate also refused a lower delete when the driver received an application-supplied SDK client or
 used the DAX configuration with a Local test transport. Each request issued one successful Query,
@@ -82,8 +105,8 @@ The full lower rows and the confirmed highest tombstone survived, whether or not
 had acquired the dedicated client.
 
 The wire comparison covered ordinary v1 and v2 sync and async clients on Local. Live AWS authorization,
-billing, DAX, other SDK retry configurations, keys outside the observed or derivable set, and migration
-of two retained payload-bearing soft rows in one table remain unverified.
+billing, DAX, live corporate proxies and mTLS, other SDK retry configurations, keys outside the observed
+or derivable set, and migration of two retained payload-bearing soft rows in one table remain unverified.
 
 ## 1.5.0
 

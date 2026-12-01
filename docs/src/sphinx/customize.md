@@ -1121,6 +1121,118 @@ class MyV2AsyncClientFactory extends V2AsyncClientFactory {
 j5ik2o.dynamo-db-journal.v2-async-client-factory-class-name = "example.MyV2AsyncClientFactory"
 ```
 
+```{admonition} Hard deletes and custom client factories
+:class: note
+
+A custom `*ClientFactory` returns an opaque SDK client whose retry settings and HTTP pool ownership the journal cannot
+verify. On the 2.0 hard-delete path, lower-row deletes fail before mutation with `UnsupportedOperationException` when a
+custom factory is configured. Keep the default `$Default` factory and use the
+{ref}`SDK Builder and HTTP Customizer SPI <sdk-builder-http-customizer>` below instead when you need custom TLS,
+proxy, alternate HTTP clients, or SDK builder options alongside hard deletes.
+```
+
+(sdk-builder-http-customizer)=
+
+### SDK Builder and HTTP Customizer SPI
+
+When the journal deletes rows below the highest sequence number during a hard delete, the standard binding builds a
+dedicated one-attempt (`retry = 0`) SDK client lazily on the first lower delete so a lost acknowledgement cannot
+silently resend a `DeleteItem`. Keeping the default `*ClientFactory$Default` and customizing the SDK through the keys
+below lets both the ordinary client and the dedicated one-attempt client share your credentials, HTTP transport, proxy,
+TLS, and builder configuration while the plugin enforces single-attempt delivery and resource ownership.
+
+All six keys live under `j5ik2o.dynamo-db-?????.dynamo-db-client` and apply consistently to the journal, snapshot, and
+state plugins. All six default to `null`.
+
+| Key (under `dynamo-db-client`) | SDK / Mode | Required type |
+|:-------------------------------|:-----------|:--------------|
+| `v1.sync-client-builder-customizer-class-name` | v1 sync | `java.util.function.Consumer[AmazonDynamoDBClientBuilder]` |
+| `v1.async-client-builder-customizer-class-name` | v1 async | `java.util.function.Consumer[AmazonDynamoDBAsyncClientBuilder]` |
+| `v2.sync.http-client-builder-provider-class-name` | v2 sync | `java.util.function.Function[ApacheHttpClient.Builder, SdkHttpClient.Builder[_]]` |
+| `v2.sync.client-builder-customizer-class-name` | v2 sync | `java.util.function.Consumer[DynamoDbClientBuilder]` |
+| `v2.async.http-client-builder-provider-class-name` | v2 async | `java.util.function.Function[NettyNioAsyncHttpClient.Builder, SdkAsyncHttpClient.Builder[_]]` |
+| `v2.async.client-builder-customizer-class-name` | v2 async | `java.util.function.Consumer[DynamoDbAsyncClientBuilder]` |
+
+Each class is instantiated via `DynamicAccessor` (supporting a no-arg constructor, `(PluginContext)`,
+`(DynamicAccess, PluginConfig)`, or `(PluginConfig)`). Class names are validated when configuration is parsed only for
+the selected `client-version` (`v1` or `v2`): a class that does not implement the required JDK functional interface
+fails with `IllegalArgumentException`, and a missing class fails with `ClassNotFoundException`.
+
+For custom credentials (such as STS `SessionCredentials` or `WebIdentityTokenFileCredentialsProvider`), continue to use
+`aws-credentials-provider-provider-class-name` or `aws-credentials-provider-class-name`.
+
+```scala
+package example
+
+import java.net.URI
+import java.util.function.{ Consumer, Function => JFunction }
+import software.amazon.awssdk.http.SdkHttpClient
+import software.amazon.awssdk.http.apache.{ ApacheHttpClient, ProxyConfiguration }
+import software.amazon.awssdk.services.dynamodb.DynamoDbClientBuilder
+
+final class CorporateProxySyncHttpBuilderProvider
+    extends JFunction[ApacheHttpClient.Builder, SdkHttpClient.Builder[_]] {
+  override def apply(base: ApacheHttpClient.Builder): SdkHttpClient.Builder[_] =
+    base.proxyConfiguration(
+      ProxyConfiguration.builder().endpoint(URI.create("http://proxy.internal:8080")).build()
+    )
+}
+
+final class HeaderSyncBuilderCustomizer extends Consumer[DynamoDbClientBuilder] {
+  override def accept(builder: DynamoDbClientBuilder): Unit = {
+    val existing = builder.overrideConfiguration()
+    val updated  = existing.toBuilder.putHeader("X-App-Client", "journal").build()
+    builder.overrideConfiguration(updated)
+  }
+}
+```
+
+```
+j5ik2o.dynamo-db-journal.dynamo-db-client {
+  client-version = "v2"
+  client-type = "sync"
+  v2 {
+    aws-credentials-provider-provider-class-name = "example.MyAwsCredentialsProviderProvider"
+    sync {
+      http-client-builder-provider-class-name = "example.CorporateProxySyncHttpBuilderProvider"
+      client-builder-customizer-class-name = "example.HeaderSyncBuilderCustomizer"
+    }
+  }
+}
+```
+
+Rules enforced on the dedicated one-attempt client:
+
+- **Retry enforcement**: customizers run before retry enforcement. On v1, the dedicated client copies the resulting
+  `ClientConfiguration` and forces `PredefinedRetryPolicies.NO_RETRY_POLICY`, `maxErrorRetry = 0`,
+  `useThrottleRetries = false`, and `RetryMode.LEGACY`. On v2, it forces `RetryPolicy.builder().numRetries(0).build()`.
+  The ordinary client keeps its configured retry settings for `PutItem` and `Query`.
+- **v2 HTTP ownership and rollback**: `http-client-builder-provider-class-name` must not return `null` (rejected with
+  `IllegalArgumentException` before any HTTP client is built). The plugin pins the dedicated HTTP client after the
+  customizer runs, closes both the SDK client and the HTTP client on driver disposal, and unwinds (closes) the newly
+  built HTTP client immediately if a later step throws (for example, a credentials provider or customizer failure).
+- **v2 `SdkPlugin` refusal**: registering an `SdkPlugin` via `builder.addPlugin(...)` is rejected on the dedicated
+  one-attempt client with `IllegalArgumentException` (unwinding the HTTP client immediately), because a plugin can
+  re-enable retries during `build()`.
+- **v2 async Netty event loop lifecycle**: pass `eventLoopGroupBuilder(...)` on `NettyNioAsyncHttpClient.Builder` when
+  you want the dedicated client to shut down its Netty event loop group on close. Passing a pre-built shared
+  `eventLoopGroup(...)` leaves its shutdown to the caller, following AWS SDK v2 Netty semantics.
+- **v1 async `ExecutorFactory`**: `builder.withExecutorFactory(...)` is preserved on both the ordinary and dedicated v1
+  async clients, and each client shuts down its own `ExecutorService` when closed.
+
+The following deployment patterns remain outside the single-attempt lower-delete guarantee and still require an explicit
+2.0 compatibility decision (see {ref}`2.0 hard-delete compatibility under review <hard-delete-release-decision>`):
+
+- Any custom black-box `*ClientFactory` (including a subclass of `*ClientFactory$Default`), even if the new customizer
+  keys are also configured. Lower hard deletes still fail before mutation with `UnsupportedOperationException`.
+- Passing a pre-built SDK client directly to a `V1JournalRowWriteDriver` or `V2JournalRowWriteDriver` constructor.
+- DAX configurations (`v1-dax` and `v2-dax`).
+- `journal-row-driver-wrapper-class-name`, which keeps the legacy delete flow with a startup warning.
+- Direct DI container instance injection (wrap shared state behind a Pekko `Extension` accessed from a customizer or
+  provider class if needed).
+- v2 `SdkPlugin` on the one-attempt path, and live AWS / live DAX / live mTLS / billing verification (verified on
+  DynamoDB Local with loopback HTTP forward and reply-drop proxies).
+
 ### AWS Client Config
 
 The configurations for AWS Clients is specified in the following sections(`j5ik2o.dynamodb-db-?????.dynamo-db-client`).
