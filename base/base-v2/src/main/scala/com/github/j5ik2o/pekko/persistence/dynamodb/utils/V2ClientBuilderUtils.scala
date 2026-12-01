@@ -16,6 +16,7 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.utils
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.v2.AwsCredentialsProviderProvider
+import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.v2.{ AsyncClientConfig, SyncClientConfig }
 import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
 import software.amazon.awssdk.auth.credentials.{ AwsBasicCredentials, StaticCredentialsProvider }
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration
@@ -30,6 +31,7 @@ import software.amazon.awssdk.services.dynamodb.{
 }
 
 import java.net.URI
+import java.util.function.Consumer
 
 object V2ClientBuilderUtils {
 
@@ -37,60 +39,80 @@ object V2ClientBuilderUtils {
       pluginContext: PluginContext
   ): DynamoDbClientBuilder = {
     import pluginContext._
-    val httpClient: SdkHttpClient = V2HttpClientBuilderUtils.setupSync(pluginConfig).build()
-    val clientOverrideConfiguration: ClientOverrideConfiguration =
-      V2ClientOverrideConfigurationBuilderUtils.setup(pluginContext).build()
+    val httpClient: SdkHttpClient = V2HttpClientBuilderUtils.resolveSyncHttpClientBuilder(pluginContext).build()
+    V2HttpClientBuilderUtils.buildUnwinding(httpClient) {
+      val clientOverrideConfiguration: ClientOverrideConfiguration =
+        V2ClientOverrideConfigurationBuilderUtils.setup(pluginContext).build()
 
-    val builder = DynamoDbClient.builder().httpClient(httpClient).overrideConfiguration(clientOverrideConfiguration)
+      val builder = DynamoDbClient.builder().httpClient(httpClient).overrideConfiguration(clientOverrideConfiguration)
 
-    (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
-      case (Some(a), Some(s)) =>
-        builder.credentialsProvider(
-          StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
-        )
-      case _ =>
-        val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
-        awsCredentialsProviderProvider.create.foreach { cp =>
-          builder.credentialsProvider(cp)
+      (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
+        case (Some(a), Some(s)) =>
+          builder.credentialsProvider(
+            StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
+          )
+        case _ =>
+          val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
+          awsCredentialsProviderProvider.create.foreach { cp =>
+            builder.credentialsProvider(cp)
+          }
+      }
+      pluginConfig.clientConfig.endpoint.foreach { ep =>
+        builder.endpointOverride(URI.create(ep))
+      }
+      pluginConfig.clientConfig.region.foreach { r =>
+        builder.region(Region.of(r))
+      }
+      SyncClientConfig
+        .clientBuilderCustomizerClassName(pluginConfig.clientConfig.v2ClientConfig.syncClientConfig.sourceConfig)
+        .foreach { className =>
+          pluginContext
+            .newDynamicAccessor[Consumer[DynamoDbClientBuilder]]()
+            .createThrow(className)
+            .accept(builder)
         }
+      builder
     }
-    pluginConfig.clientConfig.endpoint.foreach { ep =>
-      builder.endpointOverride(URI.create(ep))
-    }
-    pluginConfig.clientConfig.region.foreach { r =>
-      builder.region(Region.of(r))
-    }
-    builder
   }
 
   def setupAsync(pluginContext: PluginContext): DynamoDbAsyncClientBuilder = {
     import pluginContext._
-    val httpClient: SdkAsyncHttpClient = V2HttpClientBuilderUtils.setupAsync(pluginConfig).build()
-    val clientOverrideConfiguration: ClientOverrideConfiguration = V2ClientOverrideConfigurationBuilderUtils
-      .setup(pluginContext)
-      .build()
+    val httpClient: SdkAsyncHttpClient = V2HttpClientBuilderUtils.resolveAsyncHttpClientBuilder(pluginContext).build()
+    V2HttpClientBuilderUtils.buildUnwinding(httpClient) {
+      val clientOverrideConfiguration: ClientOverrideConfiguration = V2ClientOverrideConfigurationBuilderUtils
+        .setup(pluginContext)
+        .build()
 
-    val builder =
-      DynamoDbAsyncClient.builder().httpClient(httpClient).overrideConfiguration(clientOverrideConfiguration)
+      val builder =
+        DynamoDbAsyncClient.builder().httpClient(httpClient).overrideConfiguration(clientOverrideConfiguration)
 
-    (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
-      case (Some(a), Some(s)) =>
-        builder.credentialsProvider(
-          StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
-        )
-      case _ =>
-        val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
-        awsCredentialsProviderProvider.create.foreach { cp =>
-          builder.credentialsProvider(cp)
+      (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
+        case (Some(a), Some(s)) =>
+          builder.credentialsProvider(
+            StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
+          )
+        case _ =>
+          val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
+          awsCredentialsProviderProvider.create.foreach { cp =>
+            builder.credentialsProvider(cp)
+          }
+      }
+      pluginConfig.clientConfig.endpoint.foreach { ep =>
+        builder.endpointOverride(URI.create(ep))
+      }
+      pluginConfig.clientConfig.region.foreach { r =>
+        builder.region(Region.of(r))
+      }
+      AsyncClientConfig
+        .clientBuilderCustomizerClassName(pluginConfig.clientConfig.v2ClientConfig.asyncClientConfig.sourceConfig)
+        .foreach { className =>
+          pluginContext
+            .newDynamicAccessor[Consumer[DynamoDbAsyncClientBuilder]]()
+            .createThrow(className)
+            .accept(builder)
         }
+      builder
     }
-    pluginConfig.clientConfig.endpoint.foreach { ep =>
-      builder.endpointOverride(URI.create(ep))
-    }
-    pluginConfig.clientConfig.region.foreach { r =>
-      builder.region(Region.of(r))
-    }
-    builder
   }
 
 }

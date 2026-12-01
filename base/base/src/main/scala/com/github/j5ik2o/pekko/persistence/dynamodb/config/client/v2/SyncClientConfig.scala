@@ -30,6 +30,16 @@ object SyncClientConfig extends LoggingSupport {
   val maxIdleConnectionTimeoutKey = "max-idle-connection-timeout"
   val useTcpKeepAliveKey          = "use-tcp-keep-alive"
   val useConnectionReaperKey      = "use-connection-reaper"
+  private[dynamodb] val httpClientBuilderProviderClassNameKey =
+    "http-client-builder-provider-class-name"
+  private[dynamodb] val clientBuilderCustomizerClassNameKey =
+    "client-builder-customizer-class-name"
+
+  private[dynamodb] def httpClientBuilderProviderClassName(sourceConfig: Config): Option[String] =
+    sourceConfig.getAs[String](httpClientBuilderProviderClassNameKey)
+
+  private[dynamodb] def clientBuilderCustomizerClassName(sourceConfig: Config): Option[String] =
+    sourceConfig.getAs[String](clientBuilderCustomizerClassNameKey)
 
   def fromConfig(config: Config): SyncClientConfig = {
     logger.debug("config = {}", config)

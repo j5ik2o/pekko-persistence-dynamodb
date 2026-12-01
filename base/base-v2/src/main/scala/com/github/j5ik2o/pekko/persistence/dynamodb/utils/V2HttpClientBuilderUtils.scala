@@ -16,13 +16,18 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.utils
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.PluginConfig
-import software.amazon.awssdk.http.Protocol
+import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.v2.{ AsyncClientConfig, SyncClientConfig }
+import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
+import software.amazon.awssdk.http.{ Protocol, SdkHttpClient }
 import software.amazon.awssdk.http.apache.ApacheHttpClient
+import software.amazon.awssdk.http.async.SdkAsyncHttpClient
 import software.amazon.awssdk.http.nio.netty.{ Http2Configuration, NettyNioAsyncHttpClient, SdkEventLoopGroup }
 
 import java.net.InetAddress
 import java.time.{ Duration => JavaDuration }
+import java.util.function.{ Function => JFunction }
 import scala.concurrent.duration.Duration
+import scala.util.control.NonFatal
 
 object V2HttpClientBuilderUtils {
 
@@ -32,9 +37,9 @@ object V2HttpClientBuilderUtils {
 
     if (socketTimeout != Duration.Zero)
       result.socketTimeout(JavaDuration.ofMillis(socketTimeout.toMillis))
-    if (socketTimeout != Duration.Zero)
+    if (connectionTimeout != Duration.Zero)
       result.connectionTimeout(JavaDuration.ofMillis(connectionTimeout.toMillis))
-    if (socketTimeout != Duration.Zero)
+    if (connectionAcquisitionTimeout != Duration.Zero)
       result.connectionAcquisitionTimeout(JavaDuration.ofMillis(connectionAcquisitionTimeout.toMillis))
 
     result.maxConnections(maxConnections)
@@ -92,5 +97,72 @@ object V2HttpClientBuilderUtils {
     result
 
   }
+
+  /** Resolves the builder of the ordinary sync HTTP client: the configured builder, or the builder the configured
+    * provider returns. The provider sees the configured builder, so it can add TLS, proxy or DNS settings, or return a
+    * builder of another HTTP implementation. A provider that returns null is rejected before any HTTP client is built,
+    * so an unusable configuration acquires nothing.
+    */
+  private[dynamodb] def resolveSyncHttpClientBuilder(pluginContext: PluginContext): SdkHttpClient.Builder[_] = {
+    val clientConfig = pluginContext.pluginConfig.clientConfig.v2ClientConfig
+    val base         = setupSync(pluginContext.pluginConfig)
+    SyncClientConfig.httpClientBuilderProviderClassName(clientConfig.syncClientConfig.sourceConfig) match {
+      case None => base
+      case Some(className) =>
+        val provider = pluginContext
+          .newDynamicAccessor[JFunction[ApacheHttpClient.Builder, SdkHttpClient.Builder[_]]]()
+          .createThrow(className)
+        val resolved = provider.apply(base)
+        if (resolved == null)
+          throw new IllegalArgumentException(s"`$className` returned null instead of a sync HTTP client builder")
+        resolved
+    }
+  }
+
+  /** Resolves the builder of the ordinary async HTTP client in the same way as [[resolveSyncHttpClientBuilder]]. */
+  private[dynamodb] def resolveAsyncHttpClientBuilder(pluginContext: PluginContext): SdkAsyncHttpClient.Builder[_] = {
+    val clientConfig = pluginContext.pluginConfig.clientConfig.v2ClientConfig
+    val base         = setupAsync(pluginContext.pluginConfig)
+    AsyncClientConfig.httpClientBuilderProviderClassName(clientConfig.asyncClientConfig.sourceConfig) match {
+      case None => base
+      case Some(className) =>
+        val provider = pluginContext
+          .newDynamicAccessor[JFunction[NettyNioAsyncHttpClient.Builder, SdkAsyncHttpClient.Builder[_]]]()
+          .createThrow(className)
+        val resolved = provider.apply(base)
+        if (resolved == null)
+          throw new IllegalArgumentException(s"`$className` returned null instead of an async HTTP client builder")
+        resolved
+    }
+  }
+
+  /** Runs the construction of a client after its HTTP client was built. The rollback scope starts at the HTTP
+    * acquisition and covers every following step: extension callbacks such as a credentials provider or a builder
+    * customizer, the remaining configuration and the SDK build. When any of them fails, the HTTP client is closed
+    * before the failure propagates, so a partially acquired client leaves nothing behind.
+    */
+  private[dynamodb] def buildUnwinding[A](httpClient: SdkHttpClient)(build: => A): A =
+    try build
+    catch {
+      case failure: Throwable =>
+        try httpClient.close()
+        catch {
+          case NonFatal(closeFailure) =>
+            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
+        }
+        throw failure
+    }
+
+  private[dynamodb] def buildUnwinding[A](httpClient: SdkAsyncHttpClient)(build: => A): A =
+    try build
+    catch {
+      case failure: Throwable =>
+        try httpClient.close()
+        catch {
+          case NonFatal(closeFailure) =>
+            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
+        }
+        throw failure
+    }
 
 }
