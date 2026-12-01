@@ -56,6 +56,8 @@ final class DynamoDBJournalV2SyncRefreshSpec
 
   override protected def supportsRejectingNonSerializableObjects: CapabilityFlag = CapabilityFlag.on()
 
+  override protected def supportsReplayWindowSpanningDeletedPrefix: CapabilityFlag = CapabilityFlag.on()
+
   implicit val pc: PatienceConfig = PatienceConfig(30.seconds, 1.seconds)
 
   override lazy val dynamoDBPort: Int = DynamoDBJournalV2SyncRefreshSpec.dynamoDBPort
