@@ -147,30 +147,36 @@ PPD 2.0.0 の公開前受け入れ条件（[#1004 コメント](https://github.c
 
 ### 3.4 変更対象ファイル一覧（本番実装担当向け）
 
+本番実装担当（OpenCode `ollama/deepseek-v4.1-flash:1017-cloud`）の編集対象は以下の **11 ファイル（プロダクトコード・`reference.conf` のみ）** に限定する。`docs/src/sphinx/customize.md` および `docs/src/sphinx/release-notes.md` は OpenCode の対象から除外し、別担当（Antigravity）で更新する。
+
+**公開 API 制約（`ApiCompatibilitySpec` 対策）**: `schema-check` の `ApiCompatibilitySpec` は公開モジュールの public 宣言の削除だけでなく**新規追加も失敗**とする。そのため、以下で追加する新規設定キー定数、`ExecutionInterceptor` クラス名定数、および `sourceConfig` リーダ・ヘルパーメソッドは**すべて `private[dynamodb] val` / `private[dynamodb] def` に限定**し、public 宣言を一切増やさないこと。
+
 | モジュール | ファイルパス | 変更内容 |
 | :--- | :--- | :--- |
 | `base` | `base/base/src/main/resources/reference.conf` | `dynamo-db-client.v1` に 2 キー、`dynamo-db-client.v2.sync` に 2 キー、`dynamo-db-client.v2.async` に 2 キー（すべて既定値 `null`）を追加。 |
-| `base` | `base/base/src/main/scala/.../config/client/v1/DynamoDBClientV1Config.scala` | キー定数と `fromConfig` 内の `ClassCheckUtils.requireClassByName("java.util.function.Consumer", ..., classNameValidation)` 検証、`private[dynamodb] def` リーダ（`sourceConfig` 参照）を追加。case class フィールドは増やさない。 |
-| `base` | `base/base/src/main/scala/.../config/client/v2/DynamoDBClientV2Config.scala` | (1) 既存バグ修正: `executionInterceptorClassNames` の検証先を `software.amazon.awssdk.core.interceptor.ExecutionInterceptor` へ修正。(2) `sync`/`async` の各 2 キーを `ClassCheckUtils.requireClassByName`（`Function` / `Consumer`、`classNameValidation` 付き）で検証。case class フィールドは増やさない。 |
-| `base` | `base/base/src/main/scala/.../config/client/v2/SyncClientConfig.scala` | `private[dynamodb] def httpClientBuilderProviderClassName` / `clientBuilderCustomizerClassName`（`sourceConfig` から読取）を追加。case class フィールドは増やさない。 |
-| `base` | `base/base/src/main/scala/.../config/client/v2/AsyncClientConfig.scala` | `private[dynamodb] def httpClientBuilderProviderClassName` / `clientBuilderCustomizerClassName`（`sourceConfig` から読取）を追加。case class フィールドは増やさない。 |
+| `base` | `base/base/src/main/scala/.../config/client/v1/DynamoDBClientV1Config.scala` | 新規設定キー定数を **`private[dynamodb] val`** として追加し、`fromConfig` 内で `ClassCheckUtils.requireClassByName("java.util.function.Consumer", ..., classNameValidation)` により検証（型違いは `IllegalArgumentException`、未存在クラスは `ClassNotFoundException`）。`private[dynamodb] def` リーダ（`sourceConfig` 参照）を追加。case class フィールドと public 宣言は増やさない。 |
+| `base` | `base/base/src/main/scala/.../config/client/v2/DynamoDBClientV2Config.scala` | (1) 既存バグ修正: `executionInterceptorClassNames` の検証先を `software.amazon.awssdk.core.interceptor.ExecutionInterceptor` へ修正（定数化する場合は必ず **`private[dynamodb] val`** とする）。(2) `sync`/`async` の各 2 キー定数を **`private[dynamodb] val`** とし、`ClassCheckUtils.requireClassByName`（`Function` / `Consumer`、`classNameValidation` 付き）で検証（型違いは `IllegalArgumentException`、未存在クラスは `ClassNotFoundException`）。case class フィールドと public 宣言は増やさない。 |
+| `base` | `base/base/src/main/scala/.../config/client/v2/SyncClientConfig.scala` | 新規設定キー定数（**`private[dynamodb] val`**）と `private[dynamodb] def httpClientBuilderProviderClassName` / `clientBuilderCustomizerClassName`（`sourceConfig` から読取）を追加。case class フィールドと public 宣言は増やさない。 |
+| `base` | `base/base/src/main/scala/.../config/client/v2/AsyncClientConfig.scala` | 新規設定キー定数（**`private[dynamodb] val`**）と `private[dynamodb] def httpClientBuilderProviderClassName` / `clientBuilderCustomizerClassName`（`sourceConfig` から読取）を追加。case class フィールドと public 宣言は増やさない。 |
 | `base-v1` | `base/base-v1/src/main/scala/.../utils/V1ClientConfigurationUtils.scala` | 既存バグ修正: L52 を `result.setProxyProtocol(Protocol.valueOf(v))` へ修正。 |
-| `base-v1` | `base/base-v1/src/main/scala/.../utils/V1ClientBuilderUtils.scala` | `setupSync` / `setupAsync` 内で `sync-client-builder-customizer-class-name` / `async-client-builder-customizer-class-name` を適用。`ClientConfiguration` 構築を 1 回に整理。 |
+| `base-v1` | `base/base-v1/src/main/scala/.../utils/V1ClientBuilderUtils.scala` | `setupSync` / `setupAsync` 内で `sync-client-builder-customizer-class-name` / `async-client-builder-customizer-class-name` を適用。`ClientConfiguration` 構築を 1 回に整理（追加ヘルパーは `private[dynamodb]` または `private[utils]`）。 |
 | `base-v1` | `base/base-v1/src/main/scala/.../utils/V1ClientUtils.scala` | `createV1SyncClientOneAttempt` / `createV1AsyncClientOneAttempt` で customizer 適用後に `new ClientConfiguration(builder.getClientConfiguration)` へ `NO_RETRY_POLICY` / `maxErrorRetry(0)` / `useThrottleRetries(false)` / `RetryMode.LEGACY` を強制。 |
 | `base-v2` | `base/base-v2/src/main/scala/.../utils/V2HttpClientBuilderUtils.scala` | (1) 既存バグ修正: L35 を `if (connectionTimeout != Duration.Zero)`、L37 を `if (connectionAcquisitionTimeout != Duration.Zero)` へ修正。(2) `private[dynamodb] def resolveSyncHttpClientBuilder` / `resolveAsyncHttpClientBuilder` を追加（`null` 返却時は `IllegalArgumentException`）。 |
 | `base-v2` | `base/base-v2/src/main/scala/.../utils/V2ClientBuilderUtils.scala` | `setupSync` / `setupAsync` で `resolve{Sync,Async}HttpClientBuilder` と `client-builder-customizer` を適用（HTTP 構築後の例外時は `buildUnwinding` で解放）。 |
 | `base-v2` | `base/base-v2/src/main/scala/.../utils/V2ClientUtils.scala` | `createV2SyncClientOneAttempt` / `createV2AsyncClientOneAttempt` で `resolve{Sync,Async}HttpClientBuilder` → `buildUnwinding(httpClient)` → `client-builder-customizer` → `plugins().isEmpty` 検証 → `httpClient(httpClient)` 再固定 → `overrideConfiguration` `numRetries(0)` 強制を実行。 |
-| `docs` | `docs/src/sphinx/customize.md`, `docs/src/sphinx/release-notes.md` | 6 つのカスタマイズキー、移行手順、残存境界（ブラックボックス factory / DAX / 直接コンストラクタ）を記載（実装 PR またはフォローアップで更新）。 |
+
+**別担当（Antigravity）で更新するドキュメント（OpenCode の対象外）**:
+- `docs/src/sphinx/customize.md`, `docs/src/sphinx/release-notes.md` — 6 つのカスタマイズキー、移行手順、残存境界（ブラックボックス factory / DAX / 直接コンストラクタ）を記載。
 
 ※ `journal-v1` / `journal-v2` / `journal-base` のドライバ・ファクトリ判定（`f.getClass == classOf[...Default]`、`OneAttemptLowerDelete`、`HardDeleteExecution`）は **変更不要** である。
 
 ### 3.5 公開 API・MiMa 互換性への影響（1.x 互換 / 2.0 での位置づけ）
 
-- **1.5.0 に対する MiMa バイナリ互換性**:
-  - `DynamoDBClientV1Config`、`DynamoDBClientV2Config`、`SyncClientConfig`、`AsyncClientConfig` の case class パラメータを変更せず、`sourceConfig: Config` から読む `private[dynamodb] def` を追加する。
-  - `V1ClientBuilderUtils`、`V2HttpClientBuilderUtils`、`V2ClientBuilderUtils` の既存 public メソッドシグネチャは一切変更しない。
+- **1.5.0 に対する MiMa バイナリ互換性および `ApiCompatibilitySpec` 互換性**:
+  - `DynamoDBClientV1Config`、`DynamoDBClientV2Config`、`SyncClientConfig`、`AsyncClientConfig` の case class パラメータを変更せず、新規設定キー定数、`ExecutionInterceptor` クラス名定数、および `sourceConfig: Config` から読むリーダをすべて **`private[dynamodb] val` / `private[dynamodb] def`** に限定する。
+  - `V1ClientBuilderUtils`、`V2HttpClientBuilderUtils`、`V2ClientBuilderUtils` の既存 public メソッドシグネチャは一切変更せず、追加ヘルパーも `private[dynamodb]` 以下に限定する。
   - 新規公開トレイトを追加せず、JDK 標準関数型インターフェース（`java.util.function.Consumer` / `Function`）と既存 AWS SDK ビルダー型を用いる。
-  - したがって **13 の公開モジュールすべてで Scala 2.12 / 2.13 / 3.6 の MiMa が `mimaBinaryIssueFilters` 追加 0 で通過し、`schema-check/public-api-baseline.txt` の破壊変更も 0** となる。
+  - したがって **13 の公開モジュールすべてで Scala 2.12 / 2.13 / 3.6 の MiMa が `mimaBinaryIssueFilters` 追加 0 で通過し、`schema-check/public-api-baseline.txt` の変更も 0（追加 0・削除 0）で `ApiCompatibilitySpec` が通過する**。
 - **2.0.0 での位置づけ**:
   - 1.x のカスタム `*ClientFactory` 利用者が、独自認証・独自 HTTP/TLS/プロキシ・別 HTTP 実装・`ExecutorFactory` を保ったまま `$Default` ファクトリ + 公式カスタマイズフックへ移行できる正式経路となる。
   - Snapshot / State プラグインも共通の `PluginConfig.clientConfig` と `V1/V2ClientBuilderUtils` を共有しているため、同じ設定キーが全プラグインで一貫して動作する。
@@ -196,7 +202,7 @@ PPD 2.0.0 の公開前受け入れ条件（[#1004 コメント](https://github.c
 | v2 customizer が `builder.httpClient(other)` や `builder.httpClient(null).httpClientBuilder(other)` で所有権乗っ取りを試みる | post-customizer の `builder.httpClient(httpClient)` 再固定により、差し替えは無効化され、`httpClientBuilder` 併用は SDK が `IllegalStateException` で拒否し `buildUnwinding(httpClient)` で解放される。 |
 | `driver.dispose()` 時の片側 `close()` 例外 | `closePair` および `OneAttemptLowerDelete.closeAll` が残りの資源もすべて解放し、最初の例外に後続例外を suppressed として添付する（自己抑制なし）。 |
 | 未認定ブラックボックス `*ClientFactory` と新 customizer キーの併用 | `f.getClass == classOf[...Default]` が `false` のままのため、下位削除は従来どおり変更前に `UnsupportedOperationException` で拒否される。 |
-| 存在しないクラス名・型違いの customizer クラス名 | `DynamoDBClientV1Config.fromConfig` / `DynamoDBClientV2Config.fromConfig` の `ClassCheckUtils.requireClassByName` により設定読込時に即拒否（該当 `client-version` 選択時のみ検証）。 |
+| 存在しないクラス名・型違いの customizer クラス名 | `DynamoDBClientV1Config.fromConfig` / `DynamoDBClientV2Config.fromConfig` の `ClassCheckUtils.requireClassByName` により設定読込時に即拒否する（該当 `client-version` 選択時のみ検証）。型違い（`expectedClass.isAssignableFrom` 不一致）は `IllegalArgumentException`、未存在クラスは `ClassCheckUtils` が `ClassNotFoundException` をそのまま再送出する。 |
 | v2 async customizer が `eventLoopGroupBuilder(...)` ではなく共有の既構築 `eventLoopGroup(...)` を渡す | Netty の仕様どおり `httpClient.close()` は共有イベントループを停止せず呼び出し元の所有権を保つ（専用イベントループを自動解放したい場合は `eventLoopGroupBuilder(...)` を渡すことをドキュメントに明記する）。 |
 
 ### 3.8 なお実証不能・非互換が残る境界（オーナー明示受入の対象）
@@ -263,12 +269,14 @@ PPD 2.0.0 の公開前受け入れ条件（[#1004 コメント](https://github.c
 
 ## 5. 本番実装担当（OpenCode）への具体手順
 
-1. 本コミットのテストコード（`V1CustomClientBuilderSpec`, `V2CustomClientBuilderSpec`, `CounterSpec`, `LocalForwardHttpProxy`, `LowerDeleteReplyProxy`）は **変更・弱化せずそのまま固定** し、第 3.4 節の変更対象ファイルのみを実装する。
-2. 実装後に以下の全コマンドが **すべて GREEN（0 failures）** になることを確認する:
+1. 本コミットのテストコード（`V1CustomClientBuilderSpec`, `V2CustomClientBuilderSpec`, `CounterSpec`, `LocalForwardHttpProxy`, `LowerDeleteReplyProxy`）は **変更・弱化せずそのまま固定** し、第 3.4 節の本番実装対象 **11 ファイルのみ**を実装する（`docs/src/sphinx/customize.md` と `docs/src/sphinx/release-notes.md` は対象外とし、別担当の Antigravity で更新する）。
+2. `ApiCompatibilitySpec` を通すため、追加する新規設定キー定数、`ExecutionInterceptor` クラス名定数、および `sourceConfig` リーダ・ヘルパーメソッドは **すべて `private[dynamodb] val` / `private[dynamodb] def`**（またはより狭いスコープ）に限定し、public 宣言を 1 件も増やさない。
+3. クラス名検証は既存の `ClassCheckUtils.requireClassByName` をそのまま使い、型違いは `IllegalArgumentException`、未存在クラスは `ClassNotFoundException` が送出される挙動を保つ。
+4. 実装後に以下の全コマンドが **すべて GREEN（0 failures）** になることを確認する:
    - `sbt -batch "base-v1/testOnly *V1CustomClientBuilderSpec"`（5/5 GREEN）
    - `sbt -batch "base-v2/testOnly *V2CustomClientBuilderSpec"`（9/9 GREEN）
    - `sbt -batch 'example/testOnly *harddelete.CounterV*Spec -- -z "standard custom credentials" -z "builder customizer SPI" -z "2nd credentials acquisition" -z "black-box custom client factory"'`（16/16 GREEN）
-   - `sbt -batch "schema-check/test" lint mimaReportBinaryIssues`（MiMa 違反 0、`mimaBinaryIssueFilters` 追加 0）
+   - `sbt -batch "schema-check/test" lint mimaReportBinaryIssues`（`ApiCompatibilitySpec` 含む全通過、MiMa 違反 0、`mimaBinaryIssueFilters` 追加 0）
    - `sbt -batch "++2.12.21 mimaReportBinaryIssues" "++3.6.4 mimaReportBinaryIssues"`
    - `npm run check:aislop`
    - `bash specs/hard-delete-highest/ownership/run.sh`（既存所有権・dispose 競合プローブの退行確認）

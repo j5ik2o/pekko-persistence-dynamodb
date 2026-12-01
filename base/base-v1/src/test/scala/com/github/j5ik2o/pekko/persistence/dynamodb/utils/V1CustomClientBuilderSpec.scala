@@ -303,7 +303,7 @@ final class V1CustomClientBuilderSpec extends AnyFreeSpec with Matchers with Bef
             |""".stripMargin
         )
       }
-      an[IllegalArgumentException] should be thrownBy {
+      a[ClassNotFoundException] should be thrownBy {
         parseClientConfig(
           """
             |client-version = "v1"
