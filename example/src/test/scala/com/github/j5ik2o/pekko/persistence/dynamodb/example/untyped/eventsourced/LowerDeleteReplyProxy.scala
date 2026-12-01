@@ -15,7 +15,8 @@ import scala.jdk.CollectionConverters._
 private[eventsourced] final class LowerDeleteReplyProxy(
     localPort: Int,
     beforeQuery: () => Unit = () => (),
-    requestTimeout: Duration = Duration.ofSeconds(10)
+    requestTimeout: Duration = Duration.ofSeconds(10),
+    onRequest: (String, Map[String, String]) => Unit = (_, _) => ()
 ) extends AutoCloseable {
   private val server               = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
   private val local                = URI.create(s"http://127.0.0.1:$localPort/")
@@ -55,6 +56,11 @@ private[eventsourced] final class LowerDeleteReplyProxy(
         values.asScala.foreach(v => req.header(k, v))
     }
     val op = headers.getFirst("X-Amz-Target").split("\\.").last
+    val capturedHeaders = headers.asScala.collect {
+      case (k, values) if values != null && !values.isEmpty =>
+        k.toLowerCase(java.util.Locale.ROOT) -> values.get(0)
+    }.toMap
+    onRequest(op, capturedHeaders)
     if (op == "Query") beforeQuery()
     if (op == "PutItem") putPorts.add(exchange.getRemoteAddress.getPort)
     val key = if (op == "DeleteItem") {
