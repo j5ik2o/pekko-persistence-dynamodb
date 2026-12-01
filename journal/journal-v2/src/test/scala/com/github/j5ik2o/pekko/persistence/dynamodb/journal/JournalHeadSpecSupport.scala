@@ -23,7 +23,14 @@ import org.apache.pekko.serialization.SerializationExtension
 import org.apache.pekko.stream.{ Materializer, SystemMaterializer }
 import org.apache.pekko.stream.scaladsl.Sink
 import org.apache.pekko.testkit.TestProbe
-import com.amazonaws.services.dynamodbv2.model.{ AttributeValue, DeleteItemRequest, PutItemRequest, ScanRequest }
+import com.amazonaws.services.dynamodbv2.AmazonDynamoDB
+import com.amazonaws.services.dynamodbv2.model.{
+  AttributeValue,
+  DeleteItemRequest,
+  PutItemRequest,
+  ScanRequest,
+  UpdateItemRequest
+}
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.{ ClientType, ClientVersion }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{
   JournalColumnsDefConfig,
@@ -85,6 +92,54 @@ object JournalHeadSpecSupport {
 
   /** No serializer is bound to this class, and it is not `java.io.Serializable`, so Pekko cannot serialize it. */
   final class NotSerializableEvent
+
+  private[journal] def removeWriteTokens(
+      client: AmazonDynamoDB,
+      tableName: String,
+      persistenceId: String
+  ): Int = {
+    val scanRequest = new ScanRequest()
+      .withTableName(tableName)
+      .withConsistentRead(true)
+      .withFilterExpression("#persistenceId = :pid")
+      .withExpressionAttributeNames(Map("#persistenceId" -> "persistence-id").asJava)
+      .withExpressionAttributeValues(Map(":pid" -> new AttributeValue().withS(persistenceId)).asJava)
+    val items = client.scan(scanRequest).getItems.asScala.toSeq
+    items.foreach { item =>
+      val key = Map("pkey" -> item.get("pkey"), "skey" -> item.get("skey")).asJava
+      val update = new UpdateItemRequest()
+        .withTableName(tableName)
+        .withKey(key)
+        .withUpdateExpression("REMOVE #wt")
+        .withExpressionAttributeNames(Map("#wt" -> "write-token").asJava)
+      client.updateItem(update)
+    }
+    items.size
+  }
+
+  private[journal] def deleteRawJournalRows(
+      client: AmazonDynamoDB,
+      tableName: String,
+      persistenceId: String,
+      sequenceNrs: Set[Long]
+  ): Int = {
+    val scanRequest = new ScanRequest()
+      .withTableName(tableName)
+      .withConsistentRead(true)
+      .withFilterExpression("#persistenceId = :pid")
+      .withExpressionAttributeNames(Map("#persistenceId" -> "persistence-id").asJava)
+      .withExpressionAttributeValues(Map(":pid" -> new AttributeValue().withS(persistenceId)).asJava)
+    val items = client
+      .scan(scanRequest).getItems.asScala.toSeq
+      .filter(item => sequenceNrs.contains(item.get("sequence-nr").getN.toLong))
+    items.foreach { item =>
+      val request = new DeleteItemRequest()
+        .withTableName(tableName)
+        .withKey(Map("pkey" -> item.get("pkey"), "skey" -> item.get("skey")).asJava)
+      client.deleteItem(request)
+    }
+    items.size
+  }
 
   class TestPersistentActor(val persistenceId: String, failureProbe: ActorRef) extends PersistentActor {
 

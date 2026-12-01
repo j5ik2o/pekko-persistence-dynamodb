@@ -1033,6 +1033,11 @@ package softdelete {
         clientType = ClientType.Sync
       ) {
     override lazy val controller = CounterV2SyncSpec.controller
+
+    "typed EventSourcedBehavior recovers across windowed replay (soft delete)" in {
+      com.github.j5ik2o.pekko.persistence.dynamodb.example.typed.eventsourced.TypedWindowedReplaySupport
+        .verifyTypedWindowedReplay(dynamoDBPort, softDelete = true)
+    }
   }
 
 }
@@ -1091,6 +1096,11 @@ package harddelete {
         clientType = ClientType.Sync
       ) {
     override lazy val controller = CounterV2SyncSpec.controller
+
+    "typed EventSourcedBehavior recovers across windowed replay (hard delete)" in {
+      com.github.j5ik2o.pekko.persistence.dynamodb.example.typed.eventsourced.TypedWindowedReplaySupport
+        .verifyTypedWindowedReplay(dynamoDBPort, softDelete = false)
+    }
   }
 
 }
