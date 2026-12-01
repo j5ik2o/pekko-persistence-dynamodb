@@ -381,7 +381,14 @@ final class WriteJournalDaoImpl(
           Future.failed(new JournalWriteQueueFullException(queueBufferSize, t))
         case QueueOfferResult.Failure(t) =>
           Future.failed(new JournalWriteQueueClosedException(t))
-        case QueueOfferResult.Dropped     => Future.failed(new JournalWriteQueueFullException(queueBufferSize))
+        case QueueOfferResult.Dropped =>
+          // Only `dropnew` drops the offer, and only a configured size of 0 needs the 2.0.0 wording that says 2.0.0
+          // reads it as 1 (design of 2.0.0, section 4.4). Every other strategy keeps the base message.
+          val failure =
+            if (queueOverflowStrategy == QueueOverflowStrategy.DropNew && queueBufferSize == 0)
+              JournalWriteQueueFullException.forDropNewZeroBuffer()
+            else new JournalWriteQueueFullException(queueBufferSize)
+          Future.failed(failure)
         case QueueOfferResult.QueueClosed => Future.failed(new JournalWriteQueueClosedException)
       }
 

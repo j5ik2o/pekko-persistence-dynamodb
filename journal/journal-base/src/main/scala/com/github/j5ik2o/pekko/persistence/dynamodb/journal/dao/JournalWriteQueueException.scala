@@ -40,17 +40,32 @@ private[dynamodb] object JournalWriteQueueFullException {
 
   /** The 2.0.0 wording for `queue-buffer-size = 0`, which a `BoundedSourceQueue` cannot hold, so `dropnew` reads it as 1.
     */
-  private val DropNewZeroBuffer: String =
+  private[dynamodb] val DropNewZeroBuffer: String =
     "queue-buffer-size = 0, which pekko-persistence-dynamodb 2.0.0 reads as 1 with " +
     "queue-overflow-strategy = \"dropnew\""
 
-  /** The internal factory of the 2.0.0 message: the configured size is reported as it is, and a size of 0 explains that
-    * `dropnew` reads it as 1.
+  /** The note of the exception that this thread is building, set only by [[forDropNewZeroBuffer]].
+    *
+    * The constructor signature, the public surface and the binary compatibility of 1.5.0 are fixed, so the wording is
+    * chosen while `message` runs and the exception cannot take it afterwards. A thread-local keeps the note of one
+    * factory call out of an exception that another thread builds at the same time.
     */
+  private val noteForTheExceptionBeingBuilt: ThreadLocal[String] = new ThreadLocal[String]
+
   def message(bufferSize: Int): String = {
     val base =
       s"Failed to enqueue journal row batch write, the queue buffer was full ($bufferSize elements); $SettingsGuidance"
-    if (bufferSize == 0) s"$base; $DropNewZeroBuffer" else base
+    val note = noteForTheExceptionBeingBuilt.get()
+    if (bufferSize == 0 && note != null) s"$base; $note" else base
+  }
+
+  /** Builds the exception with the 2.0.0 wording of `dropnew` and `queue-buffer-size = 0`. Only that pair uses it: a
+    * size of 0 with `fail` or any other strategy keeps the base wording.
+    */
+  def forDropNewZeroBuffer(): JournalWriteQueueFullException = {
+    noteForTheExceptionBeingBuilt.set(DropNewZeroBuffer)
+    try new JournalWriteQueueFullException(0)
+    finally noteForTheExceptionBeingBuilt.remove()
   }
 }
 
