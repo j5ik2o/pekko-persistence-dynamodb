@@ -103,7 +103,7 @@ The script exits 0 when every step passes and 1 at the first failure. A pass cov
 
 ## Keep binary compatibility
 
-MiMa compares each of the 13 published modules with the release that `mimaPreviousVersion` in `build.sbt` names. The `mima` job of `.github/workflows/ci.yml` runs `mimaReportBinaryIssues` once for each of Scala 2.12, 2.13, and 3, and `PR CI Required` fails when one of the three fails. Run `sbt -batch mimaReportBinaryIssues` before you push a change to the main sources of a published module, and add `++2.12.21` or `++3.6.4` for the other versions. It starts no Docker container. A published module uses `publishedModuleSettings`, and a project that is not published uses `unpublishedModuleSettings`. A new published module has no artifact to compare with until `mimaPreviousVersion` names a release that contains it, so set `mimaPreviousArtifacts := Set.empty` and `mimaFailOnNoPrevious := false` in it until then.
+MiMa compares each of the 13 published modules with the release that `mimaPreviousVersion` in `build.sbt` names. The `mima` job of `.github/workflows/ci.yml` runs `mimaReportBinaryIssues` once for each of Scala 2.13 and 3, and `PR CI Required` fails when either fails. Run `sbt -batch mimaReportBinaryIssues` before you push a change to the main sources of a published module, and add `++3.6.4` for Scala 3. It starts no Docker container. A published module uses `publishedModuleSettings`, and a project that is not published uses `unpublishedModuleSettings`. A new published module has no artifact to compare with until `mimaPreviousVersion` names a release that contains it, so set `mimaPreviousArtifacts := Set.empty` and `mimaFailOnNoPrevious := false` in it until then.
 
 Accept an incompatibility only on purpose. Add a `ProblemFilters.exclude[...]` entry to `mimaBinaryIssueFilters` of the module in `build.sbt`, with `import com.typesafe.tools.mima.core._` at the top of the file. Write a comment directly above each entry that names the pull request, the member that it changes, and why users can accept the break, such as "only test code calls it" or "the class is internal". A filter without that comment does not pass review. Describe the same break in the release notes of the next version. When `mimaPreviousVersion` moves to a release that contains the change, remove the entry, because the new baseline no longer reports it.
 
@@ -124,17 +124,17 @@ Read `.github/workflows/ci.yml` for the current matrix. At the time of writing i
 
 | Axis | Values |
 |:--|:--|
-| Scala | `2.12.21`, `2.13.18` (default), `3.6.4` |
-| Java, lint job | `11` |
-| Java, test matrix | `11`, `17`, `19` |
+| Scala | `2.13.18` (default), `3.6.4` |
+| Java, lint and mima jobs | `17` |
+| Java, test matrix | `17`, `21`, `25` |
 | sbt | the version in `project/build.properties` |
-| CI test jobs | 9, one per Java and Scala pair, after the lint job |
+| CI test jobs | 6, one per Java and Scala pair, after the lint job |
 
-The CI job names carry the Java version and the Scala binary version, not the Scala patch version: `test (11, 2.13)`, `mima (3.6)`.
+The CI job names carry the Java version and the Scala binary version, not the Scala patch version: `test (17, 2.13)`, `mima (3.6)`.
 
-`ThisBuild / crossScalaVersions` in `build.sbt` lists the three Scala versions. `ThisBuild / scalaVersion` defaults to 2.13.18. Tests fork a JVM (`ThisBuild / Test / fork := true`) and run one at a time (`ThisBuild / Test / parallelExecution := false`).
+`ThisBuild / crossScalaVersions` in `build.sbt` lists the two Scala versions. `ThisBuild / scalaVersion` defaults to 2.13.18. Tests fork a JVM (`ThisBuild / Test / fork := true`) and run one at a time (`ThisBuild / Test / parallelExecution := false`).
 
-The README still claims Java 1.8+. CI tests Java 11, 17, and 19. Treat CI as the matrix that gates a merge.
+CI tests Java 17, 21, and 25. Treat CI as the matrix that gates a merge.
 
 ## Docker cost
 
@@ -166,7 +166,6 @@ Run these before you push. They are the checks of this change, in the order that
 
 ```bash
 sbt -batch "schema-check/test"
-sbt -batch "++2.12.21 schema-check/Test/compile"
 sbt -batch "++3.6.4 schema-check/Test/compile"
 sbt -batch lint
 sbt -batch checkModuleBoundaries
