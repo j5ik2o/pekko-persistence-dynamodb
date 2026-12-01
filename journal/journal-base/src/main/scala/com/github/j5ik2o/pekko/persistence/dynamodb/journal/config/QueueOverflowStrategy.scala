@@ -17,8 +17,6 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal.config
 
 import org.apache.pekko.stream.OverflowStrategy
 
-import scala.annotation.nowarn
-
 sealed abstract class QueueOverflowStrategy(val name: String) {
   private[dynamodb] def toPekko: Option[OverflowStrategy]
 }
@@ -37,11 +35,10 @@ object QueueOverflowStrategy {
     override private[dynamodb] def toPekko: Option[OverflowStrategy] = Some(OverflowStrategy.dropBuffer)
   }
 
+  // Pekko 2.0 has no strategy for `dropnew`: `toPekko` is None and the DAO reads this value as
+  // `Source.queue[A](n)`, which drops the new element when the buffer is full.
   case object DropNew extends QueueOverflowStrategy("dropnew") {
     override private[dynamodb] def toPekko: Option[OverflowStrategy] = None
-
-    @nowarn("cat=deprecation")
-    private[dynamodb] def pekkoDropNew: OverflowStrategy = OverflowStrategy.dropNew
   }
 
   case object Fail extends QueueOverflowStrategy("fail") {

@@ -356,6 +356,55 @@ final class ReplayRefreshRecoverySpec extends AnyFreeSpec with Matchers with Dyn
       }
     }
 
+    "with replay-batch-size = 3 and replay-batch-refresh-interval = 100ms (windowed replay x refresh 4 scenarios)" - {
+      val windowedSoft =
+        """j5ik2o.dynamo-db-journal.replay-batch-size = 3
+          |j5ik2o.dynamo-db-journal.soft-delete = true
+          |""".stripMargin
+      val windowedHard =
+        """j5ik2o.dynamo-db-journal.replay-batch-size = 3
+          |j5ik2o.dynamo-db-journal.soft-delete = false
+          |""".stripMargin
+
+      "recovers events 5..10 after soft-deleting the first 4 of 10 events" in {
+        val id = uniqueId("win-prefix-soft")
+        withSystem(config(settings = windowedSoft)) { system =>
+          write(system, id, persists(1 to 10) :+ DeleteTo(4L): _*)
+          recover(system, id) shouldBe Recovered(events(5L, 6L, 7L, 8L, 9L, 10L), 10L)
+        }
+      }
+
+      "recovers events 5..10 after hard-deleting the first 4 of 10 events" in {
+        val id = uniqueId("win-prefix-hard")
+        withSystem(config(settings = windowedHard)) { system =>
+          write(system, id, persists(1 to 10) :+ DeleteTo(4L): _*)
+          recover(system, id) shouldBe Recovered(events(5L, 6L, 7L, 8L, 9L, 10L), 10L)
+        }
+      }
+
+      "recovers all 10 events when nothing is deleted" in {
+        val id = uniqueId("win-all-live")
+        withSystem(config(settings = windowedSoft)) { system =>
+          write(system, id, persists(1 to 10): _*)
+          recover(system, id) shouldBe Recovered(events(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L), 10L)
+        }
+      }
+
+      "recovers empty with lastSequenceNr = 10 after deleting all 10 events (soft and hard)" in {
+        val softId = uniqueId("win-all-soft")
+        withSystem(config(settings = windowedSoft)) { system =>
+          write(system, softId, persists(1 to 10) :+ DeleteTo(10L): _*)
+          recover(system, softId) shouldBe Recovered(Vector.empty, 10L)
+        }
+
+        val hardId = uniqueId("win-all-hard")
+        withSystem(config(settings = windowedHard)) { system =>
+          write(system, hardId, persists(1 to 10) :+ DeleteTo(10L): _*)
+          recover(system, hardId) shouldBe Recovered(Vector.empty, 10L)
+        }
+      }
+    }
+
     "a table that holds rows of 1.3.0 under legacy keys" - {
       "G2 and G3 end in the same way as on the new keys" in {
         val all  = "legacy-all-" + uniqueId("x")

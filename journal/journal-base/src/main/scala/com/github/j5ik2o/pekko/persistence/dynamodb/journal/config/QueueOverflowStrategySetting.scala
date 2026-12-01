@@ -19,20 +19,16 @@ import java.util.Locale
 
 private[config] object QueueOverflowStrategySetting {
 
-  /** The notice that `JournalPluginConfig.fromConfig` logs for `dropnew` (design of 1.5.0, section 3.4). */
-  val DropNewNotice: String =
-    "queue-overflow-strategy = \"dropnew\" keeps the same meaning in pekko-persistence-dynamodb 2.0.0, so you do not need to change this setting. Pekko deprecates OverflowStrategy.dropNew, which 1.x uses for this value, and 2.0.0 uses Source.queue(n), which Pekko documents as having the same semantics."
-
   private val Values: Seq[String] = Seq("drophead", "droptail", "dropbuffer", "dropnew", "fail", "backpressure")
 
-  def parse(value: String): Either[String, (QueueOverflowStrategy, Option[String])] =
+  def parse(value: String): Either[String, QueueOverflowStrategy] =
     value.toLowerCase(Locale.ROOT) match {
-      case "drophead"     => Right((QueueOverflowStrategy.DropHead, None))
-      case "droptail"     => Right((QueueOverflowStrategy.DropTail, None))
-      case "dropbuffer"   => Right((QueueOverflowStrategy.DropBuffer, None))
-      case "dropnew"      => Right((QueueOverflowStrategy.DropNew, Some(DropNewNotice)))
-      case "fail"         => Right((QueueOverflowStrategy.Fail, None))
-      case "backpressure" => Right((QueueOverflowStrategy.Backpressure, None))
+      case "drophead"     => Right(QueueOverflowStrategy.DropHead)
+      case "droptail"     => Right(QueueOverflowStrategy.DropTail)
+      case "dropbuffer"   => Right(QueueOverflowStrategy.DropBuffer)
+      case "dropnew"      => Right(QueueOverflowStrategy.DropNew)
+      case "fail"         => Right(QueueOverflowStrategy.Fail)
+      case "backpressure" => Right(QueueOverflowStrategy.Backpressure)
       case _ =>
         Left(
           s"""queue-overflow-strategy is invalid: "$value" is not one of ${Values.mkString(", ")}"""

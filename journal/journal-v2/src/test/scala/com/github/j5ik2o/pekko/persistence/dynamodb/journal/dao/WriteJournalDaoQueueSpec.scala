@@ -18,8 +18,9 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao
 import org.apache.pekko.NotUsed
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.serialization.SerializationExtension
-import org.apache.pekko.stream.{ BufferOverflowException, StreamDetachedException }
+import org.apache.pekko.stream.{ BufferOverflowException, Materializer, StreamDetachedException }
 import org.apache.pekko.stream.scaladsl.{ Flow, Sink, Source }
+import org.apache.pekko.testkit.CallingThreadDispatcher
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{
   JournalPluginContext,
   JournalRow,
@@ -33,6 +34,7 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.freespec.AnyFreeSpec
 import org.scalatest.matchers.should.Matchers
 
+import java.util.concurrent.{ CountDownLatch, Executors, TimeUnit }
 import java.util.concurrent.atomic.AtomicInteger
 import scala.annotation.tailrec
 import scala.concurrent.duration._
@@ -139,7 +141,8 @@ final class WriteJournalDaoQueueSpec extends AnyFreeSpec with Matchers with Befo
       bufferSize: Int,
       overflowStrategy: Option[String],
       queueEnabled: Boolean = true,
-      softDeleted: Boolean = true
+      softDeleted: Boolean = true,
+      writeParallelism: Int = 1
   ): JournalPluginConfig = {
     val overflowSetting = overflowStrategy.map(strategy => s"""queue-overflow-strategy = "$strategy"""").getOrElse("")
     val config = ConfigFactory
@@ -155,7 +158,7 @@ final class WriteJournalDaoQueueSpec extends AnyFreeSpec with Matchers with Befo
            |  queue-buffer-size = $bufferSize
            |  $overflowSetting
            |  queue-parallelism = 1
-           |  write-parallelism = 1
+           |  write-parallelism = $writeParallelism
            |  v1-journal-row-write-driver-factory-class-name = "$testFactoryClassName"
            |  v1-dax-journal-row-write-driver-factory-class-name = "$testFactoryClassName"
            |  v2-journal-row-write-driver-factory-class-name = "$testFactoryClassName"
@@ -359,11 +362,10 @@ final class WriteJournalDaoQueueSpec extends AnyFreeSpec with Matchers with Befo
           full.getCause shouldBe null
           val message = full.getMessage
           message should include("queue-buffer-size")
-          // The message reports the configured 0, not the size that the queue uses. 1.5.0 writes "(0 elements)";
-          // section 4.4 of the 2.0.0 design writes "queue-buffer-size = 0" for stage 2.
-          withClue(s"the message reports the configured value 0: $message:") {
-            (message.contains("(0 elements)") || message.contains("queue-buffer-size = 0")) shouldBe true
-          }
+          // In 2.0.0, dropnew with queue-buffer-size = 0 reports the configured 0 and explains that 2.0.0 reads it as 1.
+          message should include(
+            """queue-buffer-size = 0, which pekko-persistence-dynamodb 2.0.0 reads as 1 with queue-overflow-strategy = "dropnew""""
+          )
         case other => fail(s"expected JournalWriteQueueFullException, but was $other")
       }
       ()
@@ -391,6 +393,131 @@ final class WriteJournalDaoQueueSpec extends AnyFreeSpec with Matchers with Befo
     } finally {
       driver.release()
       dao.dispose()
+    }
+  }
+
+  "fail with queue-buffer-size = 0 reports a full queue without the dropnew 2.0.0 wording" in {
+    val driver = new BlockingJournalRowWriteDriver(system)
+    val dao    = newDao(driver, bufferSize = 0, overflowStrategy = Some("fail"))
+    try {
+      val _ = dao.putMessages(Seq(row)).runWith(Sink.head)
+      Await.result(driver.started, 10.seconds)
+
+      val overflow = Vector.fill(10)(dao.putMessages(Seq(row)).runWith(Sink.head))
+      val failure  = awaitQueueFullFailure(overflow)
+
+      failure.bufferSize shouldBe 0
+      failure.getCause shouldBe a[BufferOverflowException]
+      val message = failure.getMessage
+      message should include("(0 elements)")
+      message should not include """queue-overflow-strategy = "dropnew""""
+      message should not include "reads as 1"
+    } finally {
+      driver.release()
+      dao.dispose()
+    }
+  }
+
+  for (n <- Seq(1, 8)) {
+    val writeParallelism = 16
+    val k                = n + writeParallelism + 10
+    val expectedAccepted = math.max(n, 1)
+    val expectedRejected = k - expectedAccepted
+
+    s"dropnew worst-case burst with single-thread materializer dispatcher blocked accepts exactly max($n, 1) of $k offers (write-parallelism = $writeParallelism)" in {
+      val singleThreadConfig = ConfigFactory
+        .parseString(
+          """
+            |single-thread-mat-dispatcher {
+            |  type = Dispatcher
+            |  executor = "thread-pool-executor"
+            |  thread-pool-executor {
+            |    fixed-pool-size = 1
+            |  }
+            |  throughput = 1
+            |}
+            |pekko.stream.materializer.dispatcher = "single-thread-mat-dispatcher"
+            |""".stripMargin
+        )
+        .withFallback(ConfigFactory.load())
+      val offeringConfig = ConfigFactory
+        .parseString(s"""pekko.stream.materializer.dispatcher = "${CallingThreadDispatcher.Id}"""")
+        .withFallback(ConfigFactory.load())
+
+      val localSystem              = ActorSystem(s"write-queue-burst-n$n", singleThreadConfig)
+      val offeringSystem           = ActorSystem(s"write-queue-burst-offer-n$n", offeringConfig)
+      val offeringMat              = Materializer(offeringSystem)
+      val pool                     = Executors.newFixedThreadPool(k)
+      val entered                  = new CountDownLatch(1)
+      val release                  = new CountDownLatch(1)
+      var dao: WriteJournalDaoImpl = null
+
+      try {
+        val cfg = pluginConfig(bufferSize = n, overflowStrategy = Some("dropnew"), writeParallelism = writeParallelism)
+        val pluginContext = JournalPluginContext(localSystem, cfg)
+        val driver        = new NoopJournalRowWriteDriver(localSystem)
+        val serializer = new ByteArrayJournalSerializer(
+          SerializationExtension(localSystem),
+          cfg.tagSeparator,
+          None,
+          None
+        )
+        dao = new WriteJournalDaoImpl(pluginContext, driver, serializer)(pluginContext.pluginExecutor, localSystem)
+
+        // Ensure the queue stream is materialized and idle before parking its single materializer thread.
+        Await.result(dao.putMessages(Seq(row)).runWith(Sink.head)(offeringMat), 10.seconds) shouldBe 1L
+
+        val matDispatcher = localSystem.dispatchers.lookup("single-thread-mat-dispatcher")
+        matDispatcher.execute { () =>
+          entered.countDown()
+          release.await()
+        }
+        assert(entered.await(10, TimeUnit.SECONDS), "single-thread materializer dispatcher did not enter latch")
+
+        val ready     = new CountDownLatch(k)
+        val start     = new CountDownLatch(1)
+        val offered   = Array.ofDim[Future[Long]](k)
+        val submitted = new CountDownLatch(k)
+
+        (0 until k).foreach { idx =>
+          pool.execute { () =>
+            ready.countDown()
+            start.await()
+            offered(idx) = dao.putMessages(Seq(row)).runWith(Sink.head)(offeringMat)
+            submitted.countDown()
+          }
+        }
+        assert(ready.await(10, TimeUnit.SECONDS), "burst worker threads did not become ready")
+        start.countDown()
+        assert(submitted.await(10, TimeUnit.SECONDS), "burst worker threads did not finish submitting")
+
+        val futures  = offered.toVector
+        val deadline = 5.seconds.fromNow
+        while (futures.count(_.isCompleted) < expectedRejected && deadline.hasTimeLeft()) Thread.sleep(10)
+        Thread.sleep(200)
+
+        val (completed, accepted) = futures.partition(_.isCompleted)
+        withClue(
+          s"while materializer thread is blocked (n=$n, k=$k): completed=${completed.size}, accepted=${accepted.size}:"
+        ) {
+          accepted should have size expectedAccepted.toLong
+          completed should have size expectedRejected.toLong
+        }
+        completed.foreach { f =>
+          f.value.get.failed.get shouldBe a[JournalWriteQueueFullException]
+        }
+
+        release.countDown()
+        val results = Await.result(Future.sequence(accepted), 10.seconds)
+        results shouldBe Vector.fill(expectedAccepted)(1L)
+      } finally {
+        release.countDown()
+        pool.shutdownNow()
+        if (dao != null) dao.dispose()
+        Await.result(offeringSystem.terminate(), 30.seconds)
+        Await.result(localSystem.terminate(), 30.seconds)
+        ()
+      }
     }
   }
 

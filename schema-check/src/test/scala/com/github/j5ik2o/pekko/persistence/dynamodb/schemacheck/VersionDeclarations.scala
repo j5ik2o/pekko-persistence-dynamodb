@@ -17,9 +17,21 @@ object VersionDeclarations {
   private val Scala3Token: Regex       = """(?<![0-9.])3(?:\.\d+|\.x)(?:\.\d+|\.x)?(?![0-9])""".r
   private val LegacyJdkInAgents: Regex = """(?:Java\s+1\.8\+|\b(?:11|19)\b)""".r
   private val CrossScalaBlock: Regex   = """(?s)crossScalaVersions\s*:=\s*Seq\(([^)]*)\)""".r
+  private val PekkoVersionDecl: Regex  = """val\s+pekkoVersion\s*=\s*"([^"]+)"""".r
+  private val Slf4jVersionDecl: Regex  = """val\s+slf4jVersion\s*=\s*"([^"]+)"""".r
+  private val SemVer20: Regex          = """^2\.0\.(\d+)$""".r
   private val LegacySourceDirs: Seq[String] = Seq(
     "base/base/src/main/scala-2.11",
     "base/base/src/main/scala-2.12"
+  )
+  private val JournalTckFiles: Seq[String] = Seq(
+    "journal/journal-v1/src/test/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournalV1SyncSpec.scala",
+    "journal/journal-v1/src/test/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournalV1AsyncSpec.scala",
+    "journal/journal-v1/src/test/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournalV1HardDeleteTck.scala",
+    "journal/journal-v2/src/test/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournalV2SyncSpec.scala",
+    "journal/journal-v2/src/test/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournalV2AsyncSpec.scala",
+    "journal/journal-v2/src/test/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournalV2HardDeleteTck.scala",
+    "journal/journal-v2/src/test/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournalV2SyncRefreshSpec.scala"
   )
 
   private val DocumentedJavaClaims: Seq[String] = Seq("README.md", "docs/src/sphinx/overview.md")
@@ -164,6 +176,78 @@ object VersionDeclarations {
           )
         }
       }
+    }
+
+    problems.result()
+  }
+
+  def checkPekko2Dependencies(repo: Repo): Seq[VersionProblem] = {
+    val dependencies = repo.read(repo.root.resolve("project/Dependencies.scala"))
+    val strategyFile = repo.read(
+      repo.root.resolve(
+        "journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/config/QueueOverflowStrategy.scala"
+      )
+    )
+    val settingFile = repo.read(
+      repo.root.resolve(
+        "journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/config/QueueOverflowStrategySetting.scala"
+      )
+    )
+    val problems = Vector.newBuilder[VersionProblem]
+
+    val pekkoVersion = PekkoVersionDecl.findFirstMatchIn(dependencies).map(_.group(1))
+    val pekkoIs20 = pekkoVersion match {
+      case Some(SemVer20(_)) => true
+      case other =>
+        problems += VersionProblem(
+          "dependencies-pekko-version",
+          s"project/Dependencies.scala pekkoVersion must be 2.0.x (e.g. 2.0.0) for PPD 2.0.0, found ${other.getOrElse("<missing>")}"
+        )
+        false
+    }
+
+    Slf4jVersionDecl.findFirstMatchIn(dependencies).map(_.group(1)) match {
+      case Some(SemVer20(patch)) if patch.toInt >= 20 => ()
+      case other =>
+        problems += VersionProblem(
+          "dependencies-slf4j-version",
+          s"project/Dependencies.scala slf4jVersion must be 2.0.20 or newer 2.0.x for Pekko 2.0.0, found ${other.getOrElse("<missing>")}"
+        )
+    }
+
+    if (strategyFile.contains("OverflowStrategy.dropNew") || strategyFile.contains("pekkoDropNew")) {
+      problems += VersionProblem(
+        "queue-overflow-strategy-legacy-dropnew",
+        "QueueOverflowStrategy.scala still references OverflowStrategy.dropNew or pekkoDropNew removed in Pekko 2.0.0"
+      )
+    }
+
+    if (settingFile.contains("DropNewNotice")) {
+      problems += VersionProblem(
+        "queue-overflow-strategy-setting-dropnew-notice",
+        "QueueOverflowStrategySetting.scala still defines 1.5.0 DropNewNotice removed in PPD 2.0.0"
+      )
+    }
+
+    JournalTckFiles.foreach { path =>
+      val resolved = repo.root.resolve(path)
+      if (!Files.isRegularFile(resolved)) {
+        problems += VersionProblem(s"journal-tck-missing:$path", s"Expected Journal TCK suite $path is missing")
+      } else {
+        val text = repo.read(resolved)
+        if (!text.contains("extends JournalSpec(")) {
+          problems += VersionProblem(
+            s"journal-tck-not-extending-journalspec:$path",
+            s"$path must extend org.apache.pekko.persistence.journal.JournalSpec so Pekko 2.0 mandatory TCK cases run automatically"
+          )
+        }
+      }
+    }
+    if (!pekkoIs20) {
+      problems += VersionProblem(
+        "journal-tck-pekko2-mandatory-inactive",
+        "Pekko 2.0.0 mandatory JournalSpec TCK tests (4 cases) are not active while pekkoVersion is on 1.x"
+      )
     }
 
     problems.result()

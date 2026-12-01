@@ -38,6 +38,17 @@ final class VersionAlignmentSpec extends AnyFreeSpec with Matchers {
     }
   }
 
+  "the build uses Pekko 2.0.x, SLF4J 2.0.20+, drops legacy dropNew/DropNewNotice, and enables Pekko 2.0 mandatory Journal TCK suites" in {
+    val repo     = Repo.locate()
+    val problems = VersionDeclarations.checkPekko2Dependencies(repo)
+
+    problems.foreach(problem => info(s"pekko 2.0 contract problem: ${problem.id}\n  ${problem.detail}"))
+
+    withClue(s"${problems.size} Pekko 2.0 contract problem(s):\n") {
+      problems shouldBe empty
+    }
+  }
+
   "scalaProblemsFor checks Scala 2.13 and Scala 3 independently at version boundaries" in {
     VersionDeclarations.scalaProblemsFor(
       "README.md",
