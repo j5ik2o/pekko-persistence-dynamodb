@@ -22,9 +22,9 @@ Since version 1.7.x, the query plugin was discontinued. You can't get throughput
 
 Java 17, 21, or 25. Scala 2.13.x or 3.x.x.
 
-### Akka Support
+### Pekko Support
 
-[Akka](https://akka.io/) 2.6+
+[Apache Pekko](https://pekko.apache.org/) 2.0.x
 
 The following modules are required to use the plugins.
 
