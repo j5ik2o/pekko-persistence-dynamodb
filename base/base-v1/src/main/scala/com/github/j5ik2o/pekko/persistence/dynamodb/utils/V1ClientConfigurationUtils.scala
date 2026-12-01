@@ -49,7 +49,7 @@ object V1ClientConfigurationUtils {
     localAddress.foreach { v =>
       result.setLocalAddress(InetAddress.getByName(v))
     }
-    proxyProtocol.foreach { v => result.setProtocol(Protocol.valueOf(v)) }
+    proxyProtocol.foreach { v => result.setProxyProtocol(Protocol.valueOf(v)) }
     proxyHost.foreach { v => result.setProxyHost(v) }
     proxyPort.foreach { v => result.setProxyPort(v) }
     disableSocketProxy.foreach { v => result.setDisableSocketProxy(v) }

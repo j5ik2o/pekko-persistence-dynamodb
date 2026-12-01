@@ -16,7 +16,7 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.utils
 
 import com.amazonaws.ClientConfiguration
-import com.amazonaws.retry.PredefinedRetryPolicies
+import com.amazonaws.retry.{ PredefinedRetryPolicies, RetryMode }
 import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.ClientType
 import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
@@ -31,20 +31,26 @@ object V1ClientUtils extends LoggingSupport {
     V1ClientBuilderUtils.setupAsync(pluginContext).build()
   }
 
-  /** The client configuration of a dedicated one-attempt client: the configured configuration with every automatic
-    * resend disabled, so that a committed request whose response is lost surfaces as a failure instead of being sent
-    * again. Endpoint, region, credentials and HTTP settings are inherited unchanged.
+  /** The client configuration of a dedicated one-attempt client: a defensive copy of the configuration the ordinary
+    * builder is using, with every automatic resend disabled, so that a committed request whose response is lost
+    * surfaces as a failure instead of being sent again. Endpoint, region, credentials, custom HTTP/TLS settings and the
+    * executor factory stay exactly as the ordinary builder has them.
     */
-  private def oneAttemptClientConfiguration(pluginContext: PluginContext): ClientConfiguration = {
-    val result = V1ClientConfigurationUtils.setup(pluginContext)
+  private def oneAttemptClientConfiguration(
+      pluginContext: PluginContext,
+      base: ClientConfiguration
+  ): ClientConfiguration = {
+    val result = if (base == null) V1ClientConfigurationUtils.setup(pluginContext) else new ClientConfiguration(base)
     result.setRetryPolicy(PredefinedRetryPolicies.NO_RETRY_POLICY)
     result.setMaxErrorRetry(0)
     result.setUseThrottleRetries(false)
+    result.setRetryMode(RetryMode.LEGACY)
     result
   }
 
   /** A dedicated client for the lower deletes of a journal hard delete, owned by the standard binding. It is built from
-    * the same configuration as the ordinary client, with automatic resends disabled.
+    * the same configuration and builder customizer as the ordinary client, with automatic resends disabled. The
+    * customizer runs first and the enforcement runs after it, so a customizer cannot re-enable retries.
     */
   private[dynamodb] def createV1SyncClientOneAttempt(
       pluginContext: PluginContext,
@@ -54,16 +60,16 @@ object V1ClientUtils extends LoggingSupport {
       logger.warn(
         s"Please set a dispatcher name defined by you to `${configRootPath}.dynamo-db-client.v1.dispatcher-name` if you are using the AWS-SDK API for blocking I/O"
       )
-    V1ClientBuilderUtils
-      .setupSync(pluginContext)
-      .withClientConfiguration(oneAttemptClientConfiguration(pluginContext))
+    val builder = V1ClientBuilderUtils.setupSync(pluginContext)
+    builder
+      .withClientConfiguration(oneAttemptClientConfiguration(pluginContext, builder.getClientConfiguration))
       .build()
   }
 
   private[dynamodb] def createV1AsyncClientOneAttempt(pluginContext: PluginContext): AmazonDynamoDBAsync = {
-    V1ClientBuilderUtils
-      .setupAsync(pluginContext)
-      .withClientConfiguration(oneAttemptClientConfiguration(pluginContext))
+    val builder = V1ClientBuilderUtils.setupAsync(pluginContext)
+    builder
+      .withClientConfiguration(oneAttemptClientConfiguration(pluginContext, builder.getClientConfiguration))
       .build()
   }
 

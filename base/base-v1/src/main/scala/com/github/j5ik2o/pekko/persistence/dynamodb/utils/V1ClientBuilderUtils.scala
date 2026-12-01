@@ -19,7 +19,10 @@ import com.amazonaws.auth.{ AWSStaticCredentialsProvider, BasicAWSCredentials }
 import com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration
 import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDBAsyncClientBuilder, AmazonDynamoDBClientBuilder }
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.v1._
+import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.v1.DynamoDBClientV1Config
 import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
+
+import java.util.function.Consumer
 
 object V1ClientBuilderUtils {
 
@@ -63,6 +66,14 @@ object V1ClientBuilderUtils {
         builder.setRegion(r)
       case _ =>
     }
+    DynamoDBClientV1Config
+      .syncClientBuilderCustomizerClassName(pluginConfig.clientConfig.v1ClientConfig.sourceConfig)
+      .foreach { className =>
+        pluginContext
+          .newDynamicAccessor[Consumer[AmazonDynamoDBClientBuilder]]()
+          .createThrow(className)
+          .accept(builder)
+      }
     builder
   }
 
@@ -110,6 +121,14 @@ object V1ClientBuilderUtils {
         builder.setRegion(r)
       case _ =>
     }
+    DynamoDBClientV1Config
+      .asyncClientBuilderCustomizerClassName(pluginConfig.clientConfig.v1ClientConfig.sourceConfig)
+      .foreach { className =>
+        pluginContext
+          .newDynamicAccessor[Consumer[AmazonDynamoDBAsyncClientBuilder]]()
+          .createThrow(className)
+          .accept(builder)
+      }
     builder
   }
 

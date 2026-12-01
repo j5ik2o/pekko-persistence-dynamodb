@@ -17,6 +17,7 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.utils
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.v2.AwsCredentialsProviderProvider
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.ClientType
+import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.v2.{ AsyncClientConfig, SyncClientConfig }
 import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ ClientVariant, DdbClientAdapter }
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v2.V2ClientAdapter
@@ -24,17 +25,19 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v2.V2ClientAdapter
 import scala.concurrent.ExecutionContext
 import scala.util.control.NonFatal
 import software.amazon.awssdk.auth.credentials.{ AwsBasicCredentials, StaticCredentialsProvider }
-import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration
 import software.amazon.awssdk.core.retry.RetryPolicy
 import software.amazon.awssdk.http.SdkHttpClient
 import software.amazon.awssdk.http.async.SdkAsyncHttpClient
 import software.amazon.awssdk.regions.Region
 import software.amazon.awssdk.services.dynamodb.{
   DynamoDbAsyncClient => JavaDynamoDbAsyncClient,
-  DynamoDbClient => JavaDynamoDbSyncClient
+  DynamoDbAsyncClientBuilder,
+  DynamoDbClient => JavaDynamoDbSyncClient,
+  DynamoDbClientBuilder
 }
 
 import java.net.URI
+import java.util.function.Consumer
 
 object V2ClientUtils extends LoggingSupport {
 
@@ -46,35 +49,22 @@ object V2ClientUtils extends LoggingSupport {
       logger.warn(
         s"Please set a dispatcher name defined by you to `${configRootPath}.dynamo-db-client.v2.dispatcher-name` if you are using the AWS-SDK API for blocking I/O"
       )
-    val javaSyncClientV2 = V2ClientBuilderUtils
-      .setupSync(pluginContext)
-      .build()
+    val javaSyncClientV2 = V2ClientBuilderUtils.buildSync(pluginContext)
     javaSyncClientV2
   }
 
   def createV2AsyncClient(
       pluginContext: PluginContext
   ): JavaDynamoDbAsyncClient = {
-    val javaAsyncClientV2 = V2ClientBuilderUtils
-      .setupAsync(pluginContext)
-      .build()
+    val javaAsyncClientV2 = V2ClientBuilderUtils.buildAsync(pluginContext)
     javaAsyncClientV2
   }
 
-  /** The override configuration of a dedicated one-attempt client: the configured configuration with the retry policy
-    * replaced by one that never retries, so that a committed request whose response is lost surfaces as a failure
-    * instead of being sent again.
-    */
-  private def oneAttemptOverrideConfiguration(pluginContext: PluginContext): ClientOverrideConfiguration =
-    V2ClientOverrideConfigurationBuilderUtils
-      .setup(pluginContext)
-      .retryPolicy(RetryPolicy.builder().numRetries(0).build())
-      .build()
-
   /** A dedicated client for the lower deletes of a journal hard delete, owned by the standard binding. It is built from
-    * the same configuration as the ordinary client (endpoint, region, credentials and HTTP settings), with automatic
-    * resends disabled. The HTTP client it was built with is returned with it: the SDK does not close a supplied HTTP
-    * client, so the owner closes both.
+    * the same configured HTTP builder and builder customizer as the ordinary client, with automatic resends disabled.
+    * The customizer runs first and the enforcement runs after it, so a customizer can neither re-enable retries nor
+    * take over the ownership of the dedicated HTTP client. The HTTP client it was built with is returned with it: the
+    * SDK does not close a supplied HTTP client, so the owner closes both.
     */
   private[dynamodb] def createV2SyncClientOneAttempt(
       pluginContext: PluginContext,
@@ -85,10 +75,11 @@ object V2ClientUtils extends LoggingSupport {
         s"Please set a dispatcher name defined by you to `${configRootPath}.dynamo-db-client.v2.dispatcher-name` if you are using the AWS-SDK API for blocking I/O"
       )
     import pluginContext._
-    val httpClient: SdkHttpClient = V2HttpClientBuilderUtils.setupSync(pluginConfig).build()
-    buildUnwinding(httpClient) {
+    val httpClient: SdkHttpClient = V2HttpClientBuilderUtils.resolveSyncHttpClientBuilder(pluginContext).build()
+    V2HttpClientBuilderUtils.buildUnwinding(httpClient) {
       val builder = JavaDynamoDbSyncClient
-        .builder().httpClient(httpClient).overrideConfiguration(oneAttemptOverrideConfiguration(pluginContext))
+        .builder().httpClient(httpClient)
+        .overrideConfiguration(V2ClientOverrideConfigurationBuilderUtils.setup(pluginContext).build())
       (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
         case (Some(a), Some(s)) =>
           builder.credentialsProvider(
@@ -106,40 +97,28 @@ object V2ClientUtils extends LoggingSupport {
       pluginConfig.clientConfig.region.foreach { r =>
         builder.region(Region.of(r))
       }
+      SyncClientConfig
+        .clientBuilderCustomizerClassName(pluginConfig.clientConfig.v2ClientConfig.syncClientConfig.sourceConfig)
+        .foreach { className =>
+          pluginContext
+            .newDynamicAccessor[Consumer[DynamoDbClientBuilder]]()
+            .createThrow(className)
+            .accept(builder)
+        }
+      if (!builder.plugins().isEmpty)
+        throw new IllegalArgumentException(
+          "A dedicated one-attempt client accepts no SdkPlugin, because a plugin can re-enable retries."
+        )
+      builder.httpClient(httpClient)
+      val enforcedOverride = Option(builder.overrideConfiguration())
+        .map(_.toBuilder)
+        .getOrElse(V2ClientOverrideConfigurationBuilderUtils.setup(pluginContext))
+        .retryPolicy(RetryPolicy.builder().numRetries(0).build())
+        .build()
+      builder.overrideConfiguration(enforcedOverride)
       (builder.build(), httpClient)
     }
   }
-
-  /** Runs the construction of a dedicated client after its HTTP client was built. The rollback scope starts at the HTTP
-    * acquisition and covers every following step: extension callbacks such as the credentials provider, the remaining
-    * configuration and the SDK build. When any of them fails, the HTTP client is closed before the failure propagates,
-    * so a partially acquired dedicated path leaves nothing behind, while the ordinary client of the live driver and
-    * borrowed resources stay untouched. With the event loop group handed to the HTTP client as a builder, closing the
-    * HTTP client also stops the group it built.
-    */
-  private def buildUnwinding[A](httpClient: SdkHttpClient)(build: => A): A =
-    try build
-    catch {
-      case failure: Throwable =>
-        try httpClient.close()
-        catch {
-          case NonFatal(closeFailure) =>
-            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
-        }
-        throw failure
-    }
-
-  private def buildUnwinding[A](httpClient: SdkAsyncHttpClient)(build: => A): A =
-    try build
-    catch {
-      case failure: Throwable =>
-        try httpClient.close()
-        catch {
-          case NonFatal(closeFailure) =>
-            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
-        }
-        throw failure
-    }
 
   /** Closes the two resources of a dedicated client in order. Both closes are attempted; the first failure is thrown
     * and a distinct later failure is attached to it as suppressed, instead of replacing it, and the very instance of
@@ -162,10 +141,11 @@ object V2ClientUtils extends LoggingSupport {
       pluginContext: PluginContext
   ): (JavaDynamoDbAsyncClient, SdkAsyncHttpClient) = {
     import pluginContext._
-    val httpClient: SdkAsyncHttpClient = V2HttpClientBuilderUtils.setupAsync(pluginConfig).build()
-    buildUnwinding(httpClient) {
+    val httpClient: SdkAsyncHttpClient = V2HttpClientBuilderUtils.resolveAsyncHttpClientBuilder(pluginContext).build()
+    V2HttpClientBuilderUtils.buildUnwinding(httpClient) {
       val builder = JavaDynamoDbAsyncClient
-        .builder().httpClient(httpClient).overrideConfiguration(oneAttemptOverrideConfiguration(pluginContext))
+        .builder().httpClient(httpClient)
+        .overrideConfiguration(V2ClientOverrideConfigurationBuilderUtils.setup(pluginContext).build())
       (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
         case (Some(a), Some(s)) =>
           builder.credentialsProvider(
@@ -183,6 +163,25 @@ object V2ClientUtils extends LoggingSupport {
       pluginConfig.clientConfig.region.foreach { r =>
         builder.region(Region.of(r))
       }
+      AsyncClientConfig
+        .clientBuilderCustomizerClassName(pluginConfig.clientConfig.v2ClientConfig.asyncClientConfig.sourceConfig)
+        .foreach { className =>
+          pluginContext
+            .newDynamicAccessor[Consumer[DynamoDbAsyncClientBuilder]]()
+            .createThrow(className)
+            .accept(builder)
+        }
+      if (!builder.plugins().isEmpty)
+        throw new IllegalArgumentException(
+          "A dedicated one-attempt client accepts no SdkPlugin, because a plugin can re-enable retries."
+        )
+      builder.httpClient(httpClient)
+      val enforcedOverride = Option(builder.overrideConfiguration())
+        .map(_.toBuilder)
+        .getOrElse(V2ClientOverrideConfigurationBuilderUtils.setup(pluginContext))
+        .retryPolicy(RetryPolicy.builder().numRetries(0).build())
+        .build()
+      builder.overrideConfiguration(enforcedOverride)
       (builder.build(), httpClient)
     }
   }
