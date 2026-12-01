@@ -34,7 +34,8 @@ module windowedReplay {
   // ---- scope (design 5.5 (d))
   pure val N = 5        // numbers 1..N exist in the model; T <= N, so F has rows after T to find
   pure val BATCH = 2    // replay-batch-size, the most rows of one index query
-  pure val CAP = 3      // the most delayed reads of one call
+  pure val CAP = 3      // recovery-event-timeout: the most consecutive waits without index progress in one call
+  pure val UNKNOWN_CAP = 4 * BATCH  // 4 x replay-batch-size: the most re-reads of Unknown rows in one call
 
   type St = Live | Soft | Absent
   type Ver = Old | B | E | F | G | Gall | DeliverDeleted | WaitForever | SkipEnd
@@ -43,8 +44,10 @@ module windowedReplay {
     | GallOff1 | GallNoEnd | GallIndex | GallCapPlus | GallLastOnly  // mutants of review 2 (4.1.1)
     | PerNumUnknownAsAbsent  // mutant (review 3, L1): each unknown number taken as "no live row"
     | NoCapAsAbsent          // mutant (review 3, H1): a driver without the strong reads answers "no live row"
-    | GallMem                // review 5, L10: Gall with rule 5 (remember the live numbers, re-read the top one per wait)
+    | GallMem                // review 5, L10 + stage 5a: Gall with rule 5 (remember all live numbers, drain vanished remembered rows before waiting, split stall/unknown caps)
     | GallMemNoReread        // mutant (review 5, L10): GallMem that waits on a remembered live number without a read
+    | GallMemWaitOnRemaining // mutant (stage 5a): GallMem that waits on remaining remembered live numbers without re-reading them when kpTop vanishes
+    | GallMemNoUnknownCap    // mutant (stage 5a): GallMem that ignores the 4 * BATCH unknown re-read cap
     | GallStopOnDeleted      // mutant (review of PR #1069): ends a short read that returned a deleted row, without the
                              // strong reads, so it can miss a lagging live number above every deleted one
   type Phase = Reading | Waiting | Succeeded | Failed | Refused  // Refused: the journal does not start (review 3, H1)
@@ -60,22 +63,30 @@ module windowedReplay {
   var callCount: int  // events the current call handed on (.take(max) of DynamoDBJournal.scala:271)
   var from: int
   var delivered: List[int]
-  var delayed: int
+  var delayed: int        // total delayed reads in the current call
+  var stallWaits: int     // consecutive delayed reads since the last index progress (recovery-event-timeout)
+  var unknownSet: Set[int] // numbers whose last strong read returned Unknown
+  var unknownRereads: int  // cumulative re-reads of Unknown rows in the current call (4 * BATCH cap)
+  var failReason: str      // "none" | "timeout" | "unknownCap"
   var lastWasDelayed: bool
   var phase: Phase
   var fired: str
   var lastUnknown: bool   // the strong reads of the last short read could not all be answered
   var flaky: bool         // in this run, the strong reads can fail (chosen at init, so that half the runs have none)
   var capable: bool       // the driver has the strong reads (StrongRowReads); a wrapper of a user may not
-  var kp: Set[int]        // rule 5: the live numbers the current call has found by strong reads
+  var kp: Set[int]        // rule 5: all live numbers the current call has found by strong reads
   var vanished: bool      // a delete of the previous generation removed rows during the replay (at most once)
+  var drainedRemembered: bool // true when kpTop vanished with other remembered live rows still in kpIn
 
   pure val nums = 1.to(N)
   pure def readsDeleted(v: Ver): bool = v != Old and v != B
   pure def strongReads(v: Ver): bool =
     v == Gall or v == UnknownAsAbsent or v == CountDeletedInCallback or v == GallOff1 or v == GallNoEnd
       or v == GallIndex or v == GallCapPlus or v == GallLastOnly or v == PerNumUnknownAsAbsent or v == NoCapAsAbsent
-      or v == GallMem or v == GallMemNoReread or v == GallStopOnDeleted
+      or v == GallMem or v == GallMemNoReread or v == GallMemWaitOnRemaining or v == GallMemNoUnknownCap
+      or v == GallStopOnDeleted
+  pure def isGallMem(v: Ver): bool =
+    v == GallMem or v == GallMemNoReread or v == GallMemWaitOnRemaining or v == GallMemNoUnknownCap
   pure def bounded(v: Ver): bool = v != Old and v != WaitForever
 
   pure def stOf(s: str): St = if (s == "L") Live else if (s == "S") Soft else Absent
@@ -107,6 +118,10 @@ module windowedReplay {
       from' = 1,
       delivered' = List(),
       delayed' = 0,
+      stallWaits' = 0,
+      unknownSet' = Set(),
+      unknownRereads' = 0,
+      failReason' = "none",
       lastWasDelayed' = false,
       // review 3, H1: Gall refuses to start on a driver without the strong reads; the mutant goes on and answers "none"
       phase' = if (not(c) and strongReads(v) and v != NoCapAsAbsent) Refused else Reading,
@@ -116,6 +131,7 @@ module windowedReplay {
       capable' = c,
       kp' = Set(),
       vanished' = false,
+      drainedRemembered' = false,
     }
   }
 
@@ -137,6 +153,8 @@ module windowedReplay {
   action initNoCapAsAbsent = initWith(Set(NoCapAsAbsent))
   action initGallMem = initWith(Set(GallMem))
   action initGallMemNoReread = initWith(Set(GallMemNoReread))
+  action initGallMemWaitOnRemaining = initWith(Set(GallMemWaitOnRemaining))
+  action initGallMemNoUnknownCap = initWith(Set(GallMemNoUnknownCap))
   action initGallStopOnDeleted = initWith(Set(GallStopOnDeleted))
   action initGall = initWith(Set(Gall))
   action initDeliverDeleted = initWith(Set(DeliverDeleted))
@@ -152,9 +170,13 @@ module windowedReplay {
       else acc)
 
   action unchangedWorld = all { ver' = ver, st' = st, T' = T, W' = W, MAX' = MAX, flaky' = flaky, capable' = capable, vanished' = vanished }
-  action unchangedWindow = all { winEnd' = winEnd, callMax' = callMax, callCount' = callCount, kp' = kp }
+  action unchangedWindow = all {
+    winEnd' = winEnd, callMax' = callMax, callCount' = callCount, kp' = kp,
+    stallWaits' = stallWaits, unknownSet' = unknownSet, unknownRereads' = unknownRereads,
+    failReason' = failReason, drainedRemembered' = drainedRemembered,
+  }
 
-  // DaoSupport.scala:89-130: one query, hand on the rows, decide Stop / Continue / ContinueDelayed. A call that
+  // DaoSupport.scala:89-130, 135-382: one query, hand on the rows, decide Stop / Continue / ContinueDelayed. A call that
   // ends with success hands over to the next window (AsyncWriteJournal.scala:168-199, ReplayBatchCompleted).
   action readBatch = all {
     phase == Reading,
@@ -175,20 +197,75 @@ module windowedReplay {
     val hasLast = last >= E2
     val hasMore = xs.length() == BATCH
     val nextFrom = if (last == -1) from else last + 1
-    // rule 5 (GallMem): a remembered live number in K decides after one strong read of the top one
-    val liveInK = nums.filter(i => i >= nextFrom and i <= E2 and st.get(i) == Live)
+    // DaoSupport.scala:316-317: stallSince resets when the index returns any row (rows.nonEmpty)
+    val curStall = if (isGallMem(ver) and xs.length() > 0) 0 else stallWaits
+    // rule 5 (GallMem, DaoSupport.scala:201-263): remember all live numbers found by scanChunks,
+    // re-read remembered numbers from highest down until one is Live or Unknown (draining vanished ones in the same
+    // step), and fall through to scanChunks when none remain. GallMemWaitOnRemaining is the buggy mutant that stops
+    // after one Absent top and waits on remaining without re-reading them.
+    val scanRange = nums.filter(i => i >= nextFrom and i <= E2)
+    val unkInScan = if (flaky) scanRange.filter(i => unk.contains(i)) else Set()
+    val liveFoundInScan = scanRange.filter(i => not(unkInScan.contains(i)) and st.get(i) == Live)
+    val scanRereadDelta = unknownSet.filter(i => scanRange.contains(i)).size()
     val kpIn = kp.filter(i => i >= nextFrom and i <= E2)
     val kpTop = kpIn.fold(0, (a, i) => if (i > a) i else a)
-    val topStill = kpIn != Set() and (unknown or st.get(kpTop) == Live)
+    val topUnk = kpIn != Set() and flaky and unk.contains(kpTop)
+    val topLive = kpIn != Set() and not(topUnk) and st.get(kpTop) == Live
+    val topAbsent = kpIn != Set() and not(topUnk) and st.get(kpTop) != Live
+    val kpRem = kpIn.exclude(Set(kpTop))
+    // fixed GallMem loop over kpIn from highest down: stop at kpHit (highest Live or Unknown), else scanChunks
+    val kpActive = kpIn.filter(i => (flaky and unk.contains(i)) or st.get(i) == Live)
+    val kpHit = kpActive.fold(0, (a, i) => if (i > a) i else a)
+    val kpVanishedAbove = kpIn.filter(i => i > kpHit)
+    val hitUnk = kpActive != Set() and flaky and unk.contains(kpHit)
+    val hitLive = kpActive != Set() and not(hitUnk)
+    val memDrained = topAbsent and kpRem != Set()
+    val memDidScan =
+      if (ver == GallMemWaitOnRemaining) (kpIn == Set() or (topAbsent and kpRem == Set()))
+      else kpActive == Set()
     val memWait =
       if (ver == GallMemNoReread and kpIn != Set()) true
-      else if (topStill) true
-      else unknown or liveInK != Set()
-    val liveTop = liveInK.fold(0, (a, i) => if (i > a) i else a)
+      else if (ver == GallMemWaitOnRemaining)
+        (if (topLive or topUnk or memDrained) true else (unkInScan != Set() or liveFoundInScan != Set()))
+      else if (kpActive != Set()) true
+      else (unkInScan != Set() or liveFoundInScan != Set())
     val kpNext =
-      if (ver == GallMemNoReread and kpIn != Set()) kp
-      else if (topStill) kp
-      else (if (liveInK != Set()) kp.exclude(Set(kpTop)).union(Set(liveTop)) else kp.exclude(Set(kpTop)))
+      if (not(isGallMem(ver))) kp
+      else if (ver == GallMemNoReread and kpIn != Set()) kp
+      else if (ver == GallMemWaitOnRemaining)
+        (if (topLive) kp
+         else if (topUnk or memDrained) kp.exclude(Set(kpTop))
+         else kp.exclude(Set(kpTop)).union(liveFoundInScan))
+      else if (hitLive) kp.exclude(kpVanishedAbove)
+      else if (hitUnk) kp.exclude(kpVanishedAbove).exclude(Set(kpHit))
+      else kp.exclude(kpIn).union(liveFoundInScan)
+    val unknownSetNext =
+      if (not(isGallMem(ver))) unknownSet
+      else if (ver == GallMemNoReread and kpIn != Set()) unknownSet
+      else if (ver == GallMemWaitOnRemaining)
+        (if (topLive or memDrained) unknownSet
+         else if (topUnk) unknownSet.union(Set(kpTop))
+         else unknownSet.exclude(scanRange).union(unkInScan))
+      else if (hitLive) unknownSet
+      else if (hitUnk) unknownSet.union(Set(kpHit))
+      else unknownSet.exclude(scanRange).union(unkInScan)
+    val unknownRereadsNext =
+      if (not(isGallMem(ver))) unknownRereads
+      else if (ver == GallMemNoReread and kpIn != Set()) unknownRereads
+      else if (ver == GallMemWaitOnRemaining)
+        (if (topLive or memDrained) unknownRereads
+         else if (topUnk) unknownRereads + 1
+         else unknownRereads + scanRereadDelta)
+      else if (hitLive) unknownRereads
+      else if (hitUnk) unknownRereads + 1
+      else unknownRereads + scanRereadDelta
+    val memUnknown =
+      if (ver == GallMemNoReread and kpIn != Set()) false
+      else if (ver == GallMemWaitOnRemaining)
+        (if (topUnk) true else if (memDidScan) unkInScan != Set() else false)
+      else if (hitUnk) true
+      else if (memDidScan) unkInScan != Set()
+      else false
     val waitNow =
       match ver {
         | GallStopOnDeleted =>
@@ -196,6 +273,8 @@ module windowedReplay {
             (unknown or nums.exists(i => i >= nextFrom and i <= E2 and st.get(i) == Live))
         | GallMem => memWait
         | GallMemNoReread => memWait
+        | GallMemWaitOnRemaining => memWait
+        | GallMemNoUnknownCap => memWait
         | Old => true
         | E => true
         | WaitForever => st.get(E2) == Live
@@ -223,27 +302,44 @@ module windowedReplay {
     val nextEnd = if (nextStart + W - 1 < T) nextStart + W - 1 else T
     val nextMax = if (W < remaining) W else remaining
     val callEnds = count >= callMax or hasLast or from > E2 or (not(hasMore) and not(waitNow))
+    val overUnknownCap = isGallMem(ver) and ver != GallMemNoUnknownCap and unknownRereadsNext > UNKNOWN_CAP
+    val overStallCap =
+      if (ver == GallCapPlus) curStall > CAP
+      else if (isGallMem(ver)) curStall >= CAP
+      else delayed >= CAP
+    val isUnknownNow = if (isGallMem(ver)) memUnknown else unknown
     all {
       delivered' = out,
       visible' = visible,
       // parenthesized: `x' = a and b` parses as `(x' = a) and b`
-      lastUnknown' = (strongReads(ver) and unknown and not(hasMore) and not(hasLast) and count < callMax),
+      lastUnknown' = (strongReads(ver) and isUnknownNow and not(hasMore) and not(hasLast) and count < callMax),
       unchangedWorld,
       if (callEnds and more)
         all { phase' = Reading, from' = nextStart, winEnd' = nextEnd, callMax' = nextMax, callCount' = 0, kp' = Set(),
-              delayed' = 0, lastWasDelayed' = false, fired' = if (hasLast or count >= callMax) "nextWindow" else "endShort" }
+              delayed' = 0, stallWaits' = 0, unknownSet' = Set(), unknownRereads' = 0, failReason' = "none",
+              drainedRemembered' = (not(hasLast) and count < callMax and not(hasMore) and memDrained), lastWasDelayed' = false,
+              fired' = if (hasLast or count >= callMax) "nextWindow" else "endShort" }
       else if (callEnds)
-        all { phase' = Succeeded, from' = nextFrom, winEnd' = winEnd, callMax' = callMax, callCount' = count, kp' = kp,
-              delayed' = delayed, lastWasDelayed' = false, fired' = if (hasLast or count >= callMax) "stop" else "endShort" }
+        all { phase' = Succeeded, from' = nextFrom, winEnd' = winEnd, callMax' = callMax, callCount' = count,
+              kp' = if (hasLast or count >= callMax or from > E2) kp else kpNext,
+              delayed' = delayed, stallWaits' = curStall,
+              unknownSet' = if (hasLast or count >= callMax or from > E2) unknownSet else unknownSetNext,
+              unknownRereads' = if (hasLast or count >= callMax or from > E2) unknownRereads else unknownRereadsNext,
+              failReason' = "none", drainedRemembered' = (not(hasLast) and count < callMax and not(hasMore) and memDrained),
+              lastWasDelayed' = false, fired' = if (hasLast or count >= callMax) "stop" else "endShort" }
       else if (hasMore)
         all { phase' = Reading, from' = nextFrom, winEnd' = winEnd, callMax' = callMax, callCount' = count, kp' = kp,
-              delayed' = delayed, lastWasDelayed' = false, fired' = "continue" }
-      else if (bounded(ver) and (if (ver == GallCapPlus) delayed > CAP else delayed >= CAP))
+              delayed' = delayed, stallWaits' = 0, unknownSet' = unknownSet, unknownRereads' = unknownRereads,
+              failReason' = "none", drainedRemembered' = false, lastWasDelayed' = false, fired' = "continue" }
+      else if (bounded(ver) and (overUnknownCap or overStallCap))
         all { phase' = Failed, from' = nextFrom, winEnd' = winEnd, callMax' = callMax, callCount' = count, kp' = kpNext,
-              delayed' = delayed, lastWasDelayed' = true, fired' = "giveUp" }
+              delayed' = delayed, stallWaits' = curStall, unknownSet' = unknownSetNext, unknownRereads' = unknownRereadsNext,
+              failReason' = if (overUnknownCap) "unknownCap" else "timeout",
+              drainedRemembered' = memDrained, lastWasDelayed' = true, fired' = "giveUp" }
       else
         all { phase' = Waiting, from' = nextFrom, winEnd' = winEnd, callMax' = callMax, callCount' = count, kp' = kpNext,
-              delayed' = delayed + 1, lastWasDelayed' = true, fired' = "delay" },
+              delayed' = delayed + 1, stallWaits' = curStall + 1, unknownSet' = unknownSetNext, unknownRereads' = unknownRereadsNext,
+              failReason' = "none", drainedRemembered' = memDrained, lastWasDelayed' = true, fired' = "delay" },
     }
   }
 
@@ -276,7 +372,7 @@ module windowedReplay {
   // review 5, L10 / review 4, L4: a delete of the previous generation removes the live rows up to k that the replay has
   // not reached yet (at most once, only for the versions that remember live numbers)
   action vanish = all {
-    (phase == Reading or phase == Waiting) and (ver == GallMem or ver == GallMemNoReread) and not(vanished),
+    (phase == Reading or phase == Waiting) and isGallMem(ver) and not(vanished),
     nondet k = nums.oneOf()
     all {
       st' = nums.mapBy(i => if (i >= from and i <= k and st.get(i) == Live) Absent else st.get(i)),
@@ -295,7 +391,11 @@ module windowedReplay {
   val R1: bool = delivered.indices().forall(k => k == 0 or delivered[k - 1] < delivered[k])
   val R2: bool = delivered.length() <= MAX
   val R3: bool = delivered.foldl(true, (ok, i) => ok and st.get(i) == Live)
-  val R5: bool = bounded(ver) implies delayed <= CAP
+  // R5: stall waits without index progress stay within CAP (for GallMem, stallWaits resets on index progress;
+  // for earlier models without progress reset, stallWaits equals delayed).
+  val R5: bool = bounded(ver) implies stallWaits <= CAP
+  // R5unknown (stage 5a): in Waiting state, cumulative Unknown re-reads never exceed UNKNOWN_CAP (4 * BATCH).
+  val R5unknown: bool = (isGallMem(ver) and phase == Waiting) implies unknownRereads <= UNKNOWN_CAP
   // review of PR #1069 (C): the numbers that a deleteMessagesTo was asked to delete: every number up to the highest
   // soft deleted one (deleteMessagesTo deletes a prefix). R8 is narrowed to the live numbers outside that range.
   val requestedTo: int = nums.fold(0, (a, i) => if (st.get(i) == Soft and i > a) i else a)
@@ -327,8 +427,8 @@ module windowedReplay {
   val R8win: bool =
     (fired == "nextWindow" or fired == "endShort" or fired == "stop") implies
       not(delivered.length() < MAX and nums.exists(i => i > lastDelivered and i < from and i <= T and st.get(i) == Live and i > requestedTo))
-  // waiting without a bound: only Old (and the mutant WaitForever) may exceed CAP
-  val noUnboundedWait: bool = delayed <= CAP + 1
+  // waiting without a bound: only Old (and the mutant WaitForever) may exceed CAP without index progress
+  val noUnboundedWait: bool = stallWaits <= CAP + 1
   // ---- witnesses (design 5.5 (b)): each is seen in some run
   val wStop: bool = fired == "stop"
   val wContinue: bool = fired == "continue"
@@ -353,10 +453,15 @@ module windowedReplay {
   val wKnownGap: bool = (not(R8anyFull) and R8any) or (not(R8winFull) and R8win)
   val wLiveAboveDeletedDelivered: bool =
     phase == Succeeded and requestedTo > 0 and delivered.length() > 0 and delivered[delivered.length() - 1] > requestedTo
-  // review 5, L10: rule 5 is exercised
+  // review 5, L10 + stage 5a: rule 5 with multiple remembered live rows and split caps
   val wRemembered: bool = kp != Set() and fired == "delay"
+  val wMultipleRemembered: bool = kp.size() >= 2 and fired == "delay"
+  val wDrainedRemembered: bool = drainedRemembered and (fired == "endShort" or fired == "delay")
   val wVanishedRemembered: bool = vanished and fired == "delay" and kp != Set()
   val wSucceededAfterVanish: bool = vanished and phase == Succeeded
+  val wStallReset: bool = delayed > stallWaits and stallWaits > 0 and fired == "delay"
+  val wFailedByTimeout: bool = phase == Failed and failReason == "timeout"
+  val wFailedByUnknownCap: bool = phase == Failed and failReason == "unknownCap"
   // review 3, L2: the waits of Gall that come from a lag alone, not from an unknown read
   val wGallWaitsOnLagOnly: bool = fired == "delay" and not(lastUnknown) and st.get(winEnd) != Live
   val wGallSuccessAfterLagOnly: bool = phase == Succeeded and delayed > 0 and not(flaky) and st.get(winEnd) != Live
