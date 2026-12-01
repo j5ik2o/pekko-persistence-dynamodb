@@ -138,12 +138,12 @@ CI tests Java 17, 21, and 25. Treat CI as the matrix that gates a merge.
 
 ## Docker cost
 
-45 concrete test classes extend `DynamoDBContainerHelper`, directly or through `BaseCounterSpec`, and each one starts an `amazon/dynamodb-local` container on a temporary port with an in-memory database. Each name below works as a `testOnly` pattern of its module, such as `sbt -batch "journal-v2/testOnly *JournalHeadPreflightIntegrationSpec"`.
+46 concrete test classes extend `DynamoDBContainerHelper`, directly or through `BaseCounterSpec`, and each one starts an `amazon/dynamodb-local` container on a temporary port with an in-memory database. Each name below works as a `testOnly` pattern of its module, such as `sbt -batch "journal-v2/testOnly *JournalHeadPreflightIntegrationSpec"`.
 
 | Module | Suites |
 |:--|:--|
 | `journal-v1` | `DynamoDBJournalV1SyncSpec`, `DynamoDBJournalV1AsyncSpec`, `DynamoDBJournalV1HardDeleteSyncSpec`, `DynamoDBJournalV1HardDeleteAsyncSpec`, `PersistenceIdKeyConflictSpec`, `PersistenceIdKeySpec`, `ReplayRefreshRecoveryV1Spec` |
-| `journal-v2` | `DynamoDBJournalV2SyncSpec`, `DynamoDBJournalV2AsyncSpec`, `DynamoDBJournalV2HardDeleteSyncSpec`, `DynamoDBJournalV2HardDeleteAsyncSpec`, `DynamoDBJournalV2SyncRefreshSpec`, `ReplayRefreshRecoverySpec`, `JournalHeadSpec`, `JournalHeadInPlaceUpdateSpec`, `JournalHeadMigrationSpec`, `JournalHeadPreflightIntegrationSpec`, `PersistenceIdKeyConflictSpec`, `PersistenceIdKeySpec`, `JournalKeyMigrationSpec`, `ReleasedRowsMigrationSpec`, `RejectedJournalRowSpec`, `StaleHighestSequenceNrSpec`, `JournalWriteUnitSpec`, `ReplayBatchSizeRecoverySpec` |
+| `journal-v2` | `DynamoDBJournalV2SyncSpec`, `DynamoDBJournalV2AsyncSpec`, `DynamoDBJournalV2HardDeleteSyncSpec`, `DynamoDBJournalV2HardDeleteAsyncSpec`, `DynamoDBJournalV2SyncRefreshSpec`, `ReplayRefreshRecoverySpec`, `WindowedReplayRecoverySpec`, `JournalHeadSpec`, `JournalHeadInPlaceUpdateSpec`, `JournalHeadMigrationSpec`, `JournalHeadPreflightIntegrationSpec`, `PersistenceIdKeyConflictSpec`, `PersistenceIdKeySpec`, `JournalKeyMigrationSpec`, `ReleasedRowsMigrationSpec`, `RejectedJournalRowSpec`, `StaleHighestSequenceNrSpec`, `JournalWriteUnitSpec`, `ReplayBatchSizeRecoverySpec` |
 | `snapshot-v1` | `DynamoDBSnapshotStoreV1SyncSpec`, `DynamoDBSnapshotStoreV1AsyncSpec`, `DynamoDBSnapshotStoreV1LegacySyncSpec` |
 | `snapshot-v2` | `DynamoDBSnapshotStoreV2SyncSpec`, `DynamoDBSnapshotStoreV2AsyncSpec` |
 | `state-v1` | `DynamoDBStateV1SyncSpec`, `DynamoDBStateV1AsyncSpec` |
@@ -154,7 +154,7 @@ CI tests Java 17, 21, and 25. Treat CI as the matrix that gates a merge.
 
 The `example` module declares each Counter suite twice, once in the `softdelete` package and once in the `harddelete` package, so `example/testOnly *CounterV1AsyncSpec` runs two classes. The file `CounterSpec.scala` declares no class named `CounterSpec`, so `example/testOnly *CounterSpec` runs no test. `DockerSuiteReferenceSpec` checks this table and every `testOnly` pattern in Verification commands against the test sources.
 
-Tests do not run in parallel, so the full suite starts and stops the 45 containers one after another. Each start waits for a log message and retries a table check up to 10 times at one second, and table creation and deletion add fixed 500 millisecond sleeps. The full `sbt test` therefore spends minutes in Docker even when the code is correct.
+Tests do not run in parallel, so the full suite starts and stops the 46 containers one after another. Each start waits for a log message and retries a table check up to 10 times at one second, and table creation and deletion add fixed 500 millisecond sleeps. The full `sbt test` therefore spends minutes in Docker even when the code is correct.
 
 The fast gates start no container. Run `schema-check/test`, `lint`, `checkModuleBoundaries`, and the cross-compiles before the Docker-backed suites. Start Docker before any command that names a suite.
 

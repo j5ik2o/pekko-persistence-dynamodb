@@ -39,10 +39,11 @@ abstract class DynamoDBJournalV1HardDeleteTck(
       )
     )
     with DynamoDBContainerHelper {
-  override protected def supportsRejectingNonSerializableObjects: CapabilityFlag = CapabilityFlag.on()
-  override lazy val dynamoDBPort: Int                                            = endpoint.dynamoDBPort
-  override lazy val controller                                                   = endpoint.controller
-  override val legacyJournalTable: Boolean                                       = false
+  override protected def supportsRejectingNonSerializableObjects: CapabilityFlag   = CapabilityFlag.on()
+  override protected def supportsReplayWindowSpanningDeletedPrefix: CapabilityFlag = CapabilityFlag.on()
+  override lazy val dynamoDBPort: Int                                              = endpoint.dynamoDBPort
+  override lazy val controller                                                     = endpoint.controller
+  override val legacyJournalTable: Boolean                                         = false
 
   override def afterStartContainers(): Unit = {
     super.afterStartContainers()
