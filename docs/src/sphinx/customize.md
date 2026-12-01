@@ -756,8 +756,8 @@ The steps:
 3. Stop every application that writes to or recovers from the tables.
 4. Run both tools with `--execute --writers-stopped`, with or without `--persistence-id`. Set `--max-rate` to what the
    table can take. If a run stops, run it again.
-5. Run both tools with `--verify`. If one does not match, keep the application stopped: run `--execute` again for the
-   rows to move, resolve the blocked rows, the cycles, and the rows that are not movable, move or remove the items that
+5. Run both tools with `--verify`. If one does not match, keep the application stopped: run `--execute --writers-stopped` again for the
+   rows to move (including after any conflict or partial run once all writers are confirmed stopped and any blocked rows are resolved), resolve the blocked rows, the cycles, and the rows that are not movable, move or remove the items that
    are not rows, or run `--verify` again later when only the index does not match yet.
 6. When both match, follow {ref}`before you start the application <key-migration-restart>`, and start it. If you run
    a tool after that `--verify`, run `--verify` again: a table that a run changed and changed back can look the same
@@ -1220,8 +1220,8 @@ Rules enforced on the dedicated one-attempt client:
 - **v1 async `ExecutorFactory`**: `builder.withExecutorFactory(...)` is preserved on both the ordinary and dedicated v1
   async clients, and each client shuts down its own `ExecutorService` when closed.
 
-The following deployment patterns remain outside the single-attempt lower-delete guarantee and still require an explicit
-2.0 compatibility decision (see {ref}`2.0 hard-delete compatibility under review <hard-delete-release-decision>`):
+The following deployment patterns remain outside the single-attempt lower-delete guarantee in 2.0.0
+(see {ref}`2.0.0 hard-delete compatibility <hard-delete-release-decision>`):
 
 - Any custom black-box `*ClientFactory` (including a subclass of `*ClientFactory$Default`), even if the new customizer
   keys are also configured. Lower hard deletes still fail before mutation with `UnsupportedOperationException`.
@@ -1441,7 +1441,7 @@ j5ik2o.dynamo-db-????? {
 }
 ```
 
-## Towards Pekko 2.0
+## Pekko 2.0 journal behavior
 
 (hard-delete-highest-iam)=
 
@@ -1464,22 +1464,53 @@ shapes were verified on DynamoDB Local. Authorization by a live AWS role remains
 Keep the table permissions for the underlying `GetItem`, `PutItem`, `UpdateItem` and `DeleteItem`
 operations and the `Query` permission on the journal index. A single known highest key uses its
 conditional single-item write. The approved local scenarios cover two known highest keys for
-ordinary v1 and bounded known-key plans for ordinary v2. See the {ref}`2.0 hard-delete decision
+ordinary v1 and bounded known-key plans for ordinary v2. See {ref}`2.0.0 hard-delete compatibility
 <hard-delete-release-decision>` for deployment and migration limits.
 
 
 ### `queue-overflow-strategy = "dropnew"`
 
-`dropnew` keeps the same meaning in pekko-persistence-dynamodb 1.5.x and 2.0.0, and you do not need to change this
-setting. Pekko deprecates `OverflowStrategy.dropNew`, which this value uses in 1.x, so the journal logs a notice that
-says so; 2.0.0 will use `Source.queue(n)`, which Pekko documents as having the same semantics.
+`dropnew` keeps the same meaning in pekko-persistence-dynamodb 2.0.0 as in 1.5.x, and you do not need to change this
+setting. Because Pekko 2.0 removed `OverflowStrategy.dropNew`, 2.0.0 runs `dropnew` on Pekko's `Source.queue(n)`
+(`BoundedSourceQueue`) and no longer logs the 1.5.x deprecation notice.
+
+Note these details when `queue-enable = true`:
+
+- Under concurrent write bursts that exceed `write-parallelism`, the number of accepted writes before overflow can be
+  lower than in 1.x. Increase `queue-buffer-size` if your workload needs more headroom.
+- `queue-buffer-size = 0` with `dropnew` is read as `1`, because `BoundedSourceQueue` cannot hold 0 elements. When that
+  buffer overflows, the write fails with `JournalWriteQueueFullException` whose message notes
+  `queue-buffer-size = 0, which pekko-persistence-dynamodb 2.0.0 reads as 1 with queue-overflow-strategy = "dropnew"`.
+- A negative `queue-buffer-size` is rejected at configuration load with `IllegalArgumentException`.
+- When the queue is disposed or closed, `QueueOfferResult.Failure(t)` is mapped to `JournalWriteQueueClosedException(t)`
+  with the original cause preserved.
+- The other five strategies (`drophead`, `droptail`, `dropbuffer`, `fail`, `backpressure`) continue to run on Pekko's
+  deprecated `Source.queue(bufferSize, overflowStrategy)` API.
 
 ### `replay-batch-size`
 
-`replay-batch-size` is the largest number of events that the journal reads in one batch during a replay; a replay
-of more events reads several batches. In Pekko 2.0 the same value is also the width of the replay window that Pekko
-gives the journal, so the journal reads one window with one batch. A value of 0 or less does not start the journal in
-1.5.0: the journal actor fails with an `IllegalArgumentException` when it is created, as it reads its config.
-Persistent actors that use the journal then do not finish their recovery, and the log shows the exception. In 1.4.x, 0
-made a replay never finish and a negative value could replay no events although events existed. Use a positive value
-(the default is 512).
+`replay-batch-size` (default `512`) is both the largest number of events that the journal reads in one batch during a
+replay and the width of the replay window that Pekko 2.0 (`ReplayMessagesWithBatching`) gives the journal, so the
+journal reads one window in one batch. A value of `0` or less fails journal actor creation with
+`IllegalArgumentException` (enforced by both Pekko 2.0 `AsyncWriteJournal` and `ReplayBatchSizeSetting`). Persistent
+actors that use the journal then do not finish recovery, and the log shows the exception. Use a positive value.
+
+### `replay-batch-refresh-interval`
+
+When `replay-batch-refresh-interval` is set (default `null`), a windowed replay checks missing sequence numbers against
+the base table with strongly consistent reads (`StrongRowReads`) so that a deleted prefix or a gap finishes recovery
+instead of stalling, while a lagging entry in the `persistence-id` index is still awaited.
+
+Note these operational limits:
+
+- Recovery fails with `IllegalStateException` if waiting for a lagging index entry exceeds `recovery-event-timeout`
+  (default 30 seconds when unset) or if re-reads of rows that returned an error (`Unknown`) exceed
+  `4 * replay-batch-size`.
+- This guarantee does not cover tables whose `partition-key-resolver-class-name` or `sort-key-resolver-class-name`
+  changed after rows were written without migrating those rows, because strong reads look up the base table using the
+  current key resolvers.
+- If `replay-batch-refresh-interval` is set together with a custom driver factory whose driver does not implement
+  `StrongRowReads`, journal startup fails with `IllegalArgumentException`.
+- If `replay-batch-refresh-interval` is set together with `journal-row-driver-wrapper-class-name`, the journal logs a
+  startup warning: strong reads go directly to the driver created by the driver factory, not through the wrapper. Make
+  sure the wrapper delegates to the driver it receives rather than reading or writing another table.

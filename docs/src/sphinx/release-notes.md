@@ -11,16 +11,129 @@ gh release create v1.5.0 --target <SHA> --generate-notes
 
 Replace `v1.5.0` and `<SHA>` with the approved version and commit. If `git ls-remote` exits with a status other than 0, stop: a failed lookup also prints no rows. If it exits with 0 and returns no rows, continue. For a lightweight tag, compare the SHA on its row with `<SHA>`; for an annotated tag, compare the SHA on the `^{}` row. Continue only on a match; otherwise stop. `--target` selects the commit only when `gh release create` creates a missing tag. Confirm that the `publish` workflow succeeds. Tag pushes publish the artifacts to Maven Central automatically. After the new version is on Maven Central, set `mimaPreviousVersion` in `build.sbt` to that version in a pull request, and remove the `mimaBinaryIssueFilters` entries for changes that the new version contains. MiMa in CI compares each published module with that version, so do not set it before the artifacts resolve.
 
+## 2.0.0
+
+```{admonition} Pekko 2.0.0, Java 17+, Scala 2.13 / 3, and SLF4J 2.0.x
+:class: warning
+
+pekko-persistence-dynamodb 2.0.0 targets Apache Pekko 2.0.0 only (#1080, #1081). Align all Pekko core modules on the
+classpath (`pekko-actor`, `pekko-stream`, `pekko-persistence`, `pekko-cluster`, and the rest that Pekko releases
+together), including transitive dependencies, to 2.0.x. Projects with their own version numbers, such as Pekko HTTP and
+Pekko Connectors, need a release compatible with Pekko 2.0.0: `pekko.fail-mixed-versions = on` stops `ActorSystem`
+startup when mixed Pekko versions are present.
+
+- **Java**: 17 or later (compiled with `-release:17`; CI tests Java 17, 21, and 25). Java 8 and Java 11 are no longer
+  supported.
+- **Scala**: 2.13.18 or later and Scala 3 (tested with 3.6.4). Scala 2.12 is no longer supported. Users who need
+  Pekko 1.x, Java 8/11, or Scala 2.12 should stay on the `1.5.x` line (`release-1.5.x`).
+- **SLF4J**: raised to `2.0.20` (`2.0.x`), as required by Pekko 2.0.0.
+```
+
+```{admonition} Binary incompatibility in pekko-persistence-dynamodb-journal-base (MiMa against 1.5.0)
+:class: warning
+
+`pekko-persistence-dynamodb-journal-base` 2.0.0 is not binary compatible with 1.5.0 (#1068). The field
+`JournalPluginConfig.queueOverflowStrategy` changed type from `org.apache.pekko.stream.OverflowStrategy` to
+`com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.QueueOverflowStrategy`, because Pekko 2.0 removed
+`OverflowStrategy.dropNew`. The configuration key `queue-overflow-strategy` still accepts the same string values; only
+code that constructs or reads `JournalPluginConfig` directly must be recompiled and updated to `QueueOverflowStrategy`.
+
+All six MiMa exclusions recorded in `build.sbt` against 1.5.0 are in `pekko-persistence-dynamodb-journal-base`:
+
+- `com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.apply` (`IncompatibleMethTypeProblem`)
+- `com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.copy` (`IncompatibleMethTypeProblem`)
+- `com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.this` (`IncompatibleMethTypeProblem`)
+- `com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.queueOverflowStrategy` (`IncompatibleResultTypeProblem`)
+- `com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.copy$default$30` (`IncompatibleResultTypeProblem`)
+- `com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig._30` (`IncompatibleResultTypeProblem`)
+
+The other 12 published modules have no MiMa binary incompatibilities against 1.5.0 on Scala 2.13 and 3.
+```
+
+### Stored data compatibility
+
+The stored row format, table keys, indexes, protobuf envelopes, and serializers of the journal, snapshot, and durable
+state plugins do not change in 2.0.0. Read/write compatibility with rows written by published 1.0.59, 1.3.0, and 1.4.0
+JARs is verified by `ReleasedRowsMigrationSpec`.
+
+If your application writes events using Pekko 2.0's `FilteredPayload` (serializer ID 34), rolling back to Pekko 1.x
+cannot deserialize those rows.
+
+### Write queue and `queue-overflow-strategy = "dropnew"`
+
+- `queue-overflow-strategy = "dropnew"` keeps the same meaning in 2.0.0, and you do not need to change your
+  configuration (#1068, #1081).
+- Because Pekko 2.0 removed `OverflowStrategy.dropNew`, `dropnew` now runs on Pekko's `Source.queue(n)`
+  (`BoundedSourceQueue`). The 1.5.x deprecation notice warning (`DropNewNotice`) is removed.
+- Under concurrent write bursts that exceed `write-parallelism`, the number of accepted writes before overflow can be
+  lower than in 1.x. Increase `queue-buffer-size` if your workload needs extra headroom.
+- `queue-buffer-size = 0` with `dropnew` is read as `1`, because `BoundedSourceQueue` cannot hold 0 elements. Overflow
+  fails the write with `JournalWriteQueueFullException` containing the message
+  `queue-buffer-size = 0, which pekko-persistence-dynamodb 2.0.0 reads as 1 with queue-overflow-strategy = "dropnew"`.
+- When the write queue is disposed or closed, `QueueOfferResult.Failure(t)` is mapped to
+  `JournalWriteQueueClosedException(t)` with the original cause preserved.
+- A negative `queue-buffer-size` (when `queue-enable = true`) is rejected at configuration load with
+  `IllegalArgumentException`.
+- The other five strategies (`drophead`, `droptail`, `dropbuffer`, `fail`, `backpressure`) continue to work on Pekko's
+  deprecated `Source.queue(bufferSize, overflowStrategy)` API.
+
+### Replay settings and Pekko 2.0 behavior changes
+
+- **`replay-batch-size`** (default `512`): in Pekko 2.0, this setting is both the journal query batch size and the width
+  of Pekko's replay window (`ReplayMessagesWithBatching`), so one window is read in one batch. A value of `0` or less
+  fails journal actor creation with `IllegalArgumentException` (enforced by both Pekko 2.0 `AsyncWriteJournal` and
+  `ReplayBatchSizeSetting`).
+- **`replay-batch-refresh-interval`** (#1069, #1082): fixes windowed replay stalls by reading missing sequence numbers
+  from the base table with strongly consistent reads (`StrongRowReads`) so deleted prefixes and gaps finish recovery
+  while lagging index entries are still awaited.
+  - Recovery fails with `IllegalStateException` if waiting exceeds `recovery-event-timeout` (default 30 seconds when
+    unset) or if re-reads of unreadable (`Unknown`) rows exceed `4 * replay-batch-size`.
+  - Tables whose `partition-key-resolver-class-name` or `sort-key-resolver-class-name` changed after rows were written
+    (without migrating those rows) are not covered, because strong reads query the base table under the current key
+    resolvers.
+  - Setting `replay-batch-refresh-interval` with a custom driver factory whose driver does not implement
+    `StrongRowReads` fails journal startup with `IllegalArgumentException`.
+  - Setting `replay-batch-refresh-interval` with `journal-row-driver-wrapper-class-name` logs a startup warning because
+    strong reads go directly to the underlying driver, not through the wrapper.
+- **Pekko 2.0 runtime behavior**: Pekko 2.0 replays events in windows (`ReplayMessagesWithBatching`), stops a persistent
+  actor if an exception is thrown while handling `RecoveryCompleted`, and changes the default `replay-dispatcher`
+  behavior. Review the Apache Pekko 2.0 migration guide if you customize `replay-dispatcher` or `RecoveryCompleted`
+  error handling.
+
+### Default key resolvers and issue #1009
+
+The default key resolvers (`PartitionKeyResolver$PersistenceIdBased` and `SortKeyResolver$PersistenceIdWithSeqNr`) stay
+unchanged in 2.0.0 so existing tables continue to read and write without forced migration. If your `persistenceId`
+values contain `persistence-id-separator` (default `-`) two or more times, or if the separator is a regular expression
+metacharacter such as `|`, two `persistenceId`s can still map to the same key and fail with `KeyConflict` (#1009). Use
+`PlainTextPersistenceIdBased` and `PlainTextPersistenceIdWithSeqNr` together with the key migration tools
+(`JournalKeyMigration` and `SnapshotKeyMigration`) to eliminate key collisions; see
+{ref}`The new key format <key-format-change>` and {ref}`Moving the old rows <key-migration>`.
+
 (hard-delete-release-decision)=
 
-## 2.0 hard-delete compatibility under review
+### Hard delete compatibility and SDK Builder / HTTP Customizer SPI
+
+In 2.0.0, hard delete (`soft-delete = false`) preserves the highest sequence number of a `persistenceId` when every
+event is deleted by retaining the highest deleted row as an empty tombstone (#1004, #1073, #1077). Lower rows are
+deleted through a dedicated one-attempt (`retry = 0`) SDK client created lazily on the first lower delete so a lost
+acknowledgement cannot silently resend a `DeleteItem`.
+
+Upgrade, rollback, and stream notes:
+
+- **Upgrade order**: upgrade through `1.5.x` before `2.0.0` if you rely on rolling upgrades with the `write-token`
+  write guard. Before enabling hard deletes for roles that use multiple known highest keys, apply the
+  {ref}`journal table IAM change <hard-delete-highest-iam>` (`dynamodb:ConditionCheckItem` on the journal table ARN).
+- **Rollback**: older releases ignore empty tombstone rows (`deleted = true`, no message) on replay and keep their
+  sequence number on highest-sequence-number reads, but rolling back removes the tombstone guard for new hard deletes.
+- **DynamoDB Streams**: turning the highest row into an empty tombstone emits a `MODIFY` record rather than a `REMOVE`
+  record on DynamoDB Streams.
 
 Direct users of `WriteJournalDao.deleteMessages` receive a count. A persistent actor receives
 `DeleteMessagesSuccess` or `DeleteMessagesFailure` with the requested upper bound. Pekko's
 `asyncDeleteMessagesTo` maps a successful DAO result to `Unit`. A retained highest tombstone,
 multiple physical copies of one event, and a Delete whose acknowledgement was lost can therefore
-affect DAO and actor callers differently. Before upgrading a role that uses multiple known highest
-keys, apply the {ref}`journal table IAM change <hard-delete-highest-iam>`.
+affect DAO and actor callers differently.
 
 The following comparisons use identical inputs on DynamoDB Local. The baseline is `e7e173aa`,
 the reviewed PR revision is `533a0b69`, and the measured product candidate is `8994a4c0`. Counts of physical deletes exclude the highest row
@@ -45,32 +158,19 @@ actor test a response handler lost the committed reply with plugin backoff enabl
 disabled. Both revisions reported initial success. A retry through 10 after actor restart failed on
 the old revision (last sequence number 0) and succeeded on the reviewed revision (highest retained).
 
-The revised design requires a Delete with an unknown outcome to fail the initial call and stop before
-sending the next lower Delete. A caller can retry explicitly. The release decision needs an explicit compatibility judgment on the measured
-DAO counts, actor failures, retained images and requests for additional known keys. A formerly successful multi-key hard delete can fail before
-mutation on a DAX multi-key path, for more than two known ordinary v1 highest keys, or for a plan beyond its action
-or size limit. This observable change also needs a 2.0 compatibility decision.
-[PR and review](https://github.com/j5ik2o/pekko-persistence-dynamodb/pull/1077)
+In 2.0.0, a Delete with an unknown outcome fails the initial call and stops before sending the next lower Delete; the
+caller can retry explicitly. A multi-key hard delete fails before mutation on a DAX multi-key path, for more than two
+known ordinary v1 highest keys, or for a plan beyond its action or size limit
+([PR #1077](https://github.com/j5ik2o/pekko-persistence-dynamodb/pull/1077)).
 
-With a custom SDK factory that cannot guarantee one attempt, the standard driver in the measured candidate refused the tested request for 5 and 10 after reading the index. In the one-page
-fixture this means zero mutations and both full rows preserved. On the actor input with events
-1 and 2, all four ordinary v1/v2 sync/async bindings previously reported `DeleteMessagesSuccess(2)`
-through the supplied factory. The candidate delivered `DeleteMessagesFailure` for 2 after one Query and zero writes in each binding.
-A highest-only request and ordinary Put and Query calls can still use that factory. The configured
-journal-row-driver wrapper uses the existing legacy delete flow and its startup warning. Its own
-delete operation provides no single-attempt guarantee.
-
-A Local test switched the same journal, rows and configured endpoint from a recording-only SDK
-factory to the standard factory. The recording factory delegated client construction to the standard
-builder. In all four ordinary v1/v2 sync/async combinations, the recording factory returned a lower
-delete failure after one Query and preserved rows 5 and 10. After removing that factory override,
-the ordinary driver read the same rows, retained 10 and deleted 5. The DAO returned 1 after a Query,
-a strong Get, an Update and a Delete.
+With a custom SDK factory that cannot guarantee one attempt, the standard driver refuses a lower-row hard delete after
+reading the index (`UnsupportedOperationException`, zero mutations, all rows preserved). A highest-only request and
+ordinary `PutItem` and `Query` calls still use that factory.
 
 To support custom credentials, HTTP/TLS/proxy settings, alternate v2 HTTP clients, and v1 async `ExecutorFactory`
-without replacing the default factory, the plugin now provides the
-{ref}`SDK Builder and HTTP Customizer SPI <sdk-builder-http-customizer>` (six optional keys under
-`dynamo-db-client`: `v1.{sync,async}-client-builder-customizer-class-name`,
+without replacing the default factory, 2.0.0 adds the
+{ref}`SDK Builder and HTTP Customizer SPI <sdk-builder-http-customizer>` (#1079): six optional keys under
+`dynamo-db-client` (`v1.{sync,async}-client-builder-customizer-class-name`,
 `v2.{sync,async}.http-client-builder-provider-class-name`, and `v2.{sync,async}.client-builder-customizer-class-name`).
 Across all four ordinary v1/v2 sync/async bindings on DynamoDB Local, tests verified:
 
@@ -85,28 +185,22 @@ Across all four ordinary v1/v2 sync/async bindings on DynamoDB Local, tests veri
 - Continued fail-before-mutation refusal (`UnsupportedOperationException`, zero writes, all rows preserved) when a
   black-box `*ClientFactory` is configured even alongside the new customizer keys.
 
-The following boundaries remain unresolvable through the SPI or unverified locally and still require an explicit 2.0
-release decision before 2.0.0: arbitrary black-box `*ClientFactory` implementations (including subclasses of
-`*ClientFactory$Default`), pre-built SDK clients passed directly to `V1JournalRowWriteDriver` /
-`V2JournalRowWriteDriver` constructors, DAX (`v1-dax` / `v2-dax`), `journal-row-driver-wrapper-class-name` (legacy
-delete flow with startup warning), direct DI container instance injection, v2 `SdkPlugin` on the dedicated one-attempt
-client, and live AWS / DAX / corporate proxy / mTLS / billing verification.
+Accepted 2.0.0 boundaries (outside the single-attempt lower-delete guarantee or unverified on live AWS):
 
-The candidate also refused a lower delete when the driver received an application-supplied SDK client or
-used the DAX configuration with a Local test transport. Each request issued one successful Query,
-preserved both rows and created no dedicated client. With only the highest row at one known key,
-the same eight paths returned zero and retained the tombstone.
-
-On both ordinary v2 bindings, a credentials provider failure during construction of the dedicated
-client closed the newly acquired HTTP client immediately. The asynchronous binding also shut down
-its dedicated event loop group. The ordinary client continued to serve Query. In the synchronous v2
-shutdown test, a lower delete that resumed after driver disposal failed before sending a request.
-The full lower rows and the confirmed highest tombstone survived, whether or not an earlier call
-had acquired the dedicated client.
-
-The wire comparison covered ordinary v1 and v2 sync and async clients on Local. Live AWS authorization,
-billing, DAX, live corporate proxies and mTLS, other SDK retry configurations, keys outside the observed
-or derivable set, and migration of two retained payload-bearing soft rows in one table remain unverified.
+- Arbitrary black-box `*ClientFactory` implementations (including subclasses of `*ClientFactory$Default`), which fail
+  lower hard deletes before mutation with `UnsupportedOperationException`.
+- Pre-built SDK clients passed directly to `V1JournalRowWriteDriver` / `V2JournalRowWriteDriver` constructors (fail
+  lower hard deletes before mutation).
+- DAX (`v1-dax` / `v2-dax`) configurations (fail lower hard deletes before mutation).
+- `journal-row-driver-wrapper-class-name`, which keeps the legacy delete flow with a startup warning and provides no
+  single-attempt guarantee.
+- Direct DI container instance injection (bridge through an `ActorSystem` `Extension` from a customizer or provider
+  class if needed).
+- v2 `SdkPlugin` registered via `builder.addPlugin(...)` on the dedicated one-attempt client (rejected with
+  `IllegalArgumentException` while unwinding the HTTP client).
+- Live AWS authorization, billing, DAX, live corporate proxies and mTLS, other SDK retry configurations, keys outside
+  the observed or derivable set, and migration of two retained payload-bearing soft rows in one table (verified on
+  DynamoDB Local only).
 
 ## 1.5.0
 
