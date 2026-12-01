@@ -38,6 +38,13 @@ object DynamoDBClientV1Config extends LoggingSupport {
     "csm-configuration-provider-provider-class-name"
   val csmConfigurationProviderClassNameKey =
     "csm-configuration-provider-class-name"
+  private[dynamodb] val syncClientBuilderCustomizerClassNameKey =
+    "sync-client-builder-customizer-class-name"
+  private[dynamodb] val asyncClientBuilderCustomizerClassNameKey =
+    "async-client-builder-customizer-class-name"
+
+  private[dynamodb] val ClientBuilderCustomizerClassName =
+    "java.util.function.Consumer"
 
   val RequestMetricCollectorClassName =
     "com.amazonaws.metrics.RequestMetricCollector"
@@ -64,13 +71,16 @@ object DynamoDBClientV1Config extends LoggingSupport {
       classNameValidation: Boolean
   ): DynamoDBClientV1Config = {
     logger.debug("config = {}", config)
+    val validateClientClasses =
+      classNameValidation && isClassAvailable(RequestMetricCollectorProviderClassName)
+    requireClientBuilderCustomizers(config, validateClientClasses)
     val result = DynamoDBClientV1Config(
       sourceConfig = config,
       dispatcherName = config.getAs[String](CommonConfigKeys.dispatcherNameKey),
       clientConfiguration = ClientConfiguration
         .fromConfig(
           config.getAs[Config](clientConfigurationKey).getOrElse(ConfigFactory.empty()),
-          classNameValidation
+          validateClientClasses
         ),
       requestMetricCollectorProviderClassName = {
         val className =
@@ -78,7 +88,7 @@ object DynamoDBClientV1Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           RequestMetricCollectorProviderClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       },
       requestMetricCollectorClassName = {
@@ -87,7 +97,7 @@ object DynamoDBClientV1Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           RequestMetricCollectorClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       },
       monitoringListenerProviderClassName = {
@@ -95,7 +105,7 @@ object DynamoDBClientV1Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           MonitoringListenerProviderClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       },
       monitoringListenerClassName = {
@@ -104,7 +114,7 @@ object DynamoDBClientV1Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           MonitoringListenerClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       },
       requestHandlersProviderClassName = {
@@ -112,7 +122,7 @@ object DynamoDBClientV1Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           RequestHandlersProviderClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       },
       requestHandlerClassNames = {
@@ -122,7 +132,7 @@ object DynamoDBClientV1Config extends LoggingSupport {
           ClassCheckUtils.requireClassByName(
             RequestHandlerClassName,
             className,
-            classNameValidation
+            validateClientClasses
           )
         }
       },
@@ -131,7 +141,7 @@ object DynamoDBClientV1Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           CsmConfigurationProviderProviderClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       },
       csmConfigurationProviderClassName = {
@@ -140,7 +150,7 @@ object DynamoDBClientV1Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           CsmConfigurationProviderClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       },
       awsCredentialsProviderProviderClassName = {
@@ -148,7 +158,7 @@ object DynamoDBClientV1Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           V1CommonConfigKeys.AWSCredentialsProviderProviderClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       },
       awsCredentialsProviderClassName = {
@@ -158,13 +168,43 @@ object DynamoDBClientV1Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           V1CommonConfigKeys.AWSCredentialsProviderClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       }
     )
     logger.debug("result = {}", result)
     result
   }
+
+  /** Validates the optional builder customizers of the v1 client. The expected type is the JDK consumer, so a class of
+    * another type is rejected as an IllegalArgumentException, while a name without a class is reported as a
+    * ClassNotFoundException.
+    */
+  private def requireClientBuilderCustomizers(config: Config, classNameValidation: Boolean): Unit = {
+    Seq(syncClientBuilderCustomizerClassNameKey, asyncClientBuilderCustomizerClassNameKey).foreach { key =>
+      config.getAs[String](key).foreach { className =>
+        ClassCheckUtils.requireClassByName(ClientBuilderCustomizerClassName, className, classNameValidation)
+      }
+    }
+  }
+
+  private[dynamodb] def syncClientBuilderCustomizerClassName(sourceConfig: Config): Option[String] =
+    sourceConfig.getAs[String](syncClientBuilderCustomizerClassNameKey)
+
+  private[dynamodb] def asyncClientBuilderCustomizerClassName(sourceConfig: Config): Option[String] =
+    sourceConfig.getAs[String](asyncClientBuilderCustomizerClassNameKey)
+
+  /** Whether the expected types of this client version are on the classpath. Those types live in the v1 client module,
+    * which a deployment that selects another version does not carry; without that module the names of this version
+    * cannot be validated, and the missing module surfaces when that client is built.
+    */
+  private def isClassAvailable(className: String): Boolean =
+    try {
+      Class.forName(className, false, getClass.getClassLoader)
+      true
+    } catch {
+      case _: ClassNotFoundException => false
+    }
 }
 
 final case class DynamoDBClientV1Config(

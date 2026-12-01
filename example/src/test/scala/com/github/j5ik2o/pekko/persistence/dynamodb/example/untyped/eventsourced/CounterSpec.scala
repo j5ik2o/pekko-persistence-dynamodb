@@ -15,7 +15,18 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.concurrent.ScalaFutures
 import org.scalatest.freespec.AnyFreeSpecLike
 
-import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
+import com.amazonaws.ClientConfiguration
+import com.amazonaws.auth.{ AWSCredentialsProvider, AWSStaticCredentialsProvider, BasicSessionCredentials }
+import com.amazonaws.client.builder.ExecutorFactory
+import com.amazonaws.retry.{ PredefinedRetryPolicies, RetryMode => V1RetryMode }
+import com.amazonaws.services.dynamodbv2.{
+  AmazonDynamoDB,
+  AmazonDynamoDBAsync,
+  AmazonDynamoDBAsyncClientBuilder,
+  AmazonDynamoDBClientBuilder
+}
+import com.github.j5ik2o.pekko.persistence.dynamodb.client.v1.AWSCredentialsProviderProvider
+import com.github.j5ik2o.pekko.persistence.dynamodb.client.v2.AwsCredentialsProviderProvider
 import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
 import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{
   V1AsyncClientFactory,
@@ -23,9 +34,29 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{
   V2AsyncClientFactory,
   V2SyncClientFactory
 }
-import software.amazon.awssdk.services.dynamodb.{ DynamoDbAsyncClient, DynamoDbClient }
+import software.amazon.awssdk.auth.credentials.{
+  AwsCredentialsProvider,
+  AwsSessionCredentials,
+  StaticCredentialsProvider
+}
+import software.amazon.awssdk.core.retry.{ RetryMode => V2RetryMode, RetryPolicy => V2RetryPolicy }
+import software.amazon.awssdk.http.{ ExecutableHttpRequest, HttpExecuteRequest, SdkHttpClient }
+import software.amazon.awssdk.http.apache.{ ApacheHttpClient, ProxyConfiguration => ApacheProxyConfiguration }
+import software.amazon.awssdk.http.async.{ AsyncExecuteRequest, SdkAsyncHttpClient }
+import software.amazon.awssdk.http.nio.netty.{ NettyNioAsyncHttpClient, ProxyConfiguration => NettyProxyConfiguration }
+import software.amazon.awssdk.services.dynamodb.{
+  DynamoDbAsyncClient,
+  DynamoDbAsyncClientBuilder,
+  DynamoDbClient,
+  DynamoDbClientBuilder
+}
+import software.amazon.awssdk.utils.AttributeMap
 
+import java.net.URI
 import java.util.UUID
+import java.util.concurrent.{ CompletableFuture, ConcurrentLinkedQueue, ExecutorService, Executors }
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.function.{ Consumer, Function => JFunction }
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
@@ -54,6 +85,131 @@ final class RecordingV2SyncFactory(ctx: PluginContext) extends V2SyncClientFacto
 final class RecordingV2AsyncFactory(ctx: PluginContext) extends V2AsyncClientFactory {
   override def create: DynamoDbAsyncClient =
     RecordingJournalClients.record(ctx, new V2AsyncClientFactory.Default(ctx).create)
+}
+
+private[eventsourced] object CustomTransportState {
+  @volatile var proxyPort: Int        = 0
+  @volatile var authTag: String       = "std"
+  @volatile var fail2ndCreds: Boolean = false
+  val credCalls                       = new AtomicInteger(0)
+  val httpBuilds                      = new AtomicInteger(0)
+  val dedicatedHttpCloses             = new AtomicInteger(0)
+  val v1Executors                     = new ConcurrentLinkedQueue[ExecutorService]()
+
+  def sessionTokenFor(tag: String): String   = Seq("tok", tag, "ppd").mkString("-")
+  private def secretFor(tag: String): String = Seq("x", tag).mkString
+
+  def reset(port: Int, tag: String, fail2nd: Boolean = false): Unit = {
+    proxyPort = port; authTag = tag; fail2ndCreds = fail2nd
+    credCalls.set(0); httpBuilds.set(0); dedicatedHttpCloses.set(0); v1Executors.clear()
+  }
+
+  def nextV1Creds(): AWSCredentialsProvider = {
+    if (fail2ndCreds && credCalls.incrementAndGet() >= 2)
+      throw new IllegalStateException("injected 2nd v1 credentials failure")
+    new AWSStaticCredentialsProvider(new BasicSessionCredentials("x", secretFor(authTag), sessionTokenFor(authTag)))
+  }
+
+  def nextV2Creds(): AwsCredentialsProvider = {
+    if (fail2ndCreds && credCalls.incrementAndGet() >= 2)
+      throw new IllegalStateException("injected 2nd v2 credentials failure")
+    StaticCredentialsProvider.create(AwsSessionCredentials.create("x", secretFor(authTag), sessionTokenFor(authTag)))
+  }
+
+  def configureV1Sabotage(cc: ClientConfiguration): ClientConfiguration = {
+    if (proxyPort > 0) { cc.setProxyHost("127.0.0.1"); cc.setProxyPort(proxyPort) }
+    cc.addHeader("X-Ppd-Spi", "spi-applied")
+    cc.setRetryPolicy(PredefinedRetryPolicies.getDynamoDBDefaultRetryPolicyWithCustomMaxRetries(5))
+    cc.setMaxErrorRetry(5); cc.setUseThrottleRetries(true); cc.setRetryMode(V1RetryMode.STANDARD)
+    cc
+  }
+
+  def wrapSyncHttp(delegate: SdkHttpClient): SdkHttpClient = {
+    val index = httpBuilds.incrementAndGet()
+    new SdkHttpClient {
+      override def prepareRequest(r: HttpExecuteRequest): ExecutableHttpRequest = delegate.prepareRequest(r)
+      override def clientName(): String                                         = delegate.clientName()
+      override def close(): Unit = { if (index >= 2) dedicatedHttpCloses.incrementAndGet(); delegate.close() }
+    }
+  }
+
+  def wrapAsyncHttp(delegate: SdkAsyncHttpClient): SdkAsyncHttpClient = {
+    val index = httpBuilds.incrementAndGet()
+    new SdkAsyncHttpClient {
+      override def execute(r: AsyncExecuteRequest): CompletableFuture[Void] = delegate.execute(r)
+      override def clientName(): String                                     = delegate.clientName()
+      override def close(): Unit = { if (index >= 2) dedicatedHttpCloses.incrementAndGet(); delegate.close() }
+    }
+  }
+}
+
+final class CustomV1CredsProvider extends AWSCredentialsProviderProvider {
+  override def create: Option[AWSCredentialsProvider] = Some(CustomTransportState.nextV1Creds())
+}
+final class CustomV2CredsProvider extends AwsCredentialsProviderProvider {
+  override def create: Option[AwsCredentialsProvider] = Some(CustomTransportState.nextV2Creds())
+}
+final class SpiV1SyncBuilderCustomizer extends Consumer[AmazonDynamoDBClientBuilder] {
+  override def accept(b: AmazonDynamoDBClientBuilder): Unit =
+    b.setClientConfiguration(
+      CustomTransportState.configureV1Sabotage(Option(b.getClientConfiguration).getOrElse(new ClientConfiguration()))
+    )
+}
+final class SpiV1AsyncBuilderCustomizer extends Consumer[AmazonDynamoDBAsyncClientBuilder] {
+  override def accept(b: AmazonDynamoDBAsyncClientBuilder): Unit = {
+    b.setClientConfiguration(
+      CustomTransportState.configureV1Sabotage(Option(b.getClientConfiguration).getOrElse(new ClientConfiguration()))
+    )
+    b.setExecutorFactory(new ExecutorFactory {
+      override def newExecutor(): ExecutorService = {
+        val exec = Executors.newFixedThreadPool(1); CustomTransportState.v1Executors.add(exec); exec
+      }
+    })
+  }
+}
+final class SpiV2SyncHttpBuilderProvider extends JFunction[ApacheHttpClient.Builder, SdkHttpClient.Builder[_]] {
+  override def apply(base: ApacheHttpClient.Builder): SdkHttpClient.Builder[_] = {
+    if (CustomTransportState.proxyPort > 0)
+      base.proxyConfiguration(
+        ApacheProxyConfiguration
+          .builder().endpoint(URI.create(s"http://127.0.0.1:${CustomTransportState.proxyPort}"))
+          .useSystemPropertyValues(false).useEnvironmentVariableValues(false).build()
+      )
+    new SdkHttpClient.Builder[ApacheHttpClient.Builder] {
+      override def buildWithDefaults(d: AttributeMap): SdkHttpClient =
+        CustomTransportState.wrapSyncHttp(base.buildWithDefaults(d))
+    }
+  }
+}
+final class SpiV2AsyncHttpBuilderProvider
+    extends JFunction[NettyNioAsyncHttpClient.Builder, SdkAsyncHttpClient.Builder[_]] {
+  override def apply(base: NettyNioAsyncHttpClient.Builder): SdkAsyncHttpClient.Builder[_] = {
+    if (CustomTransportState.proxyPort > 0)
+      base.proxyConfiguration(
+        NettyProxyConfiguration
+          .builder().host("127.0.0.1").port(CustomTransportState.proxyPort).scheme("http")
+          .useSystemPropertyValues(false).useEnvironmentVariableValues(false).build()
+      )
+    new SdkAsyncHttpClient.Builder[NettyNioAsyncHttpClient.Builder] {
+      override def buildWithDefaults(d: AttributeMap): SdkAsyncHttpClient =
+        CustomTransportState.wrapAsyncHttp(base.buildWithDefaults(d))
+    }
+  }
+}
+final class SpiV2SyncBuilderCustomizer extends Consumer[DynamoDbClientBuilder] {
+  override def accept(b: DynamoDbClientBuilder): Unit =
+    b.overrideConfiguration(
+      b.overrideConfiguration().toBuilder.putHeader("X-Ppd-Spi", "spi-applied").retryStrategy(
+          V2RetryMode.STANDARD
+        ).build()
+    )
+}
+final class SpiV2AsyncBuilderCustomizer extends Consumer[DynamoDbAsyncClientBuilder] {
+  override def accept(b: DynamoDbAsyncClientBuilder): Unit =
+    b.overrideConfiguration(
+      b.overrideConfiguration().toBuilder
+        .putHeader("X-Ppd-Spi", "spi-applied").retryPolicy(V2RetryPolicy.builder().numRetries(5).build()).build()
+    )
 }
 
 abstract class BaseCounterSpec(
@@ -419,6 +575,287 @@ abstract class BaseCounterSpec(
               r.get("deleted").getBOOL && r.get("message").getB.remaining() == 0
             )
           )
+        }
+      }
+    }
+
+    def verifyCustomWirePath(
+        pidSuffix: String,
+        tag: String,
+        headerKey: String,
+        headerVal: String,
+        requireProxy: Boolean,
+        buildBlock: (Int, Int) => String
+    ): Unit = {
+      import com.github.j5ik2o.pekko.persistence.dynamodb.journal.JournalRow
+      import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
+      import com.typesafe.config.ConfigFactory
+      import org.apache.pekko.stream.scaladsl.{ Sink, Source }
+      import scala.concurrent.Await
+      import scala.util.Try
+
+      val observed = new ConcurrentLinkedQueue[(String, Map[String, String])]()
+      withResource(new LowerDeleteReplyProxy(_dynamoDBPort, onRequest = (op, h) => observed.add(op -> h)))(_.close()) {
+        proxy =>
+          withResource(new LocalForwardHttpProxy(proxy.port))(_.close()) { fwd =>
+            CustomTransportState.reset(fwd.port, tag)
+            val cfg = ConfigFactory
+              .parseString(s"""
+                |dynamo-db-client.access-key-id = null
+                |dynamo-db-client.secret-access-key = null
+                |legacy-keys-enabled = false
+                |write-backoff.enabled = false
+                |read-backoff.enabled = false
+                |${buildBlock(proxy.port, fwd.port)}
+                |""".stripMargin).withFallback(system.settings.config.getConfig("j5ik2o.dynamo-db-journal"))
+            val ctx = JournalPluginContext(system, JournalPluginConfig.fromConfig(cfg))
+            withDao(ctx) { (driver, dao) =>
+              val pid = PersistenceId(s"$pidSuffix-$clientVersion-$clientType")
+              def key(n: Int) = {
+                val seq = SequenceNumber(n.toLong)
+                ctx.partitionKeyResolver.resolve(pid, seq).asString -> ctx.sortKeyResolver.resolve(pid, seq).asString
+              }
+              Seq(5, 6, 10).foreach { n =>
+                val row = JournalRow(pid, SequenceNumber(n.toLong), deleted = false, Array(n.toByte), n.toLong)
+                Await.result(Source.single(row).via(driver.singlePutJournalRowFlow).runWith(Sink.head), 30.seconds)
+              }
+              val initial6 = baseImage(key(6)).get
+              observed.clear()
+              proxy.arm(Some(key(5)))
+              val first = Try(Await.result(dao.deleteMessages(pid, SequenceNumber(10)).runWith(Sink.head), 60.seconds))
+              val deletes = proxy.trace.filter(_.operation == "DeleteItem").map(r => r.key -> r.status)
+              if (requireProxy) assert(fwd.totalRouted > 0)
+              assert(proxy.lost && first.isFailure && deletes == Vector(Some(key(5)) -> 200))
+              assert(baseImage(key(5)).isEmpty && baseImage(key(6)).contains(initial6))
+              val expectedTok = CustomTransportState.sessionTokenFor(tag)
+              val reqs        = observed.asScala.toVector
+              assert(
+                reqs.exists { case (op, h) =>
+                  op == "DeleteItem" && h.get("x-amz-security-token").contains(expectedTok) &&
+                  h.get(headerKey).contains(headerVal)
+                },
+                reqs
+              )
+              val retry = Await.result(dao.deleteMessages(pid, SequenceNumber(10)).runWith(Sink.head), 60.seconds)
+              assert(retry == 1L && baseImage(key(6)).isEmpty)
+              proxy.refuseNext("PutItem")
+              val row11 = JournalRow(pid, SequenceNumber(11L), deleted = false, Array(11.toByte), 11L)
+              Await.result(Source.single(row11).via(driver.singlePutJournalRowFlow).runWith(Sink.head), 30.seconds)
+              assert(proxy.trace.filter(_.operation == "PutItem").map(_.status) == Vector(503, 200))
+            }
+          }
+      }
+    }
+
+    "keep single-attempt lower deletes and ordinary retries with standard custom credentials and HTTP settings" in {
+      verifyCustomWirePath(
+        pidSuffix = "std-custom",
+        tag = "std",
+        headerKey = "x-ppd-control",
+        headerVal = "std-http",
+        requireProxy = clientVersion == ClientVersion.V1,
+        buildBlock = (proxyPort, fwdPort) =>
+          if (clientVersion == ClientVersion.V1)
+            s"""dynamo-db-client.endpoint = "http://dynamodb.proxy-test.invalid:8000/"
+               |dynamo-db-client.v1.aws-credentials-provider-provider-class-name = "${classOf[
+                CustomV1CredsProvider
+              ].getName}"
+               |dynamo-db-client.v1.client-configuration.proxy-host = "127.0.0.1"
+               |dynamo-db-client.v1.client-configuration.proxy-port = $fwdPort
+               |dynamo-db-client.v1.client-configuration.max-connections = 12
+               |dynamo-db-client.v1.client-configuration.headers."X-Ppd-Control" = "std-http"
+               |""".stripMargin
+          else
+            s"""dynamo-db-client.endpoint = "http://127.0.0.1:$proxyPort/"
+               |dynamo-db-client.v2.aws-credentials-provider-provider-class-name = "${classOf[
+                CustomV2CredsProvider
+              ].getName}"
+               |dynamo-db-client.v2.sync.max-connections = 12
+               |dynamo-db-client.v2.async.max-concurrency = 12
+               |dynamo-db-client.v2.headers."X-Ppd-Control" = ["std-http"]
+               |""".stripMargin
+      )
+    }
+
+    "route ordinary and one-attempt lower deletes through custom HTTP and builder customizer SPI despite retry sabotage" in {
+      verifyCustomWirePath(
+        pidSuffix = "spi-custom",
+        tag = "spi",
+        headerKey = "x-ppd-spi",
+        headerVal = "spi-applied",
+        requireProxy = true,
+        buildBlock = (_, _) => {
+          val spi = (clientVersion, clientType) match {
+            case (ClientVersion.V1, ClientType.Sync) =>
+              s"""dynamo-db-client.v1.aws-credentials-provider-provider-class-name = "${classOf[
+                  CustomV1CredsProvider
+                ].getName}"
+                 |dynamo-db-client.v1.sync-client-builder-customizer-class-name = "${classOf[
+                  SpiV1SyncBuilderCustomizer
+                ].getName}"""".stripMargin
+            case (ClientVersion.V1, ClientType.Async) =>
+              s"""dynamo-db-client.v1.aws-credentials-provider-provider-class-name = "${classOf[
+                  CustomV1CredsProvider
+                ].getName}"
+                 |dynamo-db-client.v1.async-client-builder-customizer-class-name = "${classOf[
+                  SpiV1AsyncBuilderCustomizer
+                ].getName}"""".stripMargin
+            case (ClientVersion.V2, ClientType.Sync) =>
+              s"""dynamo-db-client.v2.aws-credentials-provider-provider-class-name = "${classOf[
+                  CustomV2CredsProvider
+                ].getName}"
+                 |dynamo-db-client.v2.sync.http-client-builder-provider-class-name = "${classOf[
+                  SpiV2SyncHttpBuilderProvider
+                ].getName}"
+                 |dynamo-db-client.v2.sync.client-builder-customizer-class-name = "${classOf[
+                  SpiV2SyncBuilderCustomizer
+                ].getName}"""".stripMargin
+            case (ClientVersion.V2, ClientType.Async) =>
+              s"""dynamo-db-client.v2.aws-credentials-provider-provider-class-name = "${classOf[
+                  CustomV2CredsProvider
+                ].getName}"
+                 |dynamo-db-client.v2.async.http-client-builder-provider-class-name = "${classOf[
+                  SpiV2AsyncHttpBuilderProvider
+                ].getName}"
+                 |dynamo-db-client.v2.async.client-builder-customizer-class-name = "${classOf[
+                  SpiV2AsyncBuilderCustomizer
+                ].getName}"""".stripMargin
+            case other => fail(s"unexpected binding: $other")
+          }
+          s"""dynamo-db-client.endpoint = "http://dynamodb.proxy-test.invalid:8000/"\n$spi"""
+        }
+      )
+      if (clientVersion == ClientVersion.V2) {
+        assert(CustomTransportState.httpBuilds.get() == 2)
+        assert(CustomTransportState.dedicatedHttpCloses.get() == 1)
+      } else if (clientType == ClientType.Async) {
+        val execs = CustomTransportState.v1Executors.asScala.toVector
+        assert(execs.size == 2 && execs.forall(_.isShutdown))
+      }
+    }
+
+    "unwind dedicated custom HTTP transport immediately when the 2nd credentials acquisition fails" in {
+      import com.github.j5ik2o.pekko.persistence.dynamodb.journal.JournalRow
+      import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
+      import com.typesafe.config.ConfigFactory
+      import org.apache.pekko.stream.scaladsl.{ Sink, Source }
+      import scala.concurrent.Await
+      import scala.util.Try
+
+      withResource(new LowerDeleteReplyProxy(_dynamoDBPort))(_.close()) { proxy =>
+        CustomTransportState.reset(0, "fault", fail2nd = true)
+        val credsAndHttp = (clientVersion, clientType) match {
+          case (ClientVersion.V1, _) =>
+            s"""dynamo-db-client.v1.aws-credentials-provider-provider-class-name = "${classOf[
+                CustomV1CredsProvider
+              ].getName}""""
+          case (ClientVersion.V2, ClientType.Sync) =>
+            s"""dynamo-db-client.v2.aws-credentials-provider-provider-class-name = "${classOf[
+                CustomV2CredsProvider
+              ].getName}"
+               |dynamo-db-client.v2.sync.http-client-builder-provider-class-name = "${classOf[
+                SpiV2SyncHttpBuilderProvider
+              ].getName}"""".stripMargin
+          case (ClientVersion.V2, ClientType.Async) =>
+            s"""dynamo-db-client.v2.aws-credentials-provider-provider-class-name = "${classOf[
+                CustomV2CredsProvider
+              ].getName}"
+               |dynamo-db-client.v2.async.http-client-builder-provider-class-name = "${classOf[
+                SpiV2AsyncHttpBuilderProvider
+              ].getName}"""".stripMargin
+          case other => fail(s"unexpected binding: $other")
+        }
+        val cfg = ConfigFactory
+          .parseString(s"""
+            |dynamo-db-client.endpoint = "http://127.0.0.1:${proxy.port}/"
+            |dynamo-db-client.access-key-id = null
+            |dynamo-db-client.secret-access-key = null
+            |legacy-keys-enabled = false
+            |$credsAndHttp
+            |""".stripMargin).withFallback(system.settings.config.getConfig("j5ik2o.dynamo-db-journal"))
+        val ctx = JournalPluginContext(system, JournalPluginConfig.fromConfig(cfg))
+        withDao(ctx) { (driver, dao) =>
+          val pid = PersistenceId(s"spi-fault-$clientVersion-$clientType")
+          def key(n: Int) = {
+            val seq = SequenceNumber(n.toLong)
+            ctx.partitionKeyResolver.resolve(pid, seq).asString -> ctx.sortKeyResolver.resolve(pid, seq).asString
+          }
+          Seq(5, 10).foreach { n =>
+            val row = JournalRow(pid, SequenceNumber(n.toLong), deleted = false, Array(n.toByte), n.toLong)
+            Await.result(Source.single(row).via(driver.singlePutJournalRowFlow).runWith(Sink.head), 30.seconds)
+          }
+          val before5 = baseImage(key(5)).get
+          proxy.arm(None)
+          val result = Try(Await.result(dao.deleteMessages(pid, SequenceNumber(10)).runWith(Sink.head), 30.seconds))
+          assert(result.isFailure && !proxy.trace.exists(_.operation == "DeleteItem"))
+          assert(baseImage(key(5)).contains(before5))
+          if (clientVersion == ClientVersion.V2) {
+            assert(CustomTransportState.httpBuilds.get() == 2)
+            assert(CustomTransportState.dedicatedHttpCloses.get() == 1)
+          }
+          val highest = Await.result(driver.highestSequenceNr(pid, None, None).runWith(Sink.head), 30.seconds)
+          assert(highest.contains(10L))
+        }
+      }
+    }
+
+    "keep refusing a black-box custom client factory before any mutation even when customizer keys are configured" in {
+      import com.github.j5ik2o.pekko.persistence.dynamodb.journal.JournalRow
+      import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
+      import com.typesafe.config.{ ConfigFactory, ConfigValueFactory }
+      import org.apache.pekko.stream.scaladsl.{ Sink, Source }
+      import scala.concurrent.Await
+      import scala.util.Try
+
+      withResource(new LowerDeleteReplyProxy(_dynamoDBPort))(_.close()) { proxy =>
+        CustomTransportState.reset(0, "bb")
+        val (setting, factory) = clientFactorySetting
+        val extraCustomizer = (clientVersion, clientType) match {
+          case (ClientVersion.V1, ClientType.Sync) =>
+            s"""dynamo-db-client.v1.sync-client-builder-customizer-class-name = "${classOf[
+                SpiV1SyncBuilderCustomizer
+              ].getName}""""
+          case (ClientVersion.V1, ClientType.Async) =>
+            s"""dynamo-db-client.v1.async-client-builder-customizer-class-name = "${classOf[
+                SpiV1AsyncBuilderCustomizer
+              ].getName}""""
+          case (ClientVersion.V2, ClientType.Sync) =>
+            s"""dynamo-db-client.v2.sync.http-client-builder-provider-class-name = "${classOf[
+                SpiV2SyncHttpBuilderProvider
+              ].getName}""""
+          case (ClientVersion.V2, ClientType.Async) =>
+            s"""dynamo-db-client.v2.async.http-client-builder-provider-class-name = "${classOf[
+                SpiV2AsyncHttpBuilderProvider
+              ].getName}""""
+          case other => fail(s"unexpected binding: $other")
+        }
+        val cfg = ConfigFactory
+          .parseString(s"""
+            |dynamo-db-client.endpoint = "http://127.0.0.1:${proxy.port}/"
+            |legacy-keys-enabled = false
+            |$extraCustomizer
+            |""".stripMargin)
+          .withFallback(system.settings.config.getConfig("j5ik2o.dynamo-db-journal"))
+          .withValue(setting, ConfigValueFactory.fromAnyRef(factory))
+        RecordingJournalClients.withClients(system) { _ =>
+          val ctx = JournalPluginContext(system, JournalPluginConfig.fromConfig(cfg))
+          withDao(ctx) { (driver, dao) =>
+            val pid = PersistenceId(s"blackbox-plus-spi-$clientVersion-$clientType")
+            def key(n: Int) = {
+              val seq = SequenceNumber(n.toLong)
+              ctx.partitionKeyResolver.resolve(pid, seq).asString -> ctx.sortKeyResolver.resolve(pid, seq).asString
+            }
+            Seq(5, 10).foreach { n =>
+              val row = JournalRow(pid, SequenceNumber(n.toLong), deleted = false, Array(n.toByte), n.toLong)
+              Await.result(Source.single(row).via(driver.singlePutJournalRowFlow).runWith(Sink.head), 30.seconds)
+            }
+            val before = Vector(5, 10).map(n => baseImage(key(n)))
+            proxy.arm(None)
+            val result = Try(Await.result(dao.deleteMessages(pid, SequenceNumber(10)).runWith(Sink.head), 30.seconds))
+            assert(result.failed.toOption.exists(_.isInstanceOf[UnsupportedOperationException]), result)
+            assert(proxy.trace.map(_.operation) == Vector("Query"))
+            assert(Vector(5, 10).map(n => baseImage(key(n))) == before)
+          }
         }
       }
     }

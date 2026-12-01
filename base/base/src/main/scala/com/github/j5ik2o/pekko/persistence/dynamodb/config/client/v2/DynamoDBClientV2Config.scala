@@ -56,8 +56,28 @@ object DynamoDBClientV2Config extends LoggingSupport {
   val ExecutionInterceptorsProviderClassName =
     "com.github.j5ik2o.pekko.persistence.dynamodb.client.v2.ExecutionInterceptorsProvider"
 
+  private[dynamodb] val ExecutionInterceptorClassName =
+    "software.amazon.awssdk.core.interceptor.ExecutionInterceptor"
+  private[dynamodb] val HttpClientBuilderProviderClassName = "java.util.function.Function"
+  private[dynamodb] val ClientBuilderCustomizerClassName   = "java.util.function.Consumer"
+
   def fromConfig(config: Config, classNameValidation: Boolean, legacyConfigFormat: Boolean): DynamoDBClientV2Config = {
     logger.debug("config = {}", config)
+    val validateClientClasses = classNameValidation && isClassAvailable(RetryPolicyProviderClassName)
+    val syncSourceConfig      = config.getAs[Config](syncKey).getOrElse(ConfigFactory.empty())
+    val asyncSourceConfig =
+      if (legacyConfigFormat) config
+      else config.getAs[Config](asyncKey).getOrElse(ConfigFactory.empty())
+    requireClientBuilderCustomizers(
+      SyncClientConfig.httpClientBuilderProviderClassName(syncSourceConfig),
+      SyncClientConfig.clientBuilderCustomizerClassName(syncSourceConfig),
+      validateClientClasses
+    )
+    requireClientBuilderCustomizers(
+      AsyncClientConfig.httpClientBuilderProviderClassName(asyncSourceConfig),
+      AsyncClientConfig.clientBuilderCustomizerClassName(asyncSourceConfig),
+      validateClientClasses
+    )
     val result = DynamoDBClientV2Config(
       sourceConfig = config,
       dispatcherName = config.getAs[String](CommonConfigKeys.dispatcherNameKey),
@@ -81,7 +101,7 @@ object DynamoDBClientV2Config extends LoggingSupport {
           .requireClassByName(
             RetryPolicyProviderClassName,
             className,
-            classNameValidation
+            validateClientClasses
           )
       },
       retryMode = config.getAs[String](CommonConfigKeys.retryModeKey).map(s => RetryMode.withName(s.toUpperCase)),
@@ -90,7 +110,7 @@ object DynamoDBClientV2Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           ExecutionInterceptorsProviderClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       },
       executionInterceptorClassNames = {
@@ -98,7 +118,7 @@ object DynamoDBClientV2Config extends LoggingSupport {
         classNames
           .map(s =>
             ClassCheckUtils
-              .requireClassByName(V2CommonConfigDefaultValues.MetricPublisherClassName, s, classNameValidation)
+              .requireClassByName(ExecutionInterceptorClassName, s, validateClientClasses)
           ).toIndexedSeq
       },
       apiCallTimeout = config.getAs[FiniteDuration](apiCallTimeoutKey),
@@ -110,14 +130,14 @@ object DynamoDBClientV2Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           V2CommonConfigDefaultValues.MetricPublishersProviderClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       },
       metricPublisherClassNames = {
         val classNames = config.getAs[Seq[String]](V2CommonConfigKeys.metricPublisherClassNameKey).getOrElse(Seq.empty)
         classNames.map(s =>
           ClassCheckUtils
-            .requireClassByName(V2CommonConfigDefaultValues.MetricPublisherClassName, s, classNameValidation)
+            .requireClassByName(V2CommonConfigDefaultValues.MetricPublisherClassName, s, validateClientClasses)
         )
       },
       awsCredentialsProviderProviderClassName = {
@@ -127,7 +147,7 @@ object DynamoDBClientV2Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           V2CommonConfigDefaultValues.AwsCredentialsProviderProviderClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       },
       awsCredentialsProviderClassName = {
@@ -135,13 +155,42 @@ object DynamoDBClientV2Config extends LoggingSupport {
         ClassCheckUtils.requireClassByName(
           V2CommonConfigDefaultValues.AwsCredentialsProviderClassName,
           className,
-          classNameValidation
+          validateClientClasses
         )
       }
     )
     logger.debug("result = {}", result)
     result
   }
+
+  /** Validates the optional HTTP builder provider and client builder customizer of one v2 client kind. A class of
+    * another type is rejected as an IllegalArgumentException, and a name without a class as a ClassNotFoundException,
+    * both while the configuration is read.
+    */
+  private[dynamodb] def requireClientBuilderCustomizers(
+      httpClientBuilderProviderClassName: Option[String],
+      clientBuilderCustomizerClassName: Option[String],
+      classNameValidation: Boolean
+  ): Unit = {
+    httpClientBuilderProviderClassName.foreach { className =>
+      ClassCheckUtils.requireClassByName(HttpClientBuilderProviderClassName, className, classNameValidation)
+    }
+    clientBuilderCustomizerClassName.foreach { className =>
+      ClassCheckUtils.requireClassByName(ClientBuilderCustomizerClassName, className, classNameValidation)
+    }
+  }
+
+  /** Whether the expected types of this client version are on the classpath. Those types live in the v2 client module,
+    * which a deployment that selects another version does not carry; without that module the names of this version
+    * cannot be validated, and the missing module surfaces when that client is built.
+    */
+  private def isClassAvailable(className: String): Boolean =
+    try {
+      Class.forName(className, false, getClass.getClassLoader)
+      true
+    } catch {
+      case _: ClassNotFoundException => false
+    }
 }
 
 final case class DynamoDBClientV2Config(

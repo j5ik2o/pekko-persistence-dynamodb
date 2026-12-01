@@ -34,6 +34,16 @@ object AsyncClientConfig extends LoggingSupport {
   val http2MaxStreamsKey            = "http2-max-streams"
   val http2InitialWindowSizeKey     = "http2-initial-window-size"
   val http2HealthCheckPingPeriodKey = "http2-health-check-ping-period"
+  private[dynamodb] val httpClientBuilderProviderClassNameKey =
+    "http-client-builder-provider-class-name"
+  private[dynamodb] val clientBuilderCustomizerClassNameKey =
+    "client-builder-customizer-class-name"
+
+  private[dynamodb] def httpClientBuilderProviderClassName(sourceConfig: Config): Option[String] =
+    sourceConfig.getAs[String](httpClientBuilderProviderClassNameKey)
+
+  private[dynamodb] def clientBuilderCustomizerClassName(sourceConfig: Config): Option[String] =
+    sourceConfig.getAs[String](clientBuilderCustomizerClassNameKey)
 
   private val keyNames =
     Seq(
