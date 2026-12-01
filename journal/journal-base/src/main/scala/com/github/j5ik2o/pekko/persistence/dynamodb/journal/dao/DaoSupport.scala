@@ -162,6 +162,12 @@ trait DaoSupport {
     case object ScanFinish extends ScanDecision
     final case class ScanWait(failure: Option[Throwable]) extends ScanDecision
 
+    /** A remembered live number answered `Absent`: it has vanished, and the index is asked again before the loop
+      * re-reads the next remembered number. Rule 5 re-reads one live number between two index reads, so the drain of
+      * vanished numbers steps through the index instead of reading them all in one go.
+      */
+    case object ScanRereadIndex extends ScanDecision
+
     Source
       .unfoldAsync[LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]]](
         LoopState(Math.max(1, fromSequenceNr), Continue, Set.empty, Set.empty, Set.empty, 0, None)
@@ -237,30 +243,37 @@ trait DaoSupport {
             }
           }
 
-          val liveInRange = live.filter(n => n >= nextFrom && n <= toSequenceNr)
-          if (liveInRange.isEmpty) {
-            scanChunks(toSequenceNr)
-          } else {
-            val top = liveInRange.max
-            readOne(top).flatMap {
-              case StrongRowState.Live =>
-                Future.successful((ScanWait(waitFailure(Vector(top))), currentState()))
-              case StrongRowState.Unknown =>
-                rereads += 1
-                live -= top
-                unknown += top
-                Future.successful((ScanWait(waitFailure(Vector(top))), currentState()))
-              case StrongRowState.Absent =>
-                live -= top
-                absent += top
-                val remaining = live.filter(n => n >= nextFrom && n <= toSequenceNr)
-                if (remaining.nonEmpty) {
-                  Future.successful((ScanWait(waitFailure(remaining.toVector.sorted)), currentState()))
-                } else {
-                  scanChunks(toSequenceNr)
-                }
+          // Rule 5: re-read the remembered live numbers from the highest down until one answers `Live` or `Unknown`.
+          // A number that answers `Absent` has vanished (an earlier delete removed it), so the loop drops it from the
+          // remembered set and asks the index again before it re-reads the next remembered number (ScanRereadIndex).
+          // When no remembered number is left, nothing in the remembered set can still be a lag, and the loop goes on
+          // with `scanChunks` over the numbers that the index did not return.
+          def readRememberedLive(): Future[(ScanDecision, LoopState)] = {
+            val liveInRange = live.filter(n => n >= nextFrom && n <= toSequenceNr)
+            if (liveInRange.isEmpty) {
+              scanChunks(toSequenceNr)
+            } else {
+              val top = liveInRange.max
+              readOne(top).flatMap {
+                case StrongRowState.Live =>
+                  Future.successful((ScanWait(waitFailure(Vector(top))), currentState()))
+                case StrongRowState.Unknown =>
+                  rereads += 1
+                  live -= top
+                  unknown += top
+                  Future.successful((ScanWait(waitFailure(Vector(top))), currentState()))
+                case StrongRowState.Absent =>
+                  live -= top
+                  absent += top
+                  if (live.exists(n => n >= nextFrom && n <= toSequenceNr)) {
+                    Future.successful((ScanRereadIndex, currentState()))
+                  } else {
+                    scanChunks(toSequenceNr)
+                  }
+              }
             }
           }
+          readRememberedLive()
         }
 
         def retrieveBatch(): Future[Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]] = {
@@ -343,6 +356,17 @@ trait DaoSupport {
                 Some(
                   (
                     nextState.copy(from = nextFrom, control = Stop, pendingScanFrom = None),
+                    scala.collection.immutable.Seq.empty
+                  )
+                ): Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]
+              )
+            case (ScanRereadIndex, nextState) =>
+              // rule 5: one index read, then the next remembered number; the stall keeps running, because the index
+              // shows no new row by itself here.
+              Future.successful(
+                Some(
+                  (
+                    nextState.copy(from = nextFrom, control = Continue, pendingScanFrom = None),
                     scala.collection.immutable.Seq.empty
                   )
                 ): Option[(LoopState, scala.collection.immutable.Seq[Try[PersistentRepr]])]
