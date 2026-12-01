@@ -23,9 +23,10 @@ PYYAML_REASON = (
 
 CI = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
 # The job names carry the Scala line without the patch version, so that a patch upgrade keeps the names that the
-# branch protection requires (design of 1.5.0, section 1.4).
-SCALA_LINES = ("2.12", "2.13", "3.6")
-MATRIX = [f"test ({jdk}, {scala})" for jdk in (11, 17, 19) for scala in SCALA_LINES]
+# branch protection requires (design of 1.5.0, section 1.4; PPD 2.0.0 stage 2a drops Scala 2.12 and Java 11/19).
+SCALA_LINES = ("2.13", "3.6")
+JDK_VERSIONS = (17, 21, 25)
+MATRIX = [f"test ({jdk}, {scala})" for jdk in JDK_VERSIONS for scala in SCALA_LINES]
 MIMA = [f"mima ({scala})" for scala in SCALA_LINES]
 AISLOP_STEP = "Check aislop"
 # The selections that the changes job can make: tools/ also selects Scala, and quint is independent of both.
@@ -203,7 +204,7 @@ class PrCiRequiredTests(unittest.TestCase):
                 self.assertIn("::error::Required jobs did not complete as expected.", result.stdout)
 
     def test_fails_when_a_mima_job_failed(self):
-        self.answer(replaced(passed_jobs(), job(MIMA[2], "sbt mimaReportBinaryIssues",
+        self.answer(replaced(passed_jobs(), job(MIMA[-1], "sbt mimaReportBinaryIssues",
                                                 conclusion="failure", step_conclusion="failure")))
         result, reads = self.run_step()
         self.assertEqual(result.returncode, 1)
@@ -394,6 +395,22 @@ class CiJobNameTests(unittest.TestCase):
                                  f"jobs.{job_id}: scala of {combo} is not its scala-version without the patch")
                 names.append(render(job["name"], combo))
         self.assertEqual(sorted(names), sorted(MATRIX + MIMA))
+
+    def test_lint_and_mima_run_on_java_17_and_drop_scala_212(self):
+        jobs = yaml.safe_load(CI.read_text())["jobs"]
+        for job_id in ("lint", "mima"):
+            setup_java = [step for step in jobs[job_id]["steps"]
+                          if str(step.get("uses", "")).startswith("actions/setup-java@")]
+            self.assertEqual(len(setup_java), 1, f"jobs.{job_id} must configure actions/setup-java once")
+            self.assertEqual(str(setup_java[0]["with"].get("java-version")), "17",
+                             f"jobs.{job_id} must run on Java 17 for PPD 2.0.0")
+        self.assertEqual(jobs["test"]["strategy"]["matrix"]["jdk"], list(JDK_VERSIONS))
+        for job_id in ("test", "mima"):
+            matrix = jobs[job_id]["strategy"]["matrix"]
+            self.assertEqual(matrix["scala"], list(SCALA_LINES),
+                             f"jobs.{job_id} must drop Scala 2.12 and run only {list(SCALA_LINES)}")
+            include_scalas = [entry.get("scala") for entry in matrix.get("include", [])]
+            self.assertNotIn("2.12", include_scalas, f"jobs.{job_id} matrix.include still lists Scala 2.12")
 
 
 if __name__ == "__main__":

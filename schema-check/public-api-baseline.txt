@@ -1,10 +1,6 @@
 # Public declarations of the published modules. The check fails on removed or unregistered declarations.
 # Format: module<TAB>path<TAB>owner<TAB>declaration
 # Regenerate with: sbt "schema-check/runMain com.github.j5ik2o.pekko.persistence.dynamodb.schemacheck.ApiBaseline <repo-root> schema-check/public-api-baseline.txt"
-base	base/base/src/main/scala-2.11/org/apache/pekko/stream/scaladsl/SourceUtils.scala		object SourceUtils
-base	base/base/src/main/scala-2.11/org/apache/pekko/stream/scaladsl/SourceUtils.scala	SourceUtils	def lazySource[T, M](create: () => Source[T, M]): Source[T, Future[M]]
-base	base/base/src/main/scala-2.12/org/apache/pekko/stream/scaladsl/SourceUtils.scala		object SourceUtils
-base	base/base/src/main/scala-2.12/org/apache/pekko/stream/scaladsl/SourceUtils.scala	SourceUtils	def lazySource[T, M](create: () => Source[T, M]): Source[T, Future[M]]
 base	base/base/src/main/scala-2.13/org/apache/pekko/stream/scaladsl/SourceUtils.scala		object SourceUtils
 base	base/base/src/main/scala-2.13/org/apache/pekko/stream/scaladsl/SourceUtils.scala	SourceUtils	def lazySource[T, M](create: () => Source[T, M]): Source[T, Future[M]]
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/client/CapabilityMatrix.scala		object CapabilityMatrix

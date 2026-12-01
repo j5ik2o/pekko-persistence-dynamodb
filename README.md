@@ -23,7 +23,7 @@ NOTE: This plugin is derived from [dnvriend/akka-persistence-jdbc](https://githu
 
 ## Programming Language Support
 
-Java 11, 17, or 19. Scala 2.12.x, 2.13.x, or 3.x.x.
+Java 17, 21, or 25. Scala 2.13.x or 3.x.x.
 
 ## User's Guide
 

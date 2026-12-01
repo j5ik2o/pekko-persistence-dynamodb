@@ -20,7 +20,7 @@ Since version 1.7.x, the query plugin was discontinued. You can't get throughput
 
 ### Programming Language Support
 
-Java 11, 17, or 19. Scala 2.12.x, 2.13.x, or 3.x.x.
+Java 17, 21, or 25. Scala 2.13.x or 3.x.x.
 
 ### Akka Support
 

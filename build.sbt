@@ -22,7 +22,6 @@ ThisBuild / scmInfo := Some(
 )
 ThisBuild / scalaVersion := Versions.scala213Version
 ThisBuild / crossScalaVersions := Seq(
-  Versions.scala212Version,
   Versions.scala213Version,
   Versions.scala3Version
 )
@@ -39,14 +38,14 @@ def extraFlags(scalaVer: String): Seq[String] =
       Seq(
         "-source:3.0-migration",
         "-Xignore-scala2-macros",
-        "-Xtarget:8",
+        "-release:17",
         "-Wunused:all"
       )
     case Some((2, _)) =>
       Seq(
         "-language:_",
         "-Ydelambdafy:method",
-        "-target:jvm-1.8",
+        "-release:17",
         "-Yrangepos",
         "-Ywarn-unused"
       )
@@ -110,17 +109,7 @@ lazy val test = (project in file("test"))
         .exclude("org.seasar.util", "s2util"),
       ("com.github.j5ik2o" %% "docker-controller-scala-dynamodb-local" % "1.15.34")
         .exclude("org.seasar.util", "s2util")
-    ),
-    libraryDependencies ++= {
-      CrossVersion.partialVersion(scalaVersion.value) match {
-        case Some((2L, scalaMajor)) if scalaMajor == 12 =>
-          Seq(
-            scalaLangModules.scalaCollectionCompat
-          )
-        case _ =>
-          Seq.empty
-      }
-    }
+    )
   )
 
 lazy val `schema-check` = (project in file("schema-check"))
@@ -136,16 +125,6 @@ lazy val `schema-check` = (project in file("schema-check"))
     libraryDependencies ++= Seq(
       scalatest.scalatest(scalaTest32Version) % Test
     ),
-    libraryDependencies ++= {
-      CrossVersion.partialVersion(scalaVersion.value) match {
-        case Some((2L, scalaMajor)) if scalaMajor == 12 =>
-          Seq(
-            scalaLangModules.scalaCollectionCompat
-          )
-        case _ =>
-          Seq.empty
-      }
-    },
     Test / javaOptions += s"-Drepo.root=${baseDirectory.value.getParentFile.getAbsolutePath}",
     Test / unmanagedSources += baseDirectory.value.getParentFile / "project" / "ModuleBoundaryCheck.scala"
   )
@@ -165,17 +144,7 @@ lazy val `base` = (project in file("base/base"))
       slf4j.julToSlf4J                        % Test,
       pekko.streamTestkit(pekkoVersion)       % Test,
       scalatest.scalatest(scalaTest32Version) % Test
-    ),
-    libraryDependencies ++= {
-      CrossVersion.partialVersion(scalaVersion.value) match {
-        case Some((2L, scalaMajor)) if scalaMajor == 12 =>
-          Seq(
-            scalaLangModules.scalaCollectionCompat
-          )
-        case _ =>
-          Seq.empty
-      }
-    }
+    )
   ).dependsOn(test % "test->compile")
 
 lazy val `base-v1` = (project in file("base/base-v1"))
