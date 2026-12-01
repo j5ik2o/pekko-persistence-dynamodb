@@ -396,6 +396,28 @@ final class WriteJournalDaoQueueSpec extends AnyFreeSpec with Matchers with Befo
     }
   }
 
+  "fail with queue-buffer-size = 0 reports a full queue without the dropnew 2.0.0 wording" in {
+    val driver = new BlockingJournalRowWriteDriver(system)
+    val dao    = newDao(driver, bufferSize = 0, overflowStrategy = Some("fail"))
+    try {
+      val _ = dao.putMessages(Seq(row)).runWith(Sink.head)
+      Await.result(driver.started, 10.seconds)
+
+      val overflow = Vector.fill(10)(dao.putMessages(Seq(row)).runWith(Sink.head))
+      val failure  = awaitQueueFullFailure(overflow)
+
+      failure.bufferSize shouldBe 0
+      failure.getCause shouldBe a[BufferOverflowException]
+      val message = failure.getMessage
+      message should include("(0 elements)")
+      message should not include """queue-overflow-strategy = "dropnew""""
+      message should not include "reads as 1"
+    } finally {
+      driver.release()
+      dao.dispose()
+    }
+  }
+
   for (n <- Seq(1, 8)) {
     val writeParallelism = 16
     val k                = n + writeParallelism + 10

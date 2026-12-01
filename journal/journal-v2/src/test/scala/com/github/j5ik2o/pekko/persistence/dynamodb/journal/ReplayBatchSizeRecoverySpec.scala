@@ -152,7 +152,8 @@ final class ReplayBatchSizeRecoverySpec extends AnyFreeSpec with Matchers with D
       causes(error.cause).exists {
         case e: IllegalArgumentException =>
           Option(e.getMessage).exists { message =>
-            message.contains("replay-batch-size must be greater than 0") && message.contains(n.toString)
+            message.contains(s"replay-batch-size must be greater than 0, but was [$n]") ||
+            message.contains(s"replay-batch-size must be greater than 0, but was $n.")
           }
         case _ => false
       }
