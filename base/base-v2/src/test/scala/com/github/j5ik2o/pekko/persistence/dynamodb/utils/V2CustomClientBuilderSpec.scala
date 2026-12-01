@@ -180,6 +180,20 @@ object V2CustomClientBuilderSpec {
       builder.addPlugin(RetryEnablingPlugin)
     }
   }
+
+  final class BuildFailingV2SyncCustomizer extends Consumer[DynamoDbClientBuilder] {
+    override def accept(builder: DynamoDbClientBuilder): Unit = {
+      syncCustomizerCalls.incrementAndGet()
+      builder.httpClientBuilder(ApacheHttpClient.builder())
+    }
+  }
+
+  final class BuildFailingV2AsyncCustomizer extends Consumer[DynamoDbAsyncClientBuilder] {
+    override def accept(builder: DynamoDbAsyncClientBuilder): Unit = {
+      asyncCustomizerCalls.incrementAndGet()
+      builder.httpClientBuilder(NettyNioAsyncHttpClient.builder())
+    }
+  }
 }
 
 final class V2CustomClientBuilderSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll {
@@ -505,6 +519,58 @@ final class V2CustomClientBuilderSpec extends AnyFreeSpec with Matchers with Bef
             |""".stripMargin
         )
       }
+    }
+
+    "unwinds the ordinary sync HTTP client when builder.build() fails after customizer runs" in {
+      resetCounters()
+      val syncCfg = parseClientConfig(
+        s"""
+           |client-version = "v2"
+           |client-type = "sync"
+           |endpoint = "http://127.0.0.1:8000/"
+           |region = "ap-northeast-1"
+           |v2 {
+           |  aws-credentials-provider-provider-class-name = "${classOf[CustomV2CredentialsProviderProvider].getName}"
+           |  sync {
+           |    http-client-builder-provider-class-name = "${classOf[CountingSyncHttpBuilderProvider].getName}"
+           |    client-builder-customizer-class-name = "${classOf[BuildFailingV2SyncCustomizer].getName}"
+           |  }
+           |}
+           |""".stripMargin
+      )
+      an[IllegalArgumentException] should be thrownBy {
+        val client = V2ClientUtils.createV2SyncClient(new TestPluginContext(syncCfg), "j5ik2o.dynamo-db-journal")
+        client.close()
+      }
+      syncCustomizerCalls.get() shouldBe 1
+      syncHttpBuilds.get() shouldBe 1
+      syncHttpCloses.get() shouldBe 1
+    }
+
+    "unwinds the ordinary async HTTP client when builder.build() fails after customizer runs" in {
+      resetCounters()
+      val asyncCfg = parseClientConfig(
+        s"""
+           |client-version = "v2"
+           |client-type = "async"
+           |endpoint = "http://127.0.0.1:8000/"
+           |region = "ap-northeast-1"
+           |v2 {
+           |  aws-credentials-provider-provider-class-name = "${classOf[CustomV2CredentialsProviderProvider].getName}"
+           |  async {
+           |    http-client-builder-provider-class-name = "${classOf[CountingAsyncHttpBuilderProvider].getName}"
+           |    client-builder-customizer-class-name = "${classOf[BuildFailingV2AsyncCustomizer].getName}"
+           |  }
+           |}
+           |""".stripMargin
+      )
+      an[IllegalArgumentException] should be thrownBy {
+        val client = V2ClientUtils.createV2AsyncClient(new TestPluginContext(asyncCfg))
+        client.close()
+      }
+      asyncCustomizerCalls.get() shouldBe 1
+      asyncHttpBuilds.get() shouldBe 1
+      asyncHttpCloses.get() shouldBe 1
     }
   }
 }
