@@ -25,10 +25,6 @@ import scala.util.Random
 
 object QueueOverflowStrategySettingSpec {
 
-  /** The notice for `dropnew`, word for word as section 3.4 of the 1.5.0 design writes it. */
-  val DropNewNotice: String =
-    "queue-overflow-strategy = \"dropnew\" keeps the same meaning in pekko-persistence-dynamodb 2.0.0, so you do not need to change this setting. Pekko deprecates OverflowStrategy.dropNew, which 1.x uses for this value, and 2.0.0 uses Source.queue(n), which Pekko documents as having the same semantics."
-
   /** The names that 1.4.0 compared a value with: `getSimpleName` of the six strategies of Pekko. */
   val OldNames: Seq[String] = Seq("DropHead", "DropTail", "DropBuffer", "DropNew", "Fail", "Backpressure")
 
@@ -156,8 +152,8 @@ object QueueOverflowStrategySettingSpec {
   /** A name that 1.4.0 used, as `name` of the type of PPD writes it. */
   def settingName(oldName: String): String = oldName.toLowerCase(Locale.ROOT)
 
-  def chosenName(answer: Either[String, (QueueOverflowStrategy, Option[String])]): Option[String] =
-    answer.toOption.map(_._1.name)
+  def chosenName(answer: Either[String, QueueOverflowStrategy]): Option[String] =
+    answer.toOption.map(_.name)
 }
 
 /** `queue-overflow-strategy` of 1.5.0 (design sections 3.4, 3.5, 6.1 I2 and I3, tests T1 to T3). Since stage 1 of 2.0.0
@@ -201,10 +197,9 @@ final class QueueOverflowStrategySettingSpec extends AnyFreeSpec with Matchers {
             kelvinBoth += 1
 
           answer match {
-            // P3: the notice comes with DropNew only, and it is the text of section 3.4
-            case Right((strategy, notice)) =>
-              if (strategy == QueueOverflowStrategy.DropNew) notice shouldBe Some(DropNewNotice)
-              else notice shouldBe None
+            // P3: in 2.0.0 every accepted value returns its QueueOverflowStrategy directly without a migration notice
+            case Right(strategy) =>
+              Types.map(_._2) should contain(strategy)
             // P4: the refusal names the value and the six values that are accepted
             case Left(message) =>
               message should include(value)
@@ -236,14 +231,13 @@ final class QueueOverflowStrategySettingSpec extends AnyFreeSpec with Matchers {
       }
     }
 
-    "returns each of the six types of PPD for its value in any case, with the notice for dropnew only" in {
+    "returns each of the six types of PPD for its value in any case, without any notice in 2.0.0" in {
       Types.foreach { case (value, strategy) =>
         withClue(s"value $value:") {
           strategy.name shouldBe value
-          val notice = if (value == "dropnew") Some(DropNewNotice) else None
           Seq(value, value.toUpperCase(Locale.ROOT), value.capitalize).foreach { written =>
             withClue(s"written ${show(written)}:") {
-              QueueOverflowStrategySetting.parse(written) shouldBe Right((strategy, notice))
+              QueueOverflowStrategySetting.parse(written) shouldBe Right(strategy)
             }
           }
         }
@@ -271,12 +265,12 @@ final class QueueOverflowStrategySettingSpec extends AnyFreeSpec with Matchers {
       }
     }
 
-    "T3: the notice for dropnew says that the value keeps its meaning in 2.0.0 and recommends nothing else" in {
-      val notice = QueueOverflowStrategySetting.parse("dropnew").toOption.flatMap(_._2)
-      notice shouldBe Some(DropNewNotice)
-      Seq("2.0.0", "same meaning", "do not need to change").foreach(text => notice.get should include(text))
-      Seq("backpressure", "JournalWriteQueueBusyException", "stops working").foreach { text =>
-        notice.get.toLowerCase(Locale.ROOT) should not include text.toLowerCase(Locale.ROOT)
+    "T3: dropnew and all other five values return Right(strategy) with no migration notice in 2.0.0" in {
+      Types.foreach { case (value, expected) =>
+        withClue(s"value $value:") {
+          val parsed: Either[String, QueueOverflowStrategy] = QueueOverflowStrategySetting.parse(value)
+          parsed shouldBe Right(expected)
+        }
       }
     }
   }

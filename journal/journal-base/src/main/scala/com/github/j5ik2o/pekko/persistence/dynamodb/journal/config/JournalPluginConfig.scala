@@ -171,11 +171,8 @@ object JournalPluginConfig extends LoggingSupport {
       queueBufferSize = queueBufferSize,
       queueOverflowStrategy = {
         QueueOverflowStrategySetting.parse(config.as[String](queueOverflowStrategyKey)) match {
-          case Right((strategy, notice)) =>
-            notice.foreach(message => logger.warn(message))
-            strategy
-          case Left(message) =>
-            throw new IllegalArgumentException(message)
+          case Right(strategy) => strategy
+          case Left(message)   => throw new IllegalArgumentException(message)
         }
       },
       queueParallelism = config.as[Int](queueParallelismKey),

@@ -150,8 +150,12 @@ final class ReplayBatchSizeRecoverySpec extends AnyFreeSpec with Matchers with D
   private def refusedInTheLog(attempt: Attempt, n: Int): Boolean =
     attempt.errors.exists { error =>
       causes(error.cause).exists {
-        case e: IllegalArgumentException => Option(e.getMessage).exists(_.contains(refusal(n)))
-        case _                           => false
+        case e: IllegalArgumentException =>
+          Option(e.getMessage).exists { message =>
+            message.contains(s"replay-batch-size must be greater than 0, but was [$n]") ||
+            message.contains(s"replay-batch-size must be greater than 0, but was $n.")
+          }
+        case _ => false
       }
     }
 
@@ -165,7 +169,7 @@ final class ReplayBatchSizeRecoverySpec extends AnyFreeSpec with Matchers with D
       minusOne.recovered shouldBe None
     }
 
-    "-1: the event stream carries an error caused by the IllegalArgumentException of section 4.4" in {
+    "-1: the event stream carries an error caused by IllegalArgumentException mentioning replay-batch-size must be greater than 0 and -1" in {
       withClue(s"errors: ${minusOne.errors.map(e => s"${e.message} / ${causes(e.cause)}")}") {
         refusedInTheLog(minusOne, -1) shouldBe true
       }
@@ -175,7 +179,7 @@ final class ReplayBatchSizeRecoverySpec extends AnyFreeSpec with Matchers with D
       zero.recovered shouldBe None
     }
 
-    "0: the event stream carries an error caused by the IllegalArgumentException of section 4.4" in {
+    "0: the event stream carries an error caused by IllegalArgumentException mentioning replay-batch-size must be greater than 0 and 0" in {
       withClue(s"errors: ${zero.errors.map(e => s"${e.message} / ${causes(e.cause)}")}") {
         refusedInTheLog(zero, 0) shouldBe true
       }

@@ -151,7 +151,7 @@ final class JournalQueryPagesSpec extends AnyFreeSpec with Matchers with BeforeA
         override def query(q: Operation.Query): Source[OperationResult, NotUsed] = {
           val index    = attempts.getAndIncrement()
           val response = if (index == 1 && recover) Source.single(emptyPage) else Source.failed(failure)
-          response.watchTermination() { (_, completion) =>
+          response.watchTermination { (_, completion) =>
             stopped(index).success(completion)
             NotUsed
           }

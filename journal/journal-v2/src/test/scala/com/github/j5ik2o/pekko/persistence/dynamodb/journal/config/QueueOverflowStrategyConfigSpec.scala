@@ -28,12 +28,6 @@ import scala.jdk.CollectionConverters._
 
 object QueueOverflowStrategyConfigSpec {
 
-  /** The notice for `dropnew`, word for word as section 3.4 of the 1.5.0 design writes it. journal-base's
-    * `QueueOverflowStrategySettingSpec` pins the same text for `QueueOverflowStrategySetting.parse`.
-    */
-  val DropNewNotice: String =
-    "queue-overflow-strategy = \"dropnew\" keeps the same meaning in pekko-persistence-dynamodb 2.0.0, so you do not need to change this setting. Pekko deprecates OverflowStrategy.dropNew, which 1.x uses for this value, and 2.0.0 uses Source.queue(n), which Pekko documents as having the same semantics."
-
   private lazy val defaults: Config = ConfigFactory.load().getConfig("j5ik2o.dynamo-db-journal")
 
   /** The journal configuration of reference.conf with the given settings in front. */
@@ -151,29 +145,20 @@ final class QueueOverflowStrategyConfigSpec extends AnyFreeSpec with Matchers {
       thrown.getMessage shouldBe QueueOverflowStrategySetting.parse(value).left.toOption.get
     }
 
-    "T4: dropnew logs one WARN, the notice of section 3.4" in {
-      val (config, events) =
-        logged(JournalPluginConfig.fromConfig(journalConfig("""queue-overflow-strategy = "dropnew"""")))
-      config.queueOverflowStrategy shouldBe QueueOverflowStrategy.DropNew
-      warnings(events) shouldBe Seq(DropNewNotice)
+    "T4: the capture sees a WARN logged on JournalPluginConfig's logger" in {
+      val probeMessage = "probe warn for QueueOverflowStrategyConfigSpec appender check"
+      val (_, events) = logged {
+        LoggerFactory.getLogger(JournalPluginConfig.getClass).warn(probeMessage)
+      }
+      warnings(events) shouldBe Seq(probeMessage)
     }
 
-    "T4: the WARN for dropnew is the notice that QueueOverflowStrategySetting.parse returns" in {
-      val (_, events) = logged(JournalPluginConfig.fromConfig(journalConfig("""queue-overflow-strategy = "dropnew"""")))
-      warnings(events) shouldBe QueueOverflowStrategySetting.parse("dropnew").toOption.flatMap(_._2).toList
-    }
-
-    "T4: the capture sees the WARN that fromConfig logs for dropnew (holds on 1.4.0)" in {
-      val (_, events) = logged(JournalPluginConfig.fromConfig(journalConfig("""queue-overflow-strategy = "dropnew"""")))
-      warnings(events) should not be empty
-    }
-
-    "T4: the other five values log no WARN (holds on 1.4.0)" in {
-      Seq("drophead", "droptail", "dropbuffer", "fail", "backpressure").foreach { value =>
+    "T4: dropnew and the other five values log no WARN in 2.0.0" in {
+      Types.foreach { case (value, expectedStrategy) =>
         withClue(s"queue-overflow-strategy = $value:") {
           val (config, events) =
             logged(JournalPluginConfig.fromConfig(journalConfig(s"""queue-overflow-strategy = "$value"""")))
-          config.queueOverflowStrategy.name shouldBe value
+          config.queueOverflowStrategy shouldBe expectedStrategy
           warnings(events) shouldBe empty
         }
       }
