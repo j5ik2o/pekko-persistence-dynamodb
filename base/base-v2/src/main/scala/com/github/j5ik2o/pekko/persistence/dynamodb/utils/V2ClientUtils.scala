@@ -49,18 +49,14 @@ object V2ClientUtils extends LoggingSupport {
       logger.warn(
         s"Please set a dispatcher name defined by you to `${configRootPath}.dynamo-db-client.v2.dispatcher-name` if you are using the AWS-SDK API for blocking I/O"
       )
-    val javaSyncClientV2 = V2ClientBuilderUtils
-      .setupSync(pluginContext)
-      .build()
+    val javaSyncClientV2 = V2ClientBuilderUtils.buildSync(pluginContext)
     javaSyncClientV2
   }
 
   def createV2AsyncClient(
       pluginContext: PluginContext
   ): JavaDynamoDbAsyncClient = {
-    val javaAsyncClientV2 = V2ClientBuilderUtils
-      .setupAsync(pluginContext)
-      .build()
+    val javaAsyncClientV2 = V2ClientBuilderUtils.buildAsync(pluginContext)
     javaAsyncClientV2
   }
 

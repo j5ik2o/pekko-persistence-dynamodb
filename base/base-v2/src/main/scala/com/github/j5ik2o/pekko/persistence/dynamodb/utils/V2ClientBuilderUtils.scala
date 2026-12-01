@@ -38,81 +38,112 @@ object V2ClientBuilderUtils {
   def setupSync(
       pluginContext: PluginContext
   ): DynamoDbClientBuilder = {
-    import pluginContext._
     val httpClient: SdkHttpClient = V2HttpClientBuilderUtils.resolveSyncHttpClientBuilder(pluginContext).build()
     V2HttpClientBuilderUtils.buildUnwinding(httpClient) {
-      val clientOverrideConfiguration: ClientOverrideConfiguration =
-        V2ClientOverrideConfigurationBuilderUtils.setup(pluginContext).build()
-
-      val builder = DynamoDbClient.builder().httpClient(httpClient).overrideConfiguration(clientOverrideConfiguration)
-
-      (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
-        case (Some(a), Some(s)) =>
-          builder.credentialsProvider(
-            StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
-          )
-        case _ =>
-          val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
-          awsCredentialsProviderProvider.create.foreach { cp =>
-            builder.credentialsProvider(cp)
-          }
-      }
-      pluginConfig.clientConfig.endpoint.foreach { ep =>
-        builder.endpointOverride(URI.create(ep))
-      }
-      pluginConfig.clientConfig.region.foreach { r =>
-        builder.region(Region.of(r))
-      }
-      SyncClientConfig
-        .clientBuilderCustomizerClassName(pluginConfig.clientConfig.v2ClientConfig.syncClientConfig.sourceConfig)
-        .foreach { className =>
-          pluginContext
-            .newDynamicAccessor[Consumer[DynamoDbClientBuilder]]()
-            .createThrow(className)
-            .accept(builder)
-        }
-      builder
+      configureSync(pluginContext, httpClient)
     }
   }
 
   def setupAsync(pluginContext: PluginContext): DynamoDbAsyncClientBuilder = {
-    import pluginContext._
     val httpClient: SdkAsyncHttpClient = V2HttpClientBuilderUtils.resolveAsyncHttpClientBuilder(pluginContext).build()
     V2HttpClientBuilderUtils.buildUnwinding(httpClient) {
-      val clientOverrideConfiguration: ClientOverrideConfiguration = V2ClientOverrideConfigurationBuilderUtils
-        .setup(pluginContext)
-        .build()
-
-      val builder =
-        DynamoDbAsyncClient.builder().httpClient(httpClient).overrideConfiguration(clientOverrideConfiguration)
-
-      (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
-        case (Some(a), Some(s)) =>
-          builder.credentialsProvider(
-            StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
-          )
-        case _ =>
-          val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
-          awsCredentialsProviderProvider.create.foreach { cp =>
-            builder.credentialsProvider(cp)
-          }
-      }
-      pluginConfig.clientConfig.endpoint.foreach { ep =>
-        builder.endpointOverride(URI.create(ep))
-      }
-      pluginConfig.clientConfig.region.foreach { r =>
-        builder.region(Region.of(r))
-      }
-      AsyncClientConfig
-        .clientBuilderCustomizerClassName(pluginConfig.clientConfig.v2ClientConfig.asyncClientConfig.sourceConfig)
-        .foreach { className =>
-          pluginContext
-            .newDynamicAccessor[Consumer[DynamoDbAsyncClientBuilder]]()
-            .createThrow(className)
-            .accept(builder)
-        }
-      builder
+      configureAsync(pluginContext, httpClient)
     }
+  }
+
+  /** Builds the ordinary sync client. The SDK build runs inside the rollback scope of its HTTP client, so a failure of
+    * `build()` — for example a customizer that supplies a second HTTP client, or a plugin the SDK rejects — closes the
+    * HTTP client it was built with instead of leaking it. A successful build transfers the ownership of the HTTP client
+    * to the returned client, which the SDK closes when the client is closed.
+    */
+  private[dynamodb] def buildSync(pluginContext: PluginContext): DynamoDbClient = {
+    val httpClient: SdkHttpClient = V2HttpClientBuilderUtils.resolveSyncHttpClientBuilder(pluginContext).build()
+    V2HttpClientBuilderUtils.buildUnwinding(httpClient) {
+      configureSync(pluginContext, httpClient).build()
+    }
+  }
+
+  /** Builds the ordinary async client in the same way as [[buildSync]]. */
+  private[dynamodb] def buildAsync(pluginContext: PluginContext): DynamoDbAsyncClient = {
+    val httpClient: SdkAsyncHttpClient = V2HttpClientBuilderUtils.resolveAsyncHttpClientBuilder(pluginContext).build()
+    V2HttpClientBuilderUtils.buildUnwinding(httpClient) {
+      configureAsync(pluginContext, httpClient).build()
+    }
+  }
+
+  private def configureSync(pluginContext: PluginContext, httpClient: SdkHttpClient): DynamoDbClientBuilder = {
+    import pluginContext._
+    val clientOverrideConfiguration: ClientOverrideConfiguration =
+      V2ClientOverrideConfigurationBuilderUtils.setup(pluginContext).build()
+
+    val builder = DynamoDbClient.builder().httpClient(httpClient).overrideConfiguration(clientOverrideConfiguration)
+
+    (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
+      case (Some(a), Some(s)) =>
+        builder.credentialsProvider(
+          StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
+        )
+      case _ =>
+        val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
+        awsCredentialsProviderProvider.create.foreach { cp =>
+          builder.credentialsProvider(cp)
+        }
+    }
+    pluginConfig.clientConfig.endpoint.foreach { ep =>
+      builder.endpointOverride(URI.create(ep))
+    }
+    pluginConfig.clientConfig.region.foreach { r =>
+      builder.region(Region.of(r))
+    }
+    SyncClientConfig
+      .clientBuilderCustomizerClassName(pluginConfig.clientConfig.v2ClientConfig.syncClientConfig.sourceConfig)
+      .foreach { className =>
+        pluginContext
+          .newDynamicAccessor[Consumer[DynamoDbClientBuilder]]()
+          .createThrow(className)
+          .accept(builder)
+      }
+    builder
+  }
+
+  private def configureAsync(
+      pluginContext: PluginContext,
+      httpClient: SdkAsyncHttpClient
+  ): DynamoDbAsyncClientBuilder = {
+    import pluginContext._
+    val clientOverrideConfiguration: ClientOverrideConfiguration = V2ClientOverrideConfigurationBuilderUtils
+      .setup(pluginContext)
+      .build()
+
+    val builder =
+      DynamoDbAsyncClient.builder().httpClient(httpClient).overrideConfiguration(clientOverrideConfiguration)
+
+    (pluginConfig.clientConfig.accessKeyId, pluginConfig.clientConfig.secretAccessKey) match {
+      case (Some(a), Some(s)) =>
+        builder.credentialsProvider(
+          StaticCredentialsProvider.create(AwsBasicCredentials.create(a, s))
+        )
+      case _ =>
+        val awsCredentialsProviderProvider = AwsCredentialsProviderProvider.create(pluginContext)
+        awsCredentialsProviderProvider.create.foreach { cp =>
+          builder.credentialsProvider(cp)
+        }
+    }
+    pluginConfig.clientConfig.endpoint.foreach { ep =>
+      builder.endpointOverride(URI.create(ep))
+    }
+    pluginConfig.clientConfig.region.foreach { r =>
+      builder.region(Region.of(r))
+    }
+    AsyncClientConfig
+      .clientBuilderCustomizerClassName(pluginConfig.clientConfig.v2ClientConfig.asyncClientConfig.sourceConfig)
+      .foreach { className =>
+        pluginContext
+          .newDynamicAccessor[Consumer[DynamoDbAsyncClientBuilder]]()
+          .createThrow(className)
+          .accept(builder)
+      }
+    builder
   }
 
 }
