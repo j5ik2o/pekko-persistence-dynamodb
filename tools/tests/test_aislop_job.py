@@ -24,9 +24,10 @@ CHECKOUT = "actions/checkout@v5"
 DOWNLOAD = "actions/download-artifact@v4"
 VERIFY = "Check out the verified test merge"
 SETUP_NODE = "actions/setup-node@v4"
+VERIFY_BOOTSTRAP = "j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v8"
 INSTALL = "npm ci"
 CHECK = "Check aislop"
-STEP_ORDER = [CHECKOUT, DOWNLOAD, VERIFY, SETUP_NODE, INSTALL, CHECK]
+STEP_ORDER = [CHECKOUT, DOWNLOAD, VERIFY, SETUP_NODE, VERIFY_BOOTSTRAP, INSTALL, CHECK]
 # Any other job key can skip the job (if), hide its failure (continue-on-error) or change its name (strategy).
 JOB_KEYS = {"name", "needs", "runs-on", "timeout-minutes", "permissions", "steps"}
 CANONICAL_TESTS = re.compile(r"test:aislop|aislop-check-bootstrap\.mjs\s+test\b")
@@ -95,6 +96,12 @@ class AislopJobTests(unittest.TestCase):
     def test_sets_up_node_as_the_quint_job_does(self):
         # Both jobs install the same package.json.
         self.assertEqual(self.step(SETUP_NODE), self.step(SETUP_NODE, job="quint"))
+
+    def test_verifies_the_bootstrap_copy_and_pin_before_installing_dependencies(self):
+        # The external verify action (j5ik2o/ci#52) must run right after setup-node
+        # and before npm ci, with no keys (such as if or continue-on-error) that can
+        # skip or soften it.
+        self.assertEqual(self.step(VERIFY_BOOTSTRAP), {"uses": VERIFY_BOOTSTRAP})
 
     def test_installs_the_locked_dependencies_and_fails_when_that_fails(self):
         install = self.step(INSTALL)
