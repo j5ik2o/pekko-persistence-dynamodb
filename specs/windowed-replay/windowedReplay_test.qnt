@@ -53,7 +53,7 @@ module windowedReplay_test {
       and requestedTo == 3 and 2 <= requestedTo and wKnownGap and not(R8anyFull)))
 
   // Multiple live rows (1 and 2) are remembered in kp. After CAP waits, vanish deletes both.
-  // GallMem drains both vanished remembered rows in the same step and succeeds instead of
+  // GallMem drains both vanished remembered rows without waiting and succeeds instead of
   // failing with recovery-event-timeout on an Absent row.
   action vanishAll(k: int): bool = all {
     (phase == Reading or phase == Waiting) and isGallMem(ver) and not(vanished),

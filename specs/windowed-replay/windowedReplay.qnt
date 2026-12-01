@@ -199,10 +199,11 @@ module windowedReplay {
     val nextFrom = if (last == -1) from else last + 1
     // DaoSupport.scala:316-317: stallSince resets when the index returns any row (rows.nonEmpty)
     val curStall = if (isGallMem(ver) and xs.length() > 0) 0 else stallWaits
-    // rule 5 (GallMem, DaoSupport.scala:201-263): remember all live numbers found by scanChunks,
-    // re-read remembered numbers from highest down until one is Live or Unknown (draining vanished ones in the same
-    // step), and fall through to scanChunks when none remain. GallMemWaitOnRemaining is the buggy mutant that stops
-    // after one Absent top and waits on remaining without re-reading them.
+    // rule 5 (GallMem, DaoSupport.scala:201-277, 363-373): remember all live numbers found by scanChunks,
+    // re-read remembered numbers from highest down until one is Live or Unknown (draining vanished ones without
+    // waiting via ScanRereadIndex, abstracted into one step here), and fall through to scanChunks when none remain.
+    // GallMemWaitOnRemaining is the buggy mutant that stops after one Absent top and waits on remaining without
+    // re-reading them.
     val scanRange = nums.filter(i => i >= nextFrom and i <= E2)
     val unkInScan = if (flaky) scanRange.filter(i => unk.contains(i)) else Set()
     val liveFoundInScan = scanRange.filter(i => not(unkInScan.contains(i)) and st.get(i) == Live)

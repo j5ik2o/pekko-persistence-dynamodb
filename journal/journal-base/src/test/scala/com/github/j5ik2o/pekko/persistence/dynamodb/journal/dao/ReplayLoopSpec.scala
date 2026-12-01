@@ -709,11 +709,11 @@ final class ReplayLoopSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
       readsFollowTheRules(outcome)
     }
 
-    "drain remaining remembered live numbers in the same scan when all of them vanish before timeout (stage 5a)" in {
+    "drain remaining remembered live numbers without waiting when all of them vanish before timeout (stage 5a)" in {
       // 9 and 10 both lag so scanChunks remembers both in `live = Set(9, 10)`.
       // Before the next scan (which runs after tau has elapsed), an earlier delete removes both 9 and 10.
-      // Re-reading 10 finds Absent; the loop must re-read 9 in the same scan instead of waiting on 9
-      // and failing with recovery-event-timeout for a vanished row.
+      // Re-reading 10 finds Absent; the loop must drop 10 and re-read 9 without waiting (ScanRereadIndex)
+      // instead of waiting on 9 and failing with recovery-event-timeout for a vanished row.
       val table = new FakeTable(
         live(1 to 8) ++ live(9 to 10, visibleAfter = NeverVisible),
         afterIndexRead = (seen, t) =>
