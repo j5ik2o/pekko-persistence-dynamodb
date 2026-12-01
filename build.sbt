@@ -83,7 +83,7 @@ ThisBuild / credentials += Credentials(Path.userHome / ".sbt" / "1.0" / "sonatyp
 // Set it to the new version after each release is on Maven Central (docs/src/sphinx/release-notes.md).
 // A fixed value, not the previous dynver tag, so that a tag whose artifacts are not yet on Maven Central
 // and a checkout without tags compare with the same, resolvable release.
-val mimaPreviousVersion = "1.5.0"
+val mimaPreviousVersion = "2.0.0"
 
 // Every published module uses these settings. Add an accepted incompatibility to
 // mimaBinaryIssueFilters of the module, with the comment that AGENTS.md requires.
@@ -177,44 +177,6 @@ lazy val `journal-base` = (project in file("journal/journal-base"))
   .settings(
     publishedModuleSettings,
     name := "pekko-persistence-dynamodb-journal-base",
-    mimaBinaryIssueFilters ++= Seq(
-      // #1068 changes the queueOverflowStrategy parameter of JournalPluginConfig.apply from Pekko's OverflowStrategy
-      // to QueueOverflowStrategy.
-      // 2.0.0 is a major release for Pekko 2.0 only, and the queue-overflow-strategy setting reads the same strings.
-      ProblemFilters.exclude[IncompatibleMethTypeProblem](
-        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.apply"
-      ),
-      // #1068 changes the queueOverflowStrategy parameter of JournalPluginConfig.copy from Pekko's OverflowStrategy
-      // to QueueOverflowStrategy.
-      // 2.0.0 is a major release for Pekko 2.0 only, and the queue-overflow-strategy setting reads the same strings.
-      ProblemFilters.exclude[IncompatibleMethTypeProblem](
-        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.copy"
-      ),
-      // #1068 changes the queueOverflowStrategy parameter of the JournalPluginConfig constructor from Pekko's
-      // OverflowStrategy to QueueOverflowStrategy.
-      // 2.0.0 is a major release for Pekko 2.0 only, and the queue-overflow-strategy setting reads the same strings.
-      ProblemFilters.exclude[IncompatibleMethTypeProblem](
-        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.this"
-      ),
-      // #1068 changes the result type of JournalPluginConfig.queueOverflowStrategy from Pekko's OverflowStrategy
-      // to QueueOverflowStrategy.
-      // 2.0.0 is a major release for Pekko 2.0 only, and the queue-overflow-strategy setting reads the same strings.
-      ProblemFilters.exclude[IncompatibleResultTypeProblem](
-        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.queueOverflowStrategy"
-      ),
-      // #1068 changes the result type of JournalPluginConfig.copy$default$30, the default of queueOverflowStrategy,
-      // from Pekko's OverflowStrategy to QueueOverflowStrategy.
-      // 2.0.0 is a major release for Pekko 2.0 only, and the queue-overflow-strategy setting reads the same strings.
-      ProblemFilters.exclude[IncompatibleResultTypeProblem](
-        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig.copy$default$30"
-      ),
-      // #1068 changes the result type of JournalPluginConfig._30, the accessor of queueOverflowStrategy, from
-      // Pekko's OverflowStrategy to QueueOverflowStrategy.
-      // 2.0.0 is a major release for Pekko 2.0 only, and the queue-overflow-strategy setting reads the same strings.
-      ProblemFilters.exclude[IncompatibleResultTypeProblem](
-        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig._30"
-      )
-    ),
     libraryDependencies ++= Seq(
       pekko.persistence(pekkoVersion),
       pekko.testkit(pekkoVersion)             % Test,
