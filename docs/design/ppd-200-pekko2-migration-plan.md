@@ -4,9 +4,8 @@
 - 対象リポジトリ: `j5ik2o/pekko-persistence-dynamodb`
 - 基準コミット: `origin/main` `8e53c363`（[j5ik2o/pekko-persistence-dynamodb#1077](https://github.com/j5ik2o/pekko-persistence-dynamodb/pull/1077) マージ済み）
 - 参照した一次資料:
-  - `/Users/j5ik2o/tmp-pekko2-survey/report.md`（P1〜P16 調査）
-  - `/Users/j5ik2o/tmp-ppd-200-design/design.md`（段 1〜5・必須 22 群の設計、レビュー 1〜6 回および元帥決定反映済み）
   - 現行 `origin/main` ソース・ビルド・CI・テスト・`docs/known-gaps.md`
+  - 既マージ済みの先行段 PR 群（[j5ik2o/pekko-persistence-dynamodb#1066](https://github.com/j5ik2o/pekko-persistence-dynamodb/pull/1066)〜[#1077](https://github.com/j5ik2o/pekko-persistence-dynamodb/pull/1077)）および本計画書に転記した小段 2a〜5c の受け入れ条件・固定例
 
 ## 1. 目標と完了条件（Done means）
 
@@ -279,7 +278,14 @@ Pekko 2.0 の `ReplayMessagesWithBatching`（TCK が直接通らないアクタ�
 
 **テスト・文書（Antigravity 担当 — 本小段は本番コード変更なし）**:
 1. 新規 `journal/journal-v2/src/test/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/WindowedReplayRecoverySpec.scala`:
-   - `design.md` §5.3・§10.1 の固定例（窓 1/3/4/10/512、先頭削除 soft/hard、`replayMax`/`toSequenceNr`、`write-token` なし行、`replay-batch-refresh-interval = 100ms`、スナップショットからの回復×窓、`JournalHead` 有効×窓×refresh、soft/hard 途中切替、`replayMax` が窓途中で尽きる場合）。
+   - 固定例（以下の各入力と期待結果をすべて検証する）:
+     - 10 件書込み、窓 `W ∈ {1, 3, 4, 10, 512}` で回復し `1..10`（`lastSequenceNr = 10`）、続けて 1 件書込み後の再回復で `1..11`（`lastSequenceNr = 11`）。
+     - 10 件書込み後に先頭 4 件を soft / hard delete、窓 `W ∈ {1, 3, 4, 10, 512}` で回復し `5..10`（`lastSequenceNr = 10`）。
+     - 窓 3、`replayMax = 5` で `1..5`、`toSequenceNr = 7` で `1..7`。
+     - 窓 3、hard delete で先頭 4 件削除後、`replayMax = 2` で `5, 6`、`toSequenceNr = 4` で空、`toSequenceNr = 8` かつ `replayMax = 1` で `5`（`replayMax` が窓途中で尽きる場合を含む）。
+     - 窓 3、全 10 件の `write-token` を除去した既存行でも `1..10` で回復。
+     - 窓 3・`replay-batch-refresh-interval = 100ms` で、(a) 先頭 4 件削除（soft / hard）が 10 秒以内に `5..10`、(b) 削除なし 10 件が `1..10`、(c) 全 10 件削除（soft / hard）が空、(d) 表から 7・8 行を直接削除した途中の穴が `1..6, 9, 10` で回復。
+     - スナップショットからの回復×窓、`JournalHead` 有効×窓×refresh、soft delete と hard delete を途中で切り替えた表での回復。
    - ScalaCheck 性質テスト：`N ∈ 0..30`, `W ∈ 1..8`, 削除先頭 `k ∈ 0..N`（soft/hard）、途中の穴（書かれなかった番号）、スナップショット開始 `from`、`replayMax`、`toSequenceNr` をランダム生成し、回復列が live 行の `[from, to]` の先頭 `replayMax` 件と一致し、回復後の新規書込みが最大番号 + 1 になることを検証。
    - typed `EventSourcedBehavior` での窓付き回復検証（`journal-v2` に `pekko-persistence-typed % Test` を追加せずに済むなら `example` モジュールに置くか、`build.sbt` で `journal-v2` テスト依存に追加するかを小段 3 着手時に確定；依存追加が要る場合は `build.sbt` の 1 行だけ OpenCode が担当）。
 2. 全 Journal TCK 7 ファイル（9 コンクリートクラス）に `override protected def supportsReplayWindowSpanningDeletedPrefix: CapabilityFlag = CapabilityFlag.on()` を追加:

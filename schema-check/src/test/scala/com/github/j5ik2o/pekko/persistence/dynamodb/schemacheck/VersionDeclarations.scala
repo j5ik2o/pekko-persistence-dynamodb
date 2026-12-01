@@ -13,6 +13,8 @@ object VersionDeclarations {
   private val Release17Flag: Regex     = """"-release:17"""".r
   private val LegacyJavaTarget: Regex  = """-(?:target:jvm-1\.8|Xtarget:8)\b""".r
   private val Scala212Token: Regex     = """\b2\.12(?:\.\d+|\.x)?\b""".r
+  private val Scala213Token: Regex     = """(?<![0-9.])2\.13(?:\.\d+|\.x)?(?![0-9])""".r
+  private val Scala3Token: Regex       = """(?<![0-9.])3(?:\.\d+|\.x)(?:\.\d+|\.x)?(?![0-9])""".r
   private val LegacyJdkInAgents: Regex = """(?:Java\s+1\.8\+|\b(?:11|19)\b)""".r
   private val CrossScalaBlock: Regex   = """(?s)crossScalaVersions\s*:=\s*Seq\(([^)]*)\)""".r
   private val LegacySourceDirs: Seq[String] = Seq(
@@ -203,7 +205,7 @@ object VersionDeclarations {
         )
     }
 
-  private def scalaProblemsFor(source: String, text: String): Seq[VersionProblem] =
+  private[schemacheck] def scalaProblemsFor(source: String, text: String): Seq[VersionProblem] =
     text.linesIterator.map(_.trim).find(_.startsWith("Java")) match {
       case None =>
         Seq(
@@ -225,7 +227,7 @@ object VersionDeclarations {
               s"$source still claims Scala 2.12: $line"
             )
           }
-          if (!scalaPart.contains("2.13") || !scalaPart.contains("3.")) {
+          if (Scala213Token.findFirstIn(scalaPart).isEmpty || Scala3Token.findFirstIn(scalaPart).isEmpty) {
             problems += VersionProblem(
               s"scala-213-or-3-missing:$source",
               s"$source must claim both Scala 2.13.x and 3.x.x: $line"

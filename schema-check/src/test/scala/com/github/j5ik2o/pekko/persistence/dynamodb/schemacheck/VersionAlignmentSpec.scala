@@ -37,4 +37,23 @@ final class VersionAlignmentSpec extends AnyFreeSpec with Matchers {
       problems shouldBe empty
     }
   }
+
+  "scalaProblemsFor checks Scala 2.13 and Scala 3 independently at version boundaries" in {
+    VersionDeclarations.scalaProblemsFor(
+      "README.md",
+      "Java 17, 21, or 25. Scala 2.13.x or 3.x.x."
+    ) shouldBe empty
+
+    VersionDeclarations
+      .scalaProblemsFor("README.md", "Java 17, 21, or 25. Scala 2.13.x.")
+      .map(_.id) should contain("scala-213-or-3-missing:README.md")
+
+    VersionDeclarations
+      .scalaProblemsFor("README.md", "Java 17, 21, or 25. Scala 3.x.x.")
+      .map(_.id) should contain("scala-213-or-3-missing:README.md")
+
+    VersionDeclarations
+      .scalaProblemsFor("README.md", "Java 17, 21, or 25. Scala 2.12.x, 2.13.x, or 3.x.x.")
+      .map(_.id) should contain("scala-212-claimed:README.md")
+  }
 }
