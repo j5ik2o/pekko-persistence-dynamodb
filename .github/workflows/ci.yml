@@ -177,7 +177,7 @@ jobs:
       - uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
-          java-version: '11'
+          java-version: '17'
           cache: 'sbt'
       - uses: sbt/setup-sbt@v1
       - name: sbt lint
@@ -190,10 +190,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scala: [ "2.12", "2.13", "3.6" ]
+        scala: [ "2.13", "3.6" ]
         include:
-          - scala: "2.12"
-            scala-version: "2.12.21"
           - scala: "2.13"
             scala-version: "2.13.18"
           - scala: "3.6"
@@ -231,7 +229,7 @@ jobs:
       - uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
-          java-version: '11'
+          java-version: '17'
       # The shared setup-java sbt cache is saved by whichever job finishes first, so it
       # holds the dependencies of one Scala version only. Each mima job keeps its own
       # cache, so the baseline artifacts and the compiler of its Scala version come
@@ -288,11 +286,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        jdk: [ 11, 17, 19 ]
-        scala: [ "2.12", "2.13", "3.6" ]
+        jdk: [ 17, 21, 25 ]
+        scala: [ "2.13", "3.6" ]
         include:
-          - scala: "2.12"
-            scala-version: "2.12.21"
           - scala: "2.13"
             scala-version: "2.13.18"
           - scala: "3.6"
@@ -356,10 +352,10 @@ jobs:
           distribution: 'temurin'
           java-version: ${{ matrix.jdk }}
       # The setup-java sbt cache is saved by the lint job, which resolves 2.13 only, and
-      # the test jobs hit it exactly, so they never saved the dependencies of 2.12 and 3
-      # and fetched them from Maven Central on every run. Each Scala version keeps its
-      # own cache; the JDK is not in the key because the coursier cache does not depend
-      # on it. The paths are the mima job's, so a first run restores the mima cache.
+      # the 2.13 test jobs hit it exactly, so the 3.6 test jobs never saved their
+      # dependencies and fetched them from Maven Central on every run. Each Scala version
+      # keeps its own cache; the JDK is not in the key because the coursier cache does not
+      # depend on it. The paths are the mima job's, so a first run restores the mima cache.
       - uses: actions/cache@v4
         if: env.RUN_SCALA == 'true'
         with:
@@ -960,13 +956,13 @@ jobs:
               ($matches | length) == 1 and
               ($matches[0] | .status == "completed" and .conclusion == "success" and
                 ([.steps[] | select(.name == $step and .conclusion == "success")] | length) == 1);
-            all(["11", "17", "19"][]; . as $jdk |
-              all(["2.12", "2.13", "3.6"][]; . as $version |
+            all(["17", "21", "25"][]; . as $jdk |
+              all(["2.13", "3.6"][]; . as $version |
                 passed("test (\($jdk), \($version))";
                   if $scala == "true" then "sbt test" else "Validate CI selection" end))) and
             (if $scala == "true" then passed("lint"; "sbt lint") else true end) and
             (if $scala == "true" then
-              all(["2.12", "2.13", "3.6"][]; passed("mima (\(.))"; "sbt mimaReportBinaryIssues"))
+              all(["2.13", "3.6"][]; passed("mima (\(.))"; "sbt mimaReportBinaryIssues"))
             else true end) and
             (if $tools == "true" then passed("tools / tools-tests"; "Check the test counts") else true end) and
             (if $quint == "true" then passed("quint"; "Check the Quint specs") else true end) and
