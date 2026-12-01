@@ -6,10 +6,10 @@ object Dependencies {
     val scala213Version = "2.13.18"
     val scala3Version   = "3.6.4"
 
-    val pekkoVersion = "1.7.1"
+    val pekkoVersion = "2.0.0"
 
     val logbackVersion      = "1.5.34"
-    val slf4jVersion        = "1.7.36"
+    val slf4jVersion        = "2.0.20"
     val ficusVersion        = "1.5.2"
     val awsSdkV1Version     = "1.12.797"
     val awsSdkV1DaxVersion  = "1.0.230341.0"

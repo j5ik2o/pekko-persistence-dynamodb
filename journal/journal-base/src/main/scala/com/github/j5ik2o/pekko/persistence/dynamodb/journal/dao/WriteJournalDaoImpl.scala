@@ -28,7 +28,9 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.metrics.MetricsReporter
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
 import com.github.j5ik2o.pekko.persistence.dynamodb.utils.LoggingSupport
 
+import scala.annotation.nowarn
 import scala.concurrent.{ ExecutionContext, Future, Promise }
+import scala.util.Try
 
 final class WriteJournalDaoImpl(
     pluginContext: JournalPluginContext,
@@ -67,19 +69,33 @@ final class WriteJournalDaoImpl(
     override def offer(a: A): Future[QueueOfferResult] = queue.offer(a)
   }
 
+  /** A `BoundedSourceQueue` refuses an offer by returning a result, but its `offer` can also throw, so the wrapper
+    * turns both into the `Future` that the rest of the DAO handles.
+    */
+  private final class BoundedSourceQueueOfferQueue[A](queue: BoundedSourceQueue[A]) extends OfferQueue[A] {
+    override def offer(a: A): Future[QueueOfferResult] = Future.fromTry(Try(queue.offer(a)))
+  }
+
   private def createQueue[A](process: A => Future[Done]): (OfferQueue[A], UniqueKillSwitch) = {
-    val pekkoStrategy = queueOverflowStrategy match {
-      case QueueOverflowStrategy.DropNew => QueueOverflowStrategy.DropNew.pekkoDropNew
-      case other                         => other.toPekko.get
+    def runQueue[M](source: Source[A, M]): (M, UniqueKillSwitch) =
+      source
+        .viaMat(KillSwitches.single)(Keep.both)
+        .mapAsync(writeParallelism)(process)
+        .toMat(Sink.ignore)(Keep.left)
+        .withAttributes(logLevels)
+        .run()
+
+    queueOverflowStrategy match {
+      // Pekko 2.0 has no overflow strategy for `dropnew`, so `Source.queue(n)` carries its meaning: the new element is
+      // dropped when the buffer is full. A `BoundedSourceQueue` cannot hold 0 elements, so a configured 0 reads as 1.
+      case QueueOverflowStrategy.DropNew =>
+        val (queue, killSwitch) = runQueue(Source.queue[A](if (queueBufferSize == 0) 1 else queueBufferSize))
+        (new BoundedSourceQueueOfferQueue(queue), killSwitch)
+      case other =>
+        @nowarn("cat=deprecation")
+        val (queue, killSwitch) = runQueue(Source.queue[A](queueBufferSize, other.toPekko.get))
+        (new SourceQueueOfferQueue(queue), killSwitch)
     }
-    val result = Source
-      .queue[A](queueBufferSize, pekkoStrategy)
-      .viaMat(KillSwitches.single)(Keep.both)
-      .mapAsync(writeParallelism)(process)
-      .toMat(Sink.ignore)(Keep.both)
-      .withAttributes(logLevels)
-      .run()
-    (new SourceQueueOfferQueue(result._1._1), result._1._2)
   }
 
   /** A put request of the journal rows. `withHead` is false when the rows are rewritten by a soft delete. */
@@ -349,8 +365,8 @@ final class WriteJournalDaoImpl(
     * A queue whose stream has been detached refuses offers with `StreamDetachedException`, and the fail overflow
     * strategy refuses the overflowing offer with `Failure(BufferOverflowException)`. The backpressure strategy holds an
     * offer back while the buffer is full and fails the `Future` of any offer beyond its concurrent limit with
-    * `IllegalStateException`. Each carries the reason a write was refused, so the typed failures keep it as their
-    * cause.
+    * `IllegalStateException`. A `BoundedSourceQueue` reports a stop as `Failure(StageWasCompleted)`. Each carries the
+    * reason a write was refused, so the typed failures keep it as their cause.
     */
   private def enqueue[A](queue: OfferQueue[A], request: A, promise: Promise[Long]): Future[Long] =
     queue
@@ -364,7 +380,7 @@ final class WriteJournalDaoImpl(
         case QueueOfferResult.Failure(t: BufferOverflowException) =>
           Future.failed(new JournalWriteQueueFullException(queueBufferSize, t))
         case QueueOfferResult.Failure(t) =>
-          Future.failed(new Exception("Failed to write journal row batch", t))
+          Future.failed(new JournalWriteQueueClosedException(t))
         case QueueOfferResult.Dropped     => Future.failed(new JournalWriteQueueFullException(queueBufferSize))
         case QueueOfferResult.QueueClosed => Future.failed(new JournalWriteQueueClosedException)
       }

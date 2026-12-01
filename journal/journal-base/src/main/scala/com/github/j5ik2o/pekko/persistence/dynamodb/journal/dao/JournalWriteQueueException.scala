@@ -31,11 +31,28 @@ sealed abstract class JournalWriteQueueException(message: String, cause: Throwab
   * drains can succeed. With the default fail strategy the queue stops, so the plugin must restart.
   */
 final class JournalWriteQueueFullException(val bufferSize: Int, cause: Throwable = null)
-    extends JournalWriteQueueException(
-      s"Failed to enqueue journal row batch write, the queue buffer was full ($bufferSize elements); " +
-      "check the queue-buffer-size and queue-overflow-strategy settings",
-      cause
-    )
+    extends JournalWriteQueueException(JournalWriteQueueFullException.message(bufferSize), cause)
+
+private[dynamodb] object JournalWriteQueueFullException {
+
+  private val SettingsGuidance: String =
+    "check the queue-buffer-size and queue-overflow-strategy settings"
+
+  /** The 2.0.0 wording for `queue-buffer-size = 0`, which a `BoundedSourceQueue` cannot hold, so `dropnew` reads it as 1.
+    */
+  private val DropNewZeroBuffer: String =
+    "queue-buffer-size = 0, which pekko-persistence-dynamodb 2.0.0 reads as 1 with " +
+    "queue-overflow-strategy = \"dropnew\""
+
+  /** The internal factory of the 2.0.0 message: the configured size is reported as it is, and a size of 0 explains that
+    * `dropnew` reads it as 1.
+    */
+  def message(bufferSize: Int): String = {
+    val base =
+      s"Failed to enqueue journal row batch write, the queue buffer was full ($bufferSize elements); $SettingsGuidance"
+    if (bufferSize == 0) s"$base; $DropNewZeroBuffer" else base
+  }
+}
 
 /** The write was refused because the queue is closed.
   *
