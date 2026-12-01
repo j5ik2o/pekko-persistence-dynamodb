@@ -1,16 +1,26 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.schemacheck
 
+import java.nio.file.Files
 import scala.util.matching.Regex
 
 final case class VersionProblem(id: String, detail: String)
 
 object VersionDeclarations {
 
-  private val SbtToolVersion: Regex   = """(?m)^sbt\s+(\S+)\s*$""".r
-  private val SbtBuildProperty: Regex = """(?m)^sbt\.version\s*=\s*(\S+)\s*$""".r
-  private val CiJdkMatrix: Regex      = """(?m)^\s*jdk:\s*\[([^\]]*)\]\s*$""".r
+  private val SbtToolVersion: Regex    = """(?m)^sbt\s+(\S+)\s*$""".r
+  private val SbtBuildProperty: Regex  = """(?m)^sbt\.version\s*=\s*(\S+)\s*$""".r
+  private val CiJdkMatrix: Regex       = """(?m)^\s*jdk:\s*\[([^\]]*)\]\s*$""".r
+  private val Release17Flag: Regex     = """"-release:17"""".r
+  private val LegacyJavaTarget: Regex  = """-(?:target:jvm-1\.8|Xtarget:8)\b""".r
+  private val Scala212Token: Regex     = """\b2\.12(?:\.\d+|\.x)?\b""".r
+  private val LegacyJdkInAgents: Regex = """(?:Java\s+1\.8\+|\b(?:11|19)\b)""".r
+  private val CrossScalaBlock: Regex   = """(?s)crossScalaVersions\s*:=\s*Seq\(([^)]*)\)""".r
+  private val LegacySourceDirs: Seq[String] = Seq(
+    "base/base/src/main/scala-2.11",
+    "base/base/src/main/scala-2.12"
+  )
 
-  private val DocumentedJavaClaims = Seq("README.md", "docs/src/sphinx/overview.md")
+  private val DocumentedJavaClaims: Seq[String] = Seq("README.md", "docs/src/sphinx/overview.md")
 
   def check(repo: Repo): Seq[VersionProblem] = {
     val testedJdks = jdkMatrix(repo.read(repo.root.resolve(".github/workflows/ci.yml")))
@@ -29,6 +39,132 @@ object VersionDeclarations {
       repo.read(repo.root.resolve(".tool-versions")),
       repo.read(repo.root.resolve("project/build.properties"))
     ) ++ ciProblems
+  }
+
+  def checkBuildMatrix(repo: Repo): Seq[VersionProblem] = {
+    val buildSbt     = repo.read(repo.root.resolve("build.sbt"))
+    val dependencies = repo.read(repo.root.resolve("project/Dependencies.scala"))
+    val baseline     = repo.read(repo.root.resolve("schema-check/public-api-baseline.txt"))
+    val problems     = Vector.newBuilder[VersionProblem]
+
+    CrossScalaBlock.findFirstMatchIn(buildSbt).map(_.group(1)) match {
+      case None =>
+        problems += VersionProblem("build-cross-scala-missing", "build.sbt has no crossScalaVersions Seq(...)")
+      case Some(block) =>
+        if (block.contains("scala212Version") || Scala212Token.findFirstIn(block).isDefined) {
+          problems += VersionProblem(
+            "build-cross-scala-212",
+            "build.sbt crossScalaVersions must drop Scala 2.12 for PPD 2.0.0"
+          )
+        }
+        if (!block.contains("scala213Version") || !block.contains("scala3Version")) {
+          problems += VersionProblem(
+            "build-cross-scala-missing-targets",
+            "build.sbt crossScalaVersions must list both scala213Version and scala3Version"
+          )
+        }
+    }
+
+    if (LegacyJavaTarget.findFirstIn(buildSbt).isDefined) {
+      problems += VersionProblem(
+        "build-java8-target",
+        "build.sbt still sets -target:jvm-1.8 or -Xtarget:8 instead of -release:17"
+      )
+    }
+    val release17Count = Release17Flag.findAllIn(buildSbt).size
+    if (release17Count < 2) {
+      problems += VersionProblem(
+        "build-release17-missing",
+        s"build.sbt must set '-release:17' for both Scala 2.13 and Scala 3 (found $release17Count)"
+      )
+    }
+    if (buildSbt.contains("scalaCollectionCompat")) {
+      problems += VersionProblem(
+        "build-scala-collection-compat",
+        "build.sbt still declares scalaCollectionCompat for Scala 2.12"
+      )
+    }
+    if (dependencies.contains("scala212Version") || dependencies.contains("scalaCollectionCompat")) {
+      problems += VersionProblem(
+        "dependencies-scala-212",
+        "project/Dependencies.scala still declares scala212Version or scalaCollectionCompat"
+      )
+    }
+
+    LegacySourceDirs.foreach { dir =>
+      if (Files.exists(repo.root.resolve(dir))) {
+        problems += VersionProblem(
+          s"legacy-source-dir:$dir",
+          s"$dir must be removed when Scala 2.12 is dropped"
+        )
+      }
+    }
+    if (!Files.isDirectory(repo.root.resolve("base/base/src/main/scala-2.13"))) {
+      problems += VersionProblem(
+        "scala-213-source-dir-missing",
+        "base/base/src/main/scala-2.13 must stay for Scala 2.13 compatibility"
+      )
+    }
+    if (baseline.contains("scala-2.11/") || baseline.contains("scala-2.12/")) {
+      problems += VersionProblem(
+        "public-api-baseline-legacy-scala",
+        "schema-check/public-api-baseline.txt still lists scala-2.11 or scala-2.12 declarations; regenerate it with ApiBaseline"
+      )
+    }
+
+    problems.result()
+  }
+
+  def checkDocumentedMatrix(repo: Repo): Seq[VersionProblem] = {
+    val ci         = repo.read(repo.root.resolve(".github/workflows/ci.yml"))
+    val testedJdks = jdkMatrix(ci)
+    val problems   = Vector.newBuilder[VersionProblem]
+
+    if (testedJdks.isEmpty || testedJdks.exists(_ < 17)) {
+      problems += VersionProblem(
+        "ci-jdk-below-17",
+        s".github/workflows/ci.yml must test Java 17 or newer only (found ${testedJdks.mkString(", ")})"
+      )
+    }
+
+    DocumentedJavaClaims.foreach { path =>
+      val text = repo.read(repo.root.resolve(path))
+      problems ++= javaProblemsFor(path, text, testedJdks)
+      scalaProblemsFor(path, text).foreach(problems += _)
+    }
+
+    val agents = repo.read(repo.root.resolve("AGENTS.md"))
+    Seq("## Keep binary compatibility", "## Build matrix", "## Verification commands").foreach { heading =>
+      val body = markdownSection(agents, heading)
+      if (body.isEmpty) {
+        problems += VersionProblem(s"agents-section-missing:$heading", s"AGENTS.md has no '$heading' section")
+      } else if (Scala212Token.findFirstIn(body).isDefined) {
+        problems += VersionProblem(
+          s"agents-scala-212:$heading",
+          s"AGENTS.md '$heading' still references Scala 2.12"
+        )
+      }
+    }
+
+    val buildMatrixSection = markdownSection(agents, "## Build matrix")
+    if (buildMatrixSection.nonEmpty) {
+      if (LegacyJdkInAgents.findFirstIn(buildMatrixSection).isDefined) {
+        problems += VersionProblem(
+          "agents-build-matrix-legacy-java",
+          "AGENTS.md '## Build matrix' still references Java 1.8+, 11, or 19"
+        )
+      }
+      testedJdks.foreach { jdk =>
+        if (!s"\\b$jdk\\b".r.findFirstIn(buildMatrixSection).isDefined) {
+          problems += VersionProblem(
+            s"agents-build-matrix-missing-jdk:$jdk",
+            s"AGENTS.md '## Build matrix' does not mention Java $jdk from ci.yml"
+          )
+        }
+      }
+    }
+
+    problems.result()
   }
 
   private def sbtProblems(toolVersions: String, buildProperties: String): Seq[VersionProblem] = {
@@ -66,6 +202,45 @@ object VersionDeclarations {
           )
         )
     }
+
+  private def scalaProblemsFor(source: String, text: String): Seq[VersionProblem] =
+    text.linesIterator.map(_.trim).find(_.startsWith("Java")) match {
+      case None =>
+        Seq(
+          VersionProblem(
+            s"scala-version-missing:$source",
+            s"$source has no Java/Scala support line"
+          )
+        )
+      case Some(line) =>
+        val parts = line.split("\\bScala\\b", 2)
+        if (parts.length < 2) {
+          Seq(VersionProblem(s"scala-version-missing:$source", s"$source Java line does not name Scala versions"))
+        } else {
+          val scalaPart = parts(1)
+          val problems  = Vector.newBuilder[VersionProblem]
+          if (Scala212Token.findFirstIn(scalaPart).isDefined) {
+            problems += VersionProblem(
+              s"scala-212-claimed:$source",
+              s"$source still claims Scala 2.12: $line"
+            )
+          }
+          if (!scalaPart.contains("2.13") || !scalaPart.contains("3.")) {
+            problems += VersionProblem(
+              s"scala-213-or-3-missing:$source",
+              s"$source must claim both Scala 2.13.x and 3.x.x: $line"
+            )
+          }
+          problems.result()
+        }
+    }
+
+  private def markdownSection(source: String, heading: String): String = {
+    val lines = source.split("\n", -1).toVector
+    val start = lines.indexWhere(_.trim == heading)
+    if (start < 0) ""
+    else lines.drop(start + 1).takeWhile(line => !line.startsWith("## ")).mkString("\n")
+  }
 
   private def jdkMatrix(ci: String): Seq[Int] =
     CiJdkMatrix

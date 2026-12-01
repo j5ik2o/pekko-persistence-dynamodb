@@ -15,4 +15,26 @@ final class VersionAlignmentSpec extends AnyFreeSpec with Matchers {
       problems shouldBe empty
     }
   }
+
+  "the build targets Java 17+ and drops Scala 2.12 and legacy Scala 2.11/2.12 sources" in {
+    val repo     = Repo.locate()
+    val problems = VersionDeclarations.checkBuildMatrix(repo)
+
+    problems.foreach(problem => info(s"build matrix problem: ${problem.id}\n  ${problem.detail}"))
+
+    withClue(s"${problems.size} build matrix problem(s):\n") {
+      problems shouldBe empty
+    }
+  }
+
+  "the documented Scala versions and AGENTS.md build matrix agree with CI and drop Scala 2.12 and Java 11/19" in {
+    val repo     = Repo.locate()
+    val problems = VersionDeclarations.checkDocumentedMatrix(repo)
+
+    problems.foreach(problem => info(s"documented matrix problem: ${problem.id}\n  ${problem.detail}"))
+
+    withClue(s"${problems.size} documented matrix problem(s):\n") {
+      problems shouldBe empty
+    }
+  }
 }
