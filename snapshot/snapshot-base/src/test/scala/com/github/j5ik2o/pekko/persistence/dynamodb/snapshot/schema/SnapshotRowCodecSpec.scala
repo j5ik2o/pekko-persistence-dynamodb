@@ -117,5 +117,33 @@ final class SnapshotRowCodecSpec extends AnyFreeSpec with Matchers {
 
       codec.decode(item) shouldBe Left(DecodeError.WrongType(schema.sequenceNumber, AttributeKind.N))
     }
+
+    "reports invalid domain values and non-exact numbers instead of throwing" in {
+      val codec    = new SnapshotRowCodec(schema, sharded)
+      val encoded  = codec.encode(row)
+      val overflow = BigDecimal(Long.MaxValue) + 1
+
+      codec.decode(encoded.updated(schema.persistenceId, DdbValue.Str(""))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.persistenceId =>
+      }
+      codec.decode(encoded.updated(schema.persistenceId, DdbValue.Str("a" * 2049))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.persistenceId =>
+      }
+      codec.decode(encoded.updated(schema.sequenceNumber, DdbValue.Num(BigDecimal(-1)))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.sequenceNumber =>
+      }
+      codec.decode(encoded.updated(schema.sequenceNumber, DdbValue.Num(BigDecimal("1.5")))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.sequenceNumber =>
+      }
+      codec.decode(encoded.updated(schema.sequenceNumber, DdbValue.Num(overflow))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.sequenceNumber =>
+      }
+      codec.decode(encoded.updated(schema.created, DdbValue.Num(BigDecimal("1.5")))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.created =>
+      }
+      codec.decode(encoded.updated(schema.created, DdbValue.Num(overflow))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.created =>
+      }
+    }
   }
 }

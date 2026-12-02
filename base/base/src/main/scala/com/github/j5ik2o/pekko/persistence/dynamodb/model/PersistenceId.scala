@@ -38,4 +38,8 @@ object PersistenceId {
   val Separator = "-"
 
   def apply(value: String): PersistenceId = new PersistenceId(value)
+
+  private[dynamodb] def fromString(value: String): Either[String, PersistenceId] =
+    if (value.nonEmpty && value.length <= 2048) Right(new PersistenceId(value))
+    else Left(s"Invalid string length: ${value.length} (expected 1..2048)")
 }

@@ -82,4 +82,28 @@ final class JournalRowCodecSpec extends AnyFreeSpec with Matchers {
     codec.decode(encoded.updated(schema.sequenceNr, DdbValue.Num(BigDecimal("1.5")))) shouldBe
     Left(DecodeError.InvalidValue(schema.sequenceNr, "1.5 is not a whole number"))
   }
+
+  "the codec reports invalid domain values instead of throwing" in {
+    val encoded  = codec.encode(JournalTestSupport.row(persistenceId, sequenceNumber.value, "payload"), rowKey)
+    val overflow = BigDecimal(Long.MaxValue) + 1
+
+    codec.decode(encoded.updated(schema.persistenceId, DdbValue.Str(""))) should matchPattern {
+      case Left(DecodeError.InvalidValue(name, _)) if name == schema.persistenceId =>
+    }
+    codec.decode(encoded.updated(schema.persistenceId, DdbValue.Str("a" * 2049))) should matchPattern {
+      case Left(DecodeError.InvalidValue(name, _)) if name == schema.persistenceId =>
+    }
+    codec.decode(encoded.updated(schema.sequenceNr, DdbValue.Num(BigDecimal(-1)))) should matchPattern {
+      case Left(DecodeError.InvalidValue(name, _)) if name == schema.sequenceNr =>
+    }
+    codec.decode(encoded.updated(schema.sequenceNr, DdbValue.Num(overflow))) should matchPattern {
+      case Left(DecodeError.InvalidValue(name, _)) if name == schema.sequenceNr =>
+    }
+    codec.decode(encoded.updated(schema.ordering, DdbValue.Num(BigDecimal("1.5")))) should matchPattern {
+      case Left(DecodeError.InvalidValue(name, _)) if name == schema.ordering =>
+    }
+    codec.decode(encoded.updated(schema.ordering, DdbValue.Num(overflow))) should matchPattern {
+      case Left(DecodeError.InvalidValue(name, _)) if name == schema.ordering =>
+    }
+  }
 }
