@@ -97,13 +97,7 @@ private[dynamodb] object DeleteStrongRowReads {
     }
 
   def startupWarning(pluginConfig: JournalPluginConfig, driver: JournalRowWriteDriver): Option[String] =
-    if (pluginConfig.journalRowDriverWrapperClassName.isDefined && pluginConfig.softDeleted) {
-      Some(
-        "journal-row-driver-wrapper-class-name is set: soft delete strongly consistent lag checks (#1070) read " +
-        "from the underlying driver that the driver factory makes, not through the wrapper. Let the wrapper " +
-        "delegate to the driver it receives."
-      )
-    } else if (pluginConfig.journalRowDriverWrapperClassName.isDefined) {
+    if (pluginConfig.journalRowDriverWrapperClassName.isDefined) {
       None
     } else {
       lookup(driver) match {

@@ -463,7 +463,11 @@ abstract class BaseCounterSpec(
                 assert(after.last.exists(r => r.get("deleted").getBOOL && r.get("message").getB.remaining() == 0))
               } else if (callEmpty) {
                 assert(deletion.exists(_.toOption.contains(0L)), deletion)
-                assert(requests.nonEmpty && requests.forall(_ == "Query"), requests)
+                // #1070: empty GSI triggers read-only strong GetItem lag checks; zero mutations are issued.
+                assert(
+                  requests.headOption.contains("Query") && requests.forall(op => op == "Query" || op == "GetItem"),
+                  requests
+                )
               } else assert(requests.isEmpty)
             }
           }
@@ -569,7 +573,14 @@ abstract class BaseCounterSpec(
             s"same endpoint $clientVersion/$clientType recordingFactory=$refused $first standardFactory=$result $second"
           )
           assert(before == retained && result.get == 1L)
-          assert(second == Vector("Query", "GetItem", "UpdateItem", "DeleteItem"))
+          // #1070: sparse sequence numbers (5, 10) trigger read-only strong GetItem gap checks before UpdateItem -> DeleteItem.
+          assert(
+            second.headOption.contains("Query") &&
+            second.takeRight(2) == Vector("UpdateItem", "DeleteItem") &&
+            second.drop(1).dropRight(2).forall(_ == "GetItem") &&
+            second.count(_ == "GetItem") >= 1,
+            second
+          )
           assert(
             after.head.isEmpty && after.last.exists(r =>
               r.get("deleted").getBOOL && r.get("message").getB.remaining() == 0

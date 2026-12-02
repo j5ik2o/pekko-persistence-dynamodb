@@ -54,21 +54,18 @@ private[dynamodb] object DeleteDiscovery {
 
   /** Resolves the `DeleteStrongRowReads` capability for `WriteJournalDaoImpl`.
     *
-    * If the DAO's own driver implements `DeleteStrongRowReads`, use it directly (covers standard drivers with no
-    * wrapper and unit-test drivers). When a wrapper is configured for soft delete, fall back to the underlying factory
-    * driver (same model as `replay-batch-refresh-interval`). For hard delete with a wrapper, `HardDeleteExecution`
-    * already keeps the 1.x legacy path.
+    * Uses `daoDriver` directly when it provides `DeleteStrongRowReads` (standard drivers without a wrapper, and unit
+    * test drivers). When a wrapper is configured, `WriteJournalDaoImpl` does not bypass the wrapper to the underlying
+    * factory driver (matching `HardDeleteExecution.capability`).
     */
   def capability(
       wrapperConfigured: Boolean,
-      contextDriver: JournalRowWriteDriver,
+      @scala.annotation.unused contextDriver: JournalRowWriteDriver,
       daoDriver: JournalRowWriteDriver,
-      softDelete: Boolean
+      @scala.annotation.unused softDelete: Boolean
   ): Option[DeleteStrongRowReads] =
-    DeleteStrongRowReads.lookup(daoDriver).orElse {
-      if (wrapperConfigured && softDelete) DeleteStrongRowReads.lookup(contextDriver)
-      else None
-    }
+    if (wrapperConfigured) DeleteStrongRowReads.lookup(daoDriver)
+    else DeleteStrongRowReads.lookup(daoDriver)
 
   def resolveHardDeleteObserved(
       pluginContext: JournalPluginContext,
@@ -87,17 +84,29 @@ private[dynamodb] object DeleteDiscovery {
     val gsiSource = capability.getJournalRowsWithKeys(persistenceId, toSequenceNr)
     strongReads match {
       case Some(reader) =>
-        gsiSource.flatMapConcat(
-          discoverForHardDelete(
-            persistenceId,
-            toSequenceNr.value,
-            _,
-            reader,
-            cfg.headConfig.enabled,
-            journalRowDriver.headSequenceNr,
-            Limits.default(cfg.queryBatchSize)
-          )
-        )
+        gsiSource.flatMapConcat { gsiObserved =>
+          // If the binding cannot suppress automatic resends for lower deletes and the GSI traversal already observed
+          // at least two distinct eligible sequence numbers, HardDeleteExecution.stream will refuse with
+          // UnsupportedOperationException before any mutation; skip strong base-table reads so the refusal completes
+          // after the GSI query alone.
+          val eligibleSeqCount = gsiObserved.iterator
+            .collect { case k if !k.deleted || !k.carriesBody => k.sequenceNumber.value }
+            .toSet
+            .size
+          if (!capability.oneAttemptLowerDeleteSupported && eligibleSeqCount >= 2) {
+            Source.single(gsiObserved)
+          } else {
+            discoverForHardDelete(
+              persistenceId,
+              toSequenceNr.value,
+              gsiObserved,
+              reader,
+              cfg.headConfig.enabled,
+              journalRowDriver.headSequenceNr,
+              Limits.default(cfg.queryBatchSize)
+            )
+          }
+        }
       case None => gsiSource
     }
   }

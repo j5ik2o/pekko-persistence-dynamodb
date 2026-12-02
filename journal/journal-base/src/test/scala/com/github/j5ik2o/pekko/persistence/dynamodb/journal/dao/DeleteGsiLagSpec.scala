@@ -126,7 +126,8 @@ object DeleteGsiLagSpec {
       failHeadRead: Boolean = false,
       unknownBudgetBySeq: Map[Long, Int] = Map.empty,
       visibleInHighestQuery: Option[Set[Long]] = None,
-      extraLiveCopyBySeq: Set[Long] = Set.empty
+      extraLiveCopyBySeq: Set[Long] = Set.empty,
+      oneAttemptSupported: Boolean = true
   ) extends JournalRowWriteDriver
       with HardDeleteTombstone
       with DeleteStrongRowReads {
@@ -354,7 +355,7 @@ object DeleteGsiLagSpec {
       }
     }
 
-    override private[dynamodb] def oneAttemptLowerDeleteSupported: Boolean = true
+    override private[dynamodb] def oneAttemptLowerDeleteSupported: Boolean = oneAttemptSupported
 
     override private[dynamodb] def deleteLowerRow(
         persistenceId: PersistenceId,
@@ -609,6 +610,103 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
       )
       after(1L) shouldBe SoftCell
       after(20L) shouldBe SoftCell
+    }
+
+    "hard delete skips strong reads when oneAttemptLowerDeleteSupported=false and GSI already shows >= 2 eligible rows" in {
+      val init = Map(5L -> LiveCell, 10L -> LiveCell)
+      val driver = new LaggingInMemoryJournalDriver(
+        system,
+        init,
+        visibleInGsi = Set(5L, 10L),
+        headEnabled = false,
+        oneAttemptSupported = false
+      )
+      val dao = buildDao(driver, softDelete = false, headEnabled = false)
+      try {
+        intercept[UnsupportedOperationException] {
+          Await.result(dao.deleteMessages(pid, SequenceNumber(10L)).runWith(Sink.head), 10.seconds)
+        }
+        driver.strongReadCount shouldBe 0
+        driver.snapshotTable shouldBe init
+      } finally {
+        dao.dispose()
+        currentDriverRef.set(null)
+      }
+    }
+
+    "DeleteStrongRowReads.startupWarning emits no warning when journal-row-driver-wrapper-class-name is configured" in {
+      val driver = new LaggingInMemoryJournalDriver(system, Map.empty, Set.empty, headEnabled = false)
+      val dao    = buildDao(driver, softDelete = true, headEnabled = false)
+      try {
+        val cfgWithWrapper = JournalPluginConfig(
+          legacyConfigFormat = false,
+          sourceConfig = ConfigFactory.empty(),
+          plugInLifecycleHandlerFactoryClassName = classOf[PlugInLifecycleHandlerFactory.Default].getName,
+          plugInLifecycleHandlerClassName = classOf[PlugInLifecycleHandler.Default].getName,
+          v1AsyncClientFactoryClassName = classOf[DummyClientFactory].getName,
+          v1SyncClientFactoryClassName = classOf[DummyClientFactory].getName,
+          v1DaxAsyncClientFactoryClassName = classOf[DummyClientFactory].getName,
+          v1DaxSyncClientFactoryClassName = classOf[DummyClientFactory].getName,
+          v2AsyncClientFactoryClassName = classOf[DummyClientFactory].getName,
+          v2SyncClientFactoryClassName = classOf[DummyClientFactory].getName,
+          v2DaxAsyncClientFactoryClassName = classOf[DummyClientFactory].getName,
+          v2DaxSyncClientFactoryClassName = classOf[DummyClientFactory].getName,
+          v1JournalRowWriteDriverFactoryClassName = classOf[TestDriverFactory].getName,
+          v1DaxJournalRowWriteDriverFactoryClassName = classOf[TestDriverFactory].getName,
+          v2JournalRowWriteDriverFactoryClassName = classOf[TestDriverFactory].getName,
+          v2DaxJournalRowWriteDriverFactoryClassName = classOf[TestDriverFactory].getName,
+          tableName = "Journal",
+          headConfig = JournalHeadConfig(
+            enabled = false,
+            tableName = "JournalHead",
+            columnsDefConfig =
+              JournalHeadColumnsDefConfig("persistence-id", "sequence-nr", "events", "sequence-nr", "message")
+          ),
+          columnsDefConfig = JournalColumnsDefConfig(
+            ConfigFactory.empty(),
+            "pkey",
+            "skey",
+            "persistence-id",
+            "sequence-nr",
+            "deleted",
+            "message",
+            "ordering",
+            "tags"
+          ),
+          getJournalRowsIndexName = "GetJournalRowsIndex",
+          tagSeparator = ",",
+          partitionKeyResolverClassName = classOf[PartitionKeyResolver.PersistenceIdBased].getName,
+          sortKeyResolverClassName = classOf[SortKeyResolver.PersistenceIdWithSeqNr].getName,
+          partitionKeyResolverProviderClassName = classOf[PartitionKeyResolverProvider.Default].getName,
+          sortKeyResolverProviderClassName = classOf[SortKeyResolverProvider.Default].getName,
+          shardCount = 64,
+          consistentRead = false,
+          queueEnable = false,
+          queueBufferSize = 512,
+          queueOverflowStrategy = QueueOverflowStrategy.Fail,
+          queueParallelism = 1,
+          writeParallelism = 16,
+          writeBackoffConfig = JournalTestSupport.disabledBackoff,
+          queryBatchSize = 512,
+          replayBatchSize = 512,
+          replayBatchRefreshInterval = None,
+          readBackoffConfig = JournalTestSupport.disabledBackoff,
+          softDeleted = true,
+          metricsReporterProviderClassName = classOf[MetricsReporterProvider.Default].getName,
+          metricsReporterClassName = None,
+          traceReporterProviderClassName = classOf[TraceReporterProvider.Default].getName,
+          traceReporterClassName = None,
+          clientConfig = DynamoDBClientConfig.fromConfig(
+            ConfigFactory.load().getConfig("j5ik2o.dynamo-db-defaults.dynamo-db-client"),
+            legacyConfigFormat = false
+          ),
+          journalRowDriverWrapperClassName = Some("com.example.Wrapper")
+        )
+        DeleteStrongRowReads.startupWarning(cfgWithWrapper, driver) shouldBe None
+      } finally {
+        dao.dispose()
+        currentDriverRef.set(null)
+      }
     }
 
     "soft delete catches Shape B interior hole lag (1..5 live, GSI sees 1,2,3,5)" in {

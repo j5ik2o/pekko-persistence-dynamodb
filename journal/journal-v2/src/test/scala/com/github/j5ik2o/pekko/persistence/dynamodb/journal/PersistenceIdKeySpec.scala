@@ -1506,7 +1506,9 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       val queries      = hardDeleteCost.getOrElse("Query", 0L)
       queries should be > 0L
       queries should be <= 4L
-      (hardDeleteCost - "Query") shouldBe Map("GetItem" -> count.toLong, confirmation -> 1L)
+      // #1070: seq 1 is a soft-only row in GSI and is strongly verified across its `count` known keys in addition
+      // to `count` strong reads for seq 2 tombstone confirmation.
+      (hardDeleteCost - "Query") shouldBe Map("GetItem" -> (2 * count).toLong, confirmation -> 1L)
     }
 
     /** The requests of each operation on `id`: three events, one update, a soft delete of one event, a hard delete of
@@ -1551,8 +1553,9 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       for (twoKeys <- Seq(newRows, oldRows)) {
         twoKeys.extraOver(base)("hardDelete") shouldBe Map(
           "TransactWriteItems" -> 1L,
-          "GetItem"            -> 1L,
-          "UpdateItem"         -> -1L
+          // #1070: +1 legacy-key GetItem for soft-only seq 1 verification, +1 for seq 2 tombstone confirmation.
+          "GetItem"    -> 2L,
+          "UpdateItem" -> -1L
         )
       }
       (newRows.extraOver(base) - "hardDelete") shouldBe Map(

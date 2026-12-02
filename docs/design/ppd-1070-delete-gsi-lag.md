@@ -76,8 +76,7 @@ Phase 1 が全対象を確定して完了した場合のみ、既存の書き込
   - 既存のフィルタ `!k.deleted || !k.carriesBody` を適用して適格行集合 `rows` を作り、**統合後の `rows` から真の最大番号 `highest` を決定**し、`highestRows = allObserved.filter(_.sequenceNumber.value == highest)` として `hardDeleteBy(capability, pid, rows, highestRows)` へ渡す。
   - これにより、PR #1077 の全不変条件（tombstone 保持、body 付き soft 行の保護、one-attempt 下位削除、物理キー決定順序）を維持したまま遅延行を取りこぼさない。
 - **カスタムドライバ・ラッパー構成**:
-  - `WriteJournalDaoImpl` はまず `journalRowDriver` 自身が `DeleteStrongRowReads` を実装しているか確認する。
-  - `journal-row-driver-wrapper-class-name` が設定されている場合、Soft delete では `replay-batch-refresh-interval` と同様に起動時警告をログ出力した上で `pluginContext.journalRowWriteDriver` の `DeleteStrongRowReads` を利用できる（ラッパーがベーステーブルを差し替える場合は警告に従い委譲する）。Hard delete は既存どおりラッパー設定時に `HardDeleteTombstone` を無効化し 1.x 互換経路を維持する（起動時警告済み）。
+  - `WriteJournalDaoImpl` は `journalRowDriver` が `DeleteStrongRowReads` を提供する場合のみ強い読み取り補完を行う。`journal-row-driver-wrapper-class-name` が設定されている場合は `HardDeleteExecution.capability` と同じくラッパーを迂回せず既存経路を維持する（余分な起動時警告を出さない）。
   - カスタムドライバファクトリが `DeleteStrongRowReads` を実装しない場合、起動時に 1 回警告ログを出し、起動は阻害せず既存の GSI 経路を維持する（2.0.0 互換性維持）。
 
 ## 3. 不変条件
