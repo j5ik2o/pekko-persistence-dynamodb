@@ -18,6 +18,10 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.model
 object Revision {
   val MaxValue: Revision = Revision(Long.MaxValue)
   val MinValue: Revision = Revision(0L)
+
+  private[dynamodb] def fromLong(value: Long): Either[String, Revision] =
+    if (value >= 0L) Right(Revision(value))
+    else Left(s"Invalid value: $value (expected >= 0)")
 }
 
 final case class Revision(value: Long) extends Ordered[Revision] {

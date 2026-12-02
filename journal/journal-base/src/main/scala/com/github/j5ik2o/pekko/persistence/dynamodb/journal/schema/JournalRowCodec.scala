@@ -52,15 +52,19 @@ final class JournalRowCodec(schema: JournalSchema) {
 
   def decode(values: AttributeMap): Either[DecodeError, JournalRow] =
     for {
-      persistenceId <- string(values, schema.persistenceId)
-      sequenceNr <- long(values, schema.sequenceNr)
+      rawPersistenceId <- string(values, schema.persistenceId)
+      persistenceId <- PersistenceId
+        .fromString(rawPersistenceId).left.map(DecodeError.InvalidValue(schema.persistenceId, _))
+      rawSequenceNr <- long(values, schema.sequenceNr)
+      sequenceNumber <- SequenceNumber
+        .fromLong(rawSequenceNr).left.map(DecodeError.InvalidValue(schema.sequenceNr, _))
       deleted <- boolean(values, schema.deleted)
       message <- binary(values, schema.message)
       ordering <- long(values, schema.ordering)
       tags <- optionalString(values, schema.tags)
     } yield JournalRow(
-      persistenceId = PersistenceId(persistenceId),
-      sequenceNumber = SequenceNumber(sequenceNr),
+      persistenceId = persistenceId,
+      sequenceNumber = sequenceNumber,
       deleted = deleted,
       message = message.toArray,
       ordering = ordering,

@@ -16,7 +16,9 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.state.schema
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
-import com.github.j5ik2o.pekko.persistence.dynamodb.model.PersistenceId
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, Revision }
+
+import scala.util.Try
 
 final class StateRowCodec(val schema: StateSchema, val tableSpec: StateTableSpec) {
 
@@ -42,18 +44,21 @@ final class StateRowCodec(val schema: StateSchema, val tableSpec: StateTableSpec
 
   def decode(values: AttributeMap): Either[DecodeError, StateRow] =
     for {
-      persistenceId <- string(values, schema.persistenceId)
-      revision <- number(values, schema.revision)
+      rawPersistenceId <- string(values, schema.persistenceId)
+      persistenceId <- PersistenceId
+        .fromString(rawPersistenceId).left.map(DecodeError.InvalidValue(schema.persistenceId, _))
+      rawRevision <- long(values, schema.revision)
+      revision <- Revision.fromLong(rawRevision).left.map(DecodeError.InvalidValue(schema.revision, _))
       payload <- binary(values, schema.payload)
-      serializerId <- number(values, schema.serializerId)
-      ordering <- number(values, schema.ordering)
+      serializerId <- int(values, schema.serializerId)
+      ordering <- long(values, schema.ordering)
     } yield StateRow(
-      persistenceId = persistenceId,
-      revision = revision.toLong,
+      persistenceId = persistenceId.asString,
+      revision = revision.value,
       payload = payload.toArray,
-      serializerId = serializerId.toInt,
+      serializerId = serializerId,
       serializerManifest = optionalString(values, schema.serializerManifest),
-      ordering = ordering.toLong,
+      ordering = ordering,
       tag = optionalString(values, schema.tags)
     )
 
@@ -67,11 +72,24 @@ final class StateRowCodec(val schema: StateSchema, val tableSpec: StateTableSpec
   private def optionalString(values: AttributeMap, name: AttributeName): Option[String] =
     values.get(name).collect { case DdbValue.Str(value) => value }
 
-  private def number(values: AttributeMap, name: AttributeName): Either[DecodeError, BigDecimal] =
+  private def long(values: AttributeMap, name: AttributeName): Either[DecodeError, Long] =
     values.get(name) match {
-      case None                  => Left(DecodeError.Missing(name))
-      case Some(DdbValue.Num(v)) => Right(v)
-      case Some(_)               => Left(DecodeError.WrongType(name, AttributeKind.N))
+      case None => Left(DecodeError.Missing(name))
+      case Some(DdbValue.Num(v)) =>
+        Try(v.toLongExact).toOption.toRight(
+          DecodeError.InvalidValue(name, s"$v is not a whole number")
+        )
+      case Some(_) => Left(DecodeError.WrongType(name, AttributeKind.N))
+    }
+
+  private def int(values: AttributeMap, name: AttributeName): Either[DecodeError, Int] =
+    values.get(name) match {
+      case None => Left(DecodeError.Missing(name))
+      case Some(DdbValue.Num(v)) =>
+        Try(v.toIntExact).toOption.toRight(
+          DecodeError.InvalidValue(name, s"$v is not a 32-bit integer")
+        )
+      case Some(_) => Left(DecodeError.WrongType(name, AttributeKind.N))
     }
 
   private def binary(values: AttributeMap, name: AttributeName): Either[DecodeError, Vector[Byte]] =
