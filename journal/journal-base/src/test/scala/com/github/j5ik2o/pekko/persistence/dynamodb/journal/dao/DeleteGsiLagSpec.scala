@@ -1306,6 +1306,58 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
       }
     }
 
+    "missing JournalHead exhaustively completes the 64-row tail above a visible GSI maximum" in {
+      for (softDelete <- Seq(true, false)) {
+        val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+        val driver = new LaggingInMemoryJournalDriver(
+          system,
+          init,
+          visibleInGsi = Set(1L, 2L, 3L),
+          headEnabled = true,
+          headPresent = false
+        )
+        val dao = buildDao(driver, softDelete = softDelete, headEnabled = true)
+        try {
+          Await.result(dao.deleteMessages(pid, SequenceNumber(67L)).runWith(Sink.head), 10.seconds)
+          if (softDelete) {
+            (1L to 5L).foreach(seq => driver.snapshotTable(seq) shouldBe SoftCell)
+          } else {
+            (1L to 4L).foreach(seq => driver.snapshotTable(seq) shouldBe AbsentCell)
+            driver.snapshotTable(5L) shouldBe TombstoneCell
+          }
+          driver.strongReadCount shouldBe 67
+        } finally {
+          dao.dispose()
+          currentDriverRef.set(null)
+        }
+      }
+    }
+
+    "missing JournalHead fails before mutation when the tail above a visible GSI maximum exceeds 64" in {
+      for (softDelete <- Seq(true, false)) {
+        val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+        val driver = new LaggingInMemoryJournalDriver(
+          system,
+          init,
+          visibleInGsi = Set(1L, 2L, 3L),
+          headEnabled = true,
+          headPresent = false
+        )
+        val dao = buildDao(driver, softDelete = softDelete, headEnabled = true)
+        try {
+          val ex = intercept[IllegalStateException] {
+            Await.result(dao.deleteMessages(pid, SequenceNumber(68L)).runWith(Sink.head), 10.seconds)
+          }
+          ex.getMessage should include("tail gap 65 exceeds the exhaustive limit of 64")
+          driver.snapshotTable shouldBe init
+          driver.strongReadCount shouldBe 3
+        } finally {
+          dao.dispose()
+          currentDriverRef.set(null)
+        }
+      }
+    }
+
     "missing JournalHead exhaustively completes an empty GSI at the 64 boundary" in {
       for (softDelete <- Seq(true, false)) {
         val init = Map(1L -> (LiveCell: CellState), 64L -> (LiveCell: CellState))
