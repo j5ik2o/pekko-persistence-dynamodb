@@ -387,14 +387,19 @@ object DeleteGsiLagSpec {
       )
       with DeleteStrongRowBatchReads {
 
-    private val batchCalls  = new AtomicInteger(0)
-    def batchCallCount: Int = batchCalls.get()
+    private val batchCalls                  = new AtomicInteger(0)
+    private val requestedBatches            = new AtomicReference(Vector.empty[Vector[Long]])
+    def batchCallCount: Int                 = batchCalls.get()
+    def batchRequests: Vector[Vector[Long]] = requestedBatches.get()
 
     override private[dynamodb] def readRowsForDeleteStrongly(
         persistenceId: PersistenceId,
         sequenceNumbers: Vector[SequenceNumber]
     ): Source[DeleteStrongRowBatchResult, NotUsed] = {
       batchCalls.incrementAndGet()
+      requestedBatches.synchronized {
+        requestedBatches.set(requestedBatches.get() :+ sequenceNumbers.map(_.value))
+      }
       Source(sequenceNumbers)
         .flatMapConcat { sequenceNumber =>
           readRowForDeleteStrongly(persistenceId, sequenceNumber).map(sequenceNumber.value -> _)
@@ -1374,6 +1379,42 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
           ex.getMessage should include("batch sequence-attempt budget")
           driver.snapshotTable shouldBe init
           driver.batchCallCount shouldBe 6
+        } finally {
+          dao.dispose()
+          currentDriverRef.set(null)
+        }
+      }
+    }
+
+    for (softDelete <- Seq(true, false)) {
+      s"batch discovery directly enumerates sparse visible sequence numbers without mutation (softDelete=$softDelete)" in {
+        val init = Map(1L -> (LiveCell: CellState), Long.MaxValue -> (LiveCell: CellState))
+        val driver = new BatchLaggingInMemoryJournalDriver(
+          system,
+          init,
+          gsiVisible = Set(1L, Long.MaxValue),
+          unknownBySeq = Map.empty
+        )
+        val dao = buildDao(driver, softDelete = softDelete, headEnabled = false, queryBatchSize = 1)
+        try {
+          val ex = intercept[IllegalStateException] {
+            Await.result(dao.deleteMessages(pid, SequenceNumber(Long.MaxValue)).runWith(Sink.head), 10.seconds)
+          }
+          ex.getMessage should include("exceeded batch sequence-attempt budget of 256")
+          ex.getMessage should include("batchAttempts=250")
+          ex.getMessage should include("visibleRangeAttempts=2")
+          ex.getMessage should include("batchPhysicalReads=6")
+          driver.batchRequests shouldBe Vector(
+            Vector(1L, Long.MaxValue),
+            (2L to 51L).toVector,
+            (52L to 101L).toVector,
+            (102L to 151L).toVector,
+            (152L to 201L).toVector,
+            (202L to 251L).toVector
+          )
+          driver.batchCallCount shouldBe 6
+          driver.strongReadCount shouldBe 252
+          driver.snapshotTable shouldBe init
         } finally {
           dao.dispose()
           currentDriverRef.set(null)

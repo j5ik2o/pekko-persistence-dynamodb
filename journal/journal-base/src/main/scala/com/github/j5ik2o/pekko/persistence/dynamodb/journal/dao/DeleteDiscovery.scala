@@ -298,12 +298,11 @@ private[dynamodb] object DeleteDiscovery {
       def runInteriorHoles(): Future[Unit] =
         if (gsiMin <= 0L || gsiMax < gsiMin) Future.successful(())
         else {
-          probeRangeSequential(
-            longRangeIterator(gsiMin, gsiMax).filter(seq =>
-              !gsiObservedSeqs.contains(seq) && observedSeqNrs.contains(seq)
-            ),
-            observedConfirmation = true
-          ).flatMap { _ =>
+          val observedCandidates = observedSeqNrs.iterator
+            .filter(seq => seq >= gsiMin && seq <= gsiMax && !gsiObservedSeqs.contains(seq))
+            .toList
+            .sorted
+          probeRangeSequential(observedCandidates.iterator, observedConfirmation = true).flatMap { _ =>
             probeRangeSequential(
               longRangeIterator(gsiMin, gsiMax)
                 .filter(seq => !gsiObservedSeqs.contains(seq) && !observedSeqNrs.contains(seq))
