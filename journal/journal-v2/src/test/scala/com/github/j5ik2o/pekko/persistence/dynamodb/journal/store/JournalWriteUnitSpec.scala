@@ -779,6 +779,8 @@ final class JournalWriteUnitSpec
             sequences.foreach(seq => atEnd(seq) shouldBe Some(storedOf(written(seq))))
           } else {
             val failure = failureOf(completed)
+            val undoFailed =
+              sequences.filter(seq => cases(seq).undo != UndoFault.NoFault && undoTried(seq)).toSet
             // The causes of the other rows that S3 suppresses: every `Failed` row (no row is `Unread` here, as no
             // GetItem fails), less the failure returned.
             val otherCauses: Set[Long] =
@@ -793,12 +795,19 @@ final class JournalWriteUnitSpec
                 conflict.conflictingPersistenceId shouldBe Some(otherIdOf(otherIds.min))
                 failed.toSet
               } else {
-                failure shouldBe a[InjectedPutFailure]
-                failure.asInstanceOf[InjectedPutFailure].sequenceNr shouldBe failed.min
+                val hasSuppressed = failed.size > 1 || undoFailed.nonEmpty
+                val rootCause =
+                  if (hasSuppressed) {
+                    failure.getCause shouldBe a[InjectedPutFailure]
+                    failure.getCause.getSuppressed shouldBe empty
+                    failure.getCause
+                  } else {
+                    failure shouldBe a[InjectedPutFailure]
+                    failure
+                  }
+                rootCause.asInstanceOf[InjectedPutFailure].sequenceNr shouldBe failed.min
                 failed.filterNot(_ == failed.min).toSet
               }
-            val undoFailed =
-              sequences.filter(seq => cases(seq).undo != UndoFault.NoFault && undoTried(seq)).toSet
             val suppressed = failure.getSuppressed.toVector
             withClue(s"(iii) the suppressed failures $suppressed, exactly: ") {
               suppressed.size shouldBe otherCauses.size + undoFailed.size

@@ -243,16 +243,17 @@ final class SynchronousAdapterFailureSpec extends AnyFreeSpec with Matchers with
 
         val failure = failureOf(storeOver(adapter, backoff), Seq(1L, 2L, 3L))
 
-        failure match {
+        failure.getCause match {
           case notApplied: PutNotApplied =>
             notApplied.sequenceNr shouldBe 3L
+            notApplied.getSuppressed shouldBe empty
             withClue("the throw of the DeleteItem is suppressed in the failure of the write: ") {
               failure.getSuppressed.toSeq.exists {
                 case thrown: ThrownByAdapter => thrown.request == "DeleteItem" && thrown.sequenceNr == 1L
                 case _                       => false
               } shouldBe true
             }
-          case other => fail(s"expected the failure of the PutItem of 3, got $other")
+          case other => fail(s"expected the failure of the PutItem of 3 as cause, got $other")
         }
         withClue("the undo sent a DeleteItem for every row it may have put: ") {
           deletedSequenceNrs(adapter) shouldBe Set(1L, 2L, 3L)
