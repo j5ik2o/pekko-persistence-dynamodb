@@ -123,7 +123,8 @@ lazy val `schema-check` = (project in file("schema-check"))
     name := "pekko-persistence-dynamodb-schema-check",
     unpublishedModuleSettings,
     libraryDependencies ++= Seq(
-      scalatest.scalatest(scalaTest32Version) % Test
+      scalatest.scalatest(scalaTest32Version) % Test,
+      "org.scalatestplus"                    %% "scalacheck-1-17" % s"$scalaTest32Version.0" % Test
     ),
     Test / javaOptions += s"-Drepo.root=${baseDirectory.value.getParentFile.getAbsolutePath}",
     Test / unmanagedSources += baseDirectory.value.getParentFile / "project" / "ModuleBoundaryCheck.scala"
@@ -143,7 +144,8 @@ lazy val `base` = (project in file("base/base"))
       logback.classic                         % Test,
       slf4j.julToSlf4J                        % Test,
       pekko.streamTestkit(pekkoVersion)       % Test,
-      scalatest.scalatest(scalaTest32Version) % Test
+      scalatest.scalatest(scalaTest32Version) % Test,
+      "org.scalatestplus"                    %% "scalacheck-1-17"    % s"$scalaTest32Version.0" % Test
     )
   ).dependsOn(test % "test->compile")
 
@@ -183,8 +185,9 @@ lazy val `journal-base` = (project in file("journal/journal-base"))
       pekko.streamTestkit(pekkoVersion)       % Test,
       pekko.persistenceTck(pekkoVersion)      % Test,
       scalatest.scalatest(scalaTest32Version) % Test,
-      "ch.qos.logback"                        % "logback-classic" % logbackVersion % Test,
-      "org.slf4j"                             % "jul-to-slf4j"    % slf4jVersion   % Test
+      "org.scalatestplus"                    %% "scalacheck-1-17" % s"$scalaTest32Version.0" % Test,
+      "ch.qos.logback"                        % "logback-classic" % logbackVersion           % Test,
+      "org.slf4j"                             % "jul-to-slf4j"    % slf4jVersion             % Test
     )
   ).dependsOn(base)
 
@@ -234,7 +237,8 @@ lazy val `snapshot-base` = (project in file("snapshot/snapshot-base"))
     name := "pekko-persistence-dynamodb-snapshot-base",
     libraryDependencies ++= Seq(
       pekko.persistence(pekkoVersion),
-      scalatest.scalatest(scalaTest32Version) % Test
+      scalatest.scalatest(scalaTest32Version) % Test,
+      "org.scalatestplus"                    %% "scalacheck-1-17" % s"$scalaTest32Version.0" % Test
     )
   ).dependsOn(base)
 
@@ -278,8 +282,9 @@ lazy val `state-base` = (project in file("state/state-base"))
       pekko.streamTestkit(pekkoVersion)       % Test,
       pekko.persistenceTck(pekkoVersion)      % Test,
       scalatest.scalatest(scalaTest32Version) % Test,
-      "ch.qos.logback"                        % "logback-classic" % logbackVersion % Test,
-      "org.slf4j"                             % "jul-to-slf4j"    % slf4jVersion   % Test
+      "org.scalatestplus"                    %% "scalacheck-1-17" % s"$scalaTest32Version.0" % Test,
+      "ch.qos.logback"                        % "logback-classic" % logbackVersion           % Test,
+      "org.slf4j"                             % "jul-to-slf4j"    % slf4jVersion             % Test
     )
   ).dependsOn(base)
 

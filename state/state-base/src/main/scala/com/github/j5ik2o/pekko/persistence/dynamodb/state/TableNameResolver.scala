@@ -15,7 +15,7 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.state
 
-import com.github.j5ik2o.pekko.persistence.dynamodb.model.PersistenceId
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, PersistenceIdKeyParts }
 import net.ceedubs.ficus.Ficus._
 
 final case class TableName(private val value: String) {
@@ -63,6 +63,22 @@ object TableNameResolver {
 
     override def resolve(persistenceId: PersistenceId): TableName = {
       TableName(persistenceId.prefix.getOrElse(pluginConfig.tableName))
+    }
+
+  }
+
+  /** Opt-in prefix resolver (issues #1009, #1020) that matches `persistence-id-separator` as plain text and falls back
+    * to `table-name` when the id has no separator or starts with the separator.
+    */
+  final class PlainTextPrefix(pluginContext: StatePluginContext) extends TableNameResolver with ToPersistenceIdOps {
+    import pluginContext._
+
+    override def separator: String =
+      pluginConfig.sourceConfig.getAs[String]("persistence-id-separator").getOrElse(PersistenceId.Separator)
+
+    override def resolve(persistenceId: PersistenceId): TableName = {
+      val prefix = PersistenceIdKeyParts.split(persistenceId, separator).map(_._1).filter(_.nonEmpty)
+      TableName(prefix.getOrElse(pluginConfig.tableName))
     }
 
   }

@@ -390,7 +390,7 @@ The state plugin has not the secondary index.
 
 ### Persistence id separator
 
-The default resolvers of the journal and the snapshot store split the `persistenceId` with a separator.
+The default resolvers of the journal, snapshot, and state plugins split the `persistenceId` with a separator.
 `persistence-id-separator` sets it for each plugin. The default value is `-`, which differs from the `|` that Pekko
 Typed puts between the entity type hint and the entity id. Do not change the separator on a table that already has
 rows: the keys of those rows would change.
@@ -398,37 +398,82 @@ rows: the keys of those rows would change.
 ```
 j5ik2o.dynamo-db-journal.persistence-id-separator = "-"
 j5ik2o.dynamo-db-snapshot.persistence-id-separator = "-"
+j5ik2o.dynamo-db-state.persistence-id-separator = "-"
 ```
 
-The default resolvers, `PartitionKeyResolver$PersistenceIdBased` and `SortKeyResolver$PersistenceIdWithSeqNr`,
-give the keys of 1.3.0: they read the separator as a regular expression and keep only the first two parts of the split,
-so two `persistenceId`s can share a key (see the note on writes below), and an id such as `order-`, or any id with the
-separator `.`, cannot be written. These are the class names that the configuration examples of 1.3.0 named, so a
-configuration that names them explicitly keeps the keys of 1.3.0 too. A later release is planned to switch the default
-to the new key format; the {ref}`key migration tools <key-migration>` move the existing rows.
+The default journal and snapshot resolvers, `PartitionKeyResolver$PersistenceIdBased` and
+`SortKeyResolver$PersistenceIdWithSeqNr`, give the keys of 1.3.0: they read the separator as a regular expression and
+keep only the first two parts of the split, so two `persistenceId`s can share a key (see the note on writes below), and
+an id such as `order-`, or any id with a regex metacharacter separator such as `.`, `+`, `*`, `[`, `(`, or `\`, still
+throws an exception. These are the class names that the configuration examples of 1.3.0 named, so a configuration that
+names them explicitly keeps the keys of 1.3.0 too. To use regex metacharacter separators or `persistenceId`s with two
+or more separators in journal or snapshot, opt in to the `PlainText*` resolvers below.
+
+For durable state, the default `PartitionKeyResolver$PersistenceIdBased` and `TableNameResolver$Prefix` preserve 2.0.0
+keys byte for byte for every input that already succeeded (including `|`, `$`, and `^`), and fall back to plain-text
+splitting only when the legacy regular-expression split throws (such as `.`, `+`, `*`, `[`, `(`, or `\`; issue #1020).
+To always split as plain text with a 2,048-byte partition key bound, opt in to
+`state.PartitionKeyResolver$PlainTextPersistenceIdBased` (and `state.TableNameResolver$PlainTextPrefix` when using
+prefix table names). State's default `SortKeyResolver$PersistenceIdBased` already stores the full `persistenceId` as
+`skey` and never collides across `persistenceId`s. A 3.0 release is planned to switch the defaults to the `PlainText*`
+resolvers; the {ref}`key migration tools <key-migration>` move existing journal and snapshot rows.
 
 (key-format-change)=
 
-#### Experimental: the new key format of `PlainTextPersistenceIdBased` and `PlainTextPersistenceIdWithSeqNr` (issue #1009)
+#### Opt-in non-colliding key format: `PlainTextPersistenceIdBased`, `PlainTextPersistenceIdWithSeqNr`, and `PlainTextPrefix` (issues #1009, #1020)
 
-`PartitionKeyResolver$PlainTextPersistenceIdBased` and `SortKeyResolver$PlainTextPersistenceIdWithSeqNr` give every `persistenceId` a key
-of its own. They are experimental. Select them only after you read these cautions:
+`PartitionKeyResolver$PlainTextPersistenceIdBased` (journal, snapshot, and state),
+`SortKeyResolver$PlainTextPersistenceIdWithSeqNr` (journal and snapshot), and `TableNameResolver$PlainTextPrefix`
+(state) match `persistence-id-separator` as plain text and give every `persistenceId` a key of its own. Select them
+after you read these cautions:
 
-- The rows of 1.3.0 keep their old keys until you move them with the {ref}`key migration tools <key-migration>`.
-- Selecting them changes the keys of the `persistenceId`s in the table below. The other keys stay the same, byte for byte.
-- Until the old rows are migrated, the new key of a `persistenceId` can be the old key of another `persistenceId`, and a
-  write to it fails with `KeyConflict` (see the note on writes below).
+- For **new (empty) tables**, select the `PlainText*` resolvers from the start and set `legacy-keys-enabled = false` on
+  both journal and snapshot so no extra conditional requests are sent for 1.3.0 keys.
+- For **existing journal and snapshot tables**, rows written by 1.3.0 keep their old keys until you move them with the
+  {ref}`key migration tools <key-migration>`. Keep `legacy-keys-enabled = true` until `--verify` confirms zero old rows
+  remain.
+- For **existing state tables** (which have no secondary index and no `KeyMigration` tool):
+  - With a non-regex separator (`-`, `_`, `::`, etc.) and `prefix` up to 2,007 UTF-8 bytes, `pkey` and `skey` do not
+    change byte for byte, even for `persistenceId`s with two or more separators; you can switch to
+    `state.PartitionKeyResolver$PlainTextPersistenceIdBased` without data migration.
+  - With a metacharacter separator that previously threw (`+`, `(`, `[`, `\`, etc., or `.` for ids without line
+    terminators), no rows existed for ids containing the separator, so you can apply this release or switch to
+    `PlainTextPersistenceIdBased` directly. With `.`, regular-expression `.` does not match line terminators
+    (`\n`, `\r`, `\u0085`, `\u2028`, `\u2029`), so ids containing line terminators (for example `"\nA.foo"`, where the
+    legacy prefix was `"\n"` vs `"\nA"` under plain-text splitting) may already have stored rows and require offline
+    migration as below.
+  - With `|`, `$`, `^`, `-+`, or `a.` on a state table that already has rows, switching to
+    `PlainTextPersistenceIdBased` changes `pkey` and makes existing rows unreadable via `GetItem`. Keep the default
+    `state.PartitionKeyResolver$PersistenceIdBased` (and `TableNameResolver$Prefix` if used; state does not collide
+    because `skey` is the full `persistenceId`), or run an offline table scan migration while writers are stopped before
+    switching. If you also switch from `TableNameResolver$Prefix` to `TableNameResolver$PlainTextPrefix`, the resolved
+    table name itself can change (for example, separator `-+` with id `north-store-+1` resolves to old table `north` vs
+    new table `north-store`), so you must also create the new target tables and move rows across tables during offline
+    migration.
+- Selecting `PlainText*` changes the keys of the `persistenceId`s in the table below. The other keys stay the same, byte
+  for byte.
+- Until old journal or snapshot rows are migrated, the new key of a `persistenceId` can be the old key of another
+  `persistenceId`, and a write to it fails with `KeyConflict` (see the note on writes below).
 - They were measured only on DynamoDB Local, not on DynamoDB or with DAX.
-- A later release is planned to make them the default.
+- A 3.0 release is planned to make them the default.
 
 ```
 j5ik2o.dynamo-db-journal {
   partition-key-resolver-class-name = "com.github.j5ik2o.pekko.persistence.dynamodb.journal.PartitionKeyResolver$PlainTextPersistenceIdBased"
   sort-key-resolver-class-name = "com.github.j5ik2o.pekko.persistence.dynamodb.journal.SortKeyResolver$PlainTextPersistenceIdWithSeqNr"
+  # Set to false for new tables, or after JournalKeyMigration --verify succeeds:
+  # legacy-keys-enabled = false
 }
 j5ik2o.dynamo-db-snapshot {
   partition-key-resolver-class-name = "com.github.j5ik2o.pekko.persistence.dynamodb.snapshot.PartitionKeyResolver$PlainTextPersistenceIdBased"
   sort-key-resolver-class-name = "com.github.j5ik2o.pekko.persistence.dynamodb.snapshot.SortKeyResolver$PlainTextPersistenceIdWithSeqNr"
+  # Set to false for new tables, or after SnapshotKeyMigration --verify succeeds:
+  # legacy-keys-enabled = false
+}
+j5ik2o.dynamo-db-state {
+  partition-key-resolver-class-name = "com.github.j5ik2o.pekko.persistence.dynamodb.state.PartitionKeyResolver$PlainTextPersistenceIdBased"
+  # Optional, when using prefix-based table names:
+  # table-name-resolver-class-name = "com.github.j5ik2o.pekko.persistence.dynamodb.state.TableNameResolver$PlainTextPrefix"
 }
 ```
 
@@ -1044,10 +1089,14 @@ j5ik2o.dynamo-db-state {
 
 #### Partition Key Resolver Class Name
 
-There are one standard implementations as follows.
+The following built-in implementations are available.
 
-- `com.github.j5ik2o.pekko.persistence.dynamodb.journal.PartitionKeyResolver.PersistenceIdBased`
-  - This is the same implementation as Journal or Snapshot.
+- `com.github.j5ik2o.pekko.persistence.dynamodb.state.PartitionKeyResolver$PlainTextPersistenceIdBased` (opt-in, see {ref}`the non-colliding key format <key-format-change>`)
+  - Computes `shard` as `(BigInt(md5(persistenceId.reverse)).abs % shardCount) + 1`, formatted as a 40-digit zero-padded number.
+  - Uses `${prefix}-${shard}` when `persistenceId` contains `persistence-id-separator` (where `prefix` is the text before the first separator matched as plain text), or `${shard}` when it does not.
+  - When `${prefix}-${shard}` exceeds 2,048 UTF-8 bytes, replaces it with `#h1#${sha256(prefix)}-${shard}#` (`#h1#`, the 64-character lowercase hexadecimal SHA-256 of the UTF-8 `prefix`, `-${shard}`, and a closing `#`).
+- `com.github.j5ik2o.pekko.persistence.dynamodb.state.PartitionKeyResolver$PersistenceIdBased` (Default)
+  - Preserves 2.0.0 keys for existing tables and falls back to plain-text splitting only when the legacy regular-expression split throws (issue #1020).
 
 #### Sort Key Resolver Class Name
 
@@ -1055,7 +1104,18 @@ There are one standard implementations as follows.
 The following implementation is available for built-in use.
 
 - `com.github.j5ik2o.pekko.persistence.dynamodb.state.SortKeyResolver$PersistenceIdBased`
-  - `skey = ${persistenceId}`
+  - `skey = ${persistenceId}` (unique per `persistenceId`, independent of `persistence-id-separator`; note DynamoDB enforces a 1,024-byte UTF-8 sort key limit).
+
+#### Table Name Resolver Class Name
+
+`table-name-resolver-class-name` specifies the implementation class that resolves the DynamoDB table name from `PersistenceId`.
+
+- `com.github.j5ik2o.pekko.persistence.dynamodb.state.TableNameResolver$Config` (Default)
+  - Returns the configured `table-name`.
+- `com.github.j5ik2o.pekko.persistence.dynamodb.state.TableNameResolver$Prefix`
+  - Uses `persistenceId.prefix` (with issue #1020 exception fallback) or falls back to `table-name`.
+- `com.github.j5ik2o.pekko.persistence.dynamodb.state.TableNameResolver$PlainTextPrefix` (opt-in)
+  - Uses the non-empty text before the first `persistence-id-separator` matched as plain text, or falls back to `table-name`. Ensure the resulting prefix satisfies DynamoDB table name rules (`^[a-zA-Z0-9_.-]{3,255}$`).
 
 #### Configure your own implementation
 
