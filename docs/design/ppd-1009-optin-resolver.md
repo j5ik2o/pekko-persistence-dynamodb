@@ -216,8 +216,8 @@ Journal と Snapshot の既定 Resolver（`PersistenceIdBased`・`PersistenceIdW
 State テーブルには `persistence-id` セカンダリインデックスがなく、`KeyMigration` ツールも用意していない。既存テーブルの条件に応じて次の 3 ケースに分かれる。
 
 1. **非正規表現セパレータ（既定 `"-"`・`"_"`・`"::"` 等）のみを使用していたテーブル**: 区切り文字が 2 個以上ある `persistenceId` でも `prefix`（先頭区切り文字の直前）は変わらないため、`prefix` が 2,007 UTF-8 バイトを超える ID が無ければ `pkey`・`skey` は 1 バイトも変わらない。データ移行なしで `state.PartitionKeyResolver$PlainTextPersistenceIdBased` へ切り替えられる。
-2. **`.`・`+`・`(` 等の例外発生セパレータを設定していたテーブル**: 区切り文字を含む ID はこれまで書き込みに失敗していたため既存行が存在しない。本修正の適用または `PlainTextPersistenceIdBased` への切替をそのまま行える。
-3. **`|`・`$`・`^`・`-+`・`a.` 等、2.0.0 で正規表現分割により別 `prefix` が書き込まれていたテーブル**: `PlainTextPersistenceIdBased` へ切り替えると既存行の `pkey` が変わり、`GetItem` で読めなくなる。State は `skey = persistenceId.asString` のためキー衝突は起きない。既存テーブルをそのまま維持する場合は既定の `PartitionKeyResolver$PersistenceIdBased` を継続利用する。`PlainTextPersistenceIdBased` へ移行する場合は、アプリケーション停止後にテーブル全件 Scan で旧 `pkey` 行を新 `pkey` へ移し替えるオフライン移行または新テーブルへの切替を行う。
+2. **`.`・`+`・`(` 等の例外発生セパレータを設定していたテーブル**: 改行文字を含まない ID で区切り文字を含むものはこれまで書き込みに失敗していたため既存行が存在せず、本修正の適用または `PlainTextPersistenceIdBased` への切替をそのまま行える。ただしセパレータが `.` の場合、正規表現の `.` は改行文字（`\n`・`\r`・`\u0085`・`\u2028`・`\u2029`）に一致しないため、改行文字を含む ID（例: `"\nA.foo"`）では旧実装でも行が書き込まれている（旧 prefix `"\n"` に対して新 prefix `"\nA"`）。改行文字を含む ID が存在するテーブルでは、下のケース 3 と同様にオフライン移行が必要になる。
+3. **`|`・`$`・`^`・`-+`・`a.` 等、2.0.0 で正規表現分割により別 `prefix` が書き込まれていたテーブル**: `PlainTextPersistenceIdBased` へ切り替えると既存行の `pkey` が変わり、`GetItem` で読めなくなる。State は `skey = persistenceId.asString` のためキー衝突は起きない。既存テーブルをそのまま維持する場合は既定の `PartitionKeyResolver$PersistenceIdBased`（および `TableNameResolver$Prefix`）を継続利用する。`PlainTextPersistenceIdBased` へ移行する場合は、アプリケーション停止後にテーブル全件 Scan で旧 `pkey` 行を新 `pkey` へ移し替えるオフライン移行または新テーブルへの切替を行う。さらに `TableNameResolver$Prefix` から `TableNameResolver$PlainTextPrefix` へも切り替える場合、移行先のテーブル名自体が変わるケースがある（例: セパレータ `-+`、ID `north-store-+1` では旧テーブル `north`・新テーブル `north-store`）。この場合は旧テーブル内の `pkey` 移行だけでなく、移行先テーブルの作成およびテーブル間の行移動が必要になる。
 
 ## 7. 3.0 向け別 issue に切り出す内容案
 

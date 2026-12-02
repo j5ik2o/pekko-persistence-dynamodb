@@ -436,12 +436,20 @@ after you read these cautions:
   - With a non-regex separator (`-`, `_`, `::`, etc.) and `prefix` up to 2,007 UTF-8 bytes, `pkey` and `skey` do not
     change byte for byte, even for `persistenceId`s with two or more separators; you can switch to
     `state.PartitionKeyResolver$PlainTextPersistenceIdBased` without data migration.
-  - With a metacharacter separator that previously threw (`.`, `+`, `(`, `[`, `\`, etc.), no rows existed for ids
-    containing the separator, so you can apply this release or switch to `PlainTextPersistenceIdBased` directly.
+  - With a metacharacter separator that previously threw (`+`, `(`, `[`, `\`, etc., or `.` for ids without line
+    terminators), no rows existed for ids containing the separator, so you can apply this release or switch to
+    `PlainTextPersistenceIdBased` directly. With `.`, regular-expression `.` does not match line terminators
+    (`\n`, `\r`, `\u0085`, `\u2028`, `\u2029`), so ids containing line terminators (for example `"\nA.foo"`, where the
+    legacy prefix was `"\n"` vs `"\nA"` under plain-text splitting) may already have stored rows and require offline
+    migration as below.
   - With `|`, `$`, `^`, `-+`, or `a.` on a state table that already has rows, switching to
     `PlainTextPersistenceIdBased` changes `pkey` and makes existing rows unreadable via `GetItem`. Keep the default
-    `state.PartitionKeyResolver$PersistenceIdBased` (state does not collide because `skey` is the full `persistenceId`),
-    or run an offline table scan migration while writers are stopped before switching.
+    `state.PartitionKeyResolver$PersistenceIdBased` (and `TableNameResolver$Prefix` if used; state does not collide
+    because `skey` is the full `persistenceId`), or run an offline table scan migration while writers are stopped before
+    switching. If you also switch from `TableNameResolver$Prefix` to `TableNameResolver$PlainTextPrefix`, the resolved
+    table name itself can change (for example, separator `-+` with id `north-store-+1` resolves to old table `north` vs
+    new table `north-store`), so you must also create the new target tables and move rows across tables during offline
+    migration.
 - Selecting `PlainText*` changes the keys of the `persistenceId`s in the table below. The other keys stay the same, byte
   for byte.
 - Until old journal or snapshot rows are migrated, the new key of a `persistenceId` can be the old key of another
@@ -1084,7 +1092,9 @@ j5ik2o.dynamo-db-state {
 The following built-in implementations are available.
 
 - `com.github.j5ik2o.pekko.persistence.dynamodb.state.PartitionKeyResolver$PlainTextPersistenceIdBased` (opt-in, see {ref}`the non-colliding key format <key-format-change>`)
-  - `pkey = ${persistenceId.prefix}-${md5(persistenceId.reverse) % shardCount}`, where `prefix` is the text before the first `persistence-id-separator` matched as plain text, bounded to 2,048 UTF-8 bytes.
+  - Computes `shard` as `(BigInt(md5(persistenceId.reverse)).abs % shardCount) + 1`, formatted as a 40-digit zero-padded number.
+  - Uses `${prefix}-${shard}` when `persistenceId` contains `persistence-id-separator` (where `prefix` is the text before the first separator matched as plain text), or `${shard}` when it does not.
+  - When `${prefix}-${shard}` exceeds 2,048 UTF-8 bytes, replaces it with `#h1#${sha256(prefix)}-${shard}#` (`#h1#`, the 64-character lowercase hexadecimal SHA-256 of the UTF-8 `prefix`, `-${shard}`, and a closing `#`).
 - `com.github.j5ik2o.pekko.persistence.dynamodb.state.PartitionKeyResolver$PersistenceIdBased` (Default)
   - Preserves 2.0.0 keys for existing tables and falls back to plain-text splitting only when the legacy regular-expression split throws (issue #1020).
 
