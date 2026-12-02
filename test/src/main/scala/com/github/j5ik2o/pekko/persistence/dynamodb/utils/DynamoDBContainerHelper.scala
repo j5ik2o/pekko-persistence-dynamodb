@@ -345,9 +345,35 @@ private[dynamodb] trait DockerAssignedPort extends DockerControllerHelperUtil {
 
   override lazy val dynamoDBPort: Int = {
     startContainer()
-    controller
-      .inspectContainer().getNetworkSettings.getPorts
-      .getBindings.get(ExposedPort.tcp(DynamoDBLocalController.DefaultContainerPort)).head.getHostPortSpec.toInt
+    val exposedPort = ExposedPort.tcp(DynamoDBLocalController.DefaultContainerPort)
+    val timeout     = DockerPortBindingResolver.DefaultTimeout * testTimeFactor.toLong
+    try {
+      DockerPortBindingResolver.awaitHostPort(
+        containerId = Option(controller.containerId).flatten,
+        inspect = () => controller.inspectContainer(),
+        exposedPort = exposedPort,
+        timeout = timeout
+      )
+    } catch {
+      case scala.util.control.NonFatal(error) =>
+        cleanupFailedStart(error)
+        throw error
+    }
+  }
+
+  private def cleanupFailedStart(error: Throwable): Unit = {
+    try controller.removeContainer(_.withForce(true))
+    catch {
+      case scala.util.control.NonFatal(cleanupError) =>
+        error.addSuppressed(cleanupError)
+    }
+    if (controller.isDockerClientAutoClose) {
+      try controller.dockerClient.close()
+      catch {
+        case scala.util.control.NonFatal(cleanupError) =>
+          error.addSuppressed(cleanupError)
+      }
+    }
   }
 }
 
