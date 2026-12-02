@@ -20,6 +20,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.utils.ClassCheckUtils
 import net.ceedubs.ficus.Ficus._
 import com.typesafe.config.Config
 
+import java.util.Locale
 import scala.collection.immutable._
 import scala.concurrent.duration._
 
@@ -79,7 +80,7 @@ object ClientConfiguration {
       maxErrorRetry = config.getAs[Int](maxErrorRetryKey),
       retryMode = config
         .getAs[String](CommonConfigKeys.retryModeKey)
-        .map(s => RetryMode.withName(s.toUpperCase)),
+        .map(s => RetryMode.withName(s.toUpperCase(Locale.ROOT))),
       retryPolicyProviderClassName = {
         val className = config.as[String](retryPolicyProviderClassNameKey)
         ClassCheckUtils.requireClassByName(RetryPolicyProviderClassName, className, classNameValidation)
@@ -88,7 +89,7 @@ object ClientConfiguration {
       localAddress = config.getAs[String](localAddressKey),
       protocol = config
         .getAs[String](protocolKey)
-        .map(s => Protocol.withName(s.toUpperCase)),
+        .map(s => Protocol.withName(s.toUpperCase(Locale.ROOT))),
       socketTimeout = config.as[FiniteDuration](CommonConfigKeys.socketTimeoutKey),
       requestTimeout = config.as[FiniteDuration](CommonConfigKeys.requestTimeoutKey),
       clientExecutionTimeout = config.as[FiniteDuration](clientExecutionTimeoutKey),
