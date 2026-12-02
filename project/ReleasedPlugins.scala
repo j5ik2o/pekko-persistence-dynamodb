@@ -98,19 +98,20 @@ object ReleasedPlugins {
                   .select(configurationFilter("compile"), moduleFilter(), artifactFilter(`type` = types)).distinct
               )
             case Left(warning) =>
-              val messages =
-                attemptLogger.capturedWarningsAndErrors ++
+              val resolveMessages =
                 warning.resolveException.messages ++
                 ReleasedPluginsRetry.throwableMessages(warning.resolveException)
               val fallback =
                 Option(warning.resolveException.getMessage)
                   .filter(_.trim.nonEmpty)
                   .getOrElse(warning.resolveException.getClass.getName)
-              val reason = ReleasedPluginsRetry.summarizeFailure(messages, fallback)
-              val transient =
-                ReleasedPluginsRetry.isTransientFailure(reason) ||
-                ReleasedPluginsRetry.isTransientThrowable(warning.resolveException)
-              Left(ReleasedPluginsRetry.FailureDetail(reason, transient))
+              val failure = ReleasedPluginsRetry.classifyResolutionFailure(
+                resolveMessages = resolveMessages,
+                capturedLogMessages = attemptLogger.capturedWarningsAndErrors,
+                fallback = fallback,
+                throwable = Some(warning.resolveException)
+              )
+              Left(failure)
           }
         }
         result.value match {

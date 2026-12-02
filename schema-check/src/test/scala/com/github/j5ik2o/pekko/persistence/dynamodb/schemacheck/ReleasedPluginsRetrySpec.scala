@@ -158,12 +158,62 @@ final class ReleasedPluginsRetrySpec extends AnyFreeSpec with Matchers {
       ReleasedPluginsRetry.isTransientFailure(summary) shouldBe true
     }
 
+    "extracts the underlying HTTP 429 line from a multi-line message even after 400+ chars of not-found lines" in {
+      val longNotFound = (1 to 6)
+        .map(i =>
+          s"  not found: https://repo$i.example.invalid/maven2/com/example/very-long-artifact-name-$i/1.0.59/artifact-$i.pom"
+        )
+        .mkString("\n")
+      val multiline =
+        s"Error downloading io.github.j5ik2o:pekko-persistence-dynamodb-journal-v2_3:1.0.59\n$longNotFound\n" +
+        "  download error: Caught java.io.IOException (Server returned HTTP response code: 429 for URL: https://repo1.maven.org/x.pom)"
+      multiline.indexOf("429") should be > 400
+
+      val summary = ReleasedPluginsRetry.summarizeFailure(
+        messages = Seq(multiline),
+        fallback = "Error downloading"
+      )
+      summary should include("HTTP response code: 429")
+      summary.length should be <= 400
+      ReleasedPluginsRetry.isTransientFailure(summary) shouldBe true
+    }
+
     "collapses newlines and caps length for JVM system property propagation" in {
       val raw       = "line 1\n  line 2\r\n" + ("x" * 500)
       val sanitized = ReleasedPluginsRetry.sanitizeSystemPropertyValue(raw, maxLength = 80)
       sanitized should not include "\n"
       sanitized should not include "\r"
       sanitized.length should be <= 80
+    }
+  }
+
+  "classifyResolutionFailure" - {
+    "ignores stale 503 warnings in captured logs when resolveMessages already reports a permanent 404/not-found failure" in {
+      val detail = ReleasedPluginsRetry.classifyResolutionFailure(
+        resolveMessages = Seq(
+          "Error downloading com.example:dep-b_3:1.0.59\n" +
+          "  not found: https://repo1.maven.org/maven2/com/example/dep-b_3/1.0.59/dep-b_3-1.0.59.pom"
+        ),
+        capturedLogMessages = Seq(
+          "  download error: Caught java.io.IOException (Server returned HTTP response code: 503 for URL: https://repo1.maven.org/dep-a.pom)"
+        ),
+        fallback = "Error downloading"
+      )
+      detail.transient shouldBe false
+      detail.reason should include("not found:")
+      detail.reason should not include "503"
+    }
+
+    "falls back to captured logs when resolveMessages only contains a generic Error downloading header" in {
+      val detail = ReleasedPluginsRetry.classifyResolutionFailure(
+        resolveMessages = Seq("ResolveException: Error downloading"),
+        capturedLogMessages = Seq(
+          "  download error: Caught java.io.IOException (Server returned HTTP response code: 429 for URL: https://repo1.maven.org/x.pom)"
+        ),
+        fallback = "Error downloading"
+      )
+      detail.transient shouldBe true
+      detail.reason should include("HTTP response code: 429")
     }
   }
 

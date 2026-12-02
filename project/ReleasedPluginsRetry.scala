@@ -43,6 +43,9 @@ object ReleasedPluginsRetry {
   private val TransientPattern: Regex =
     """(?i)(?:(?:http(?:\s+response)?\s+code|status(?:\s+code)?)\s*[:=]?\s*(?:429|5\d\d)\b|\bhttp\s+(?:429|5\d\d)\b|\b429\s+too\s+many\s+requests\b|\btoo\s+many\s+requests\b|\b(?:500|502|503|504)\s+(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout)\b|timed\s*out|connection\s+reset|unexpected\s+end\s+of\s+file|sockettimeoutexception)""".r
 
+  private val SpecificDiagnosticPattern: Regex =
+    """(?i)(?:download\s+error|not\s+found|(?:http(?:\s+response)?\s+code|status(?:\s+code)?)\s*[:=]?\s*\d{3}\b|\bhttp\s+\d{3}\b|unauthorized|forbidden|checksum|timed\s*out|connection\s+reset|connection\s+refused|unknown\s+host|unresolved\s+dependency)""".r
+
   private val MaxCauseDepth = 16
 
   def isTransientFailure(message: String): Boolean =
@@ -77,12 +80,14 @@ object ReleasedPluginsRetry {
   }
 
   def summarizeFailure(messages: Seq[String], fallback: String): String = {
-    val cleaned     = messages.map(collapseWhitespace).filter(_.nonEmpty).distinct
-    val prioritized = cleaned.filter(m => isTransientFailure(m) || m.toLowerCase.contains("download error"))
+    val lines              = splitLines(messages)
+    val transientLines     = lines.filter(isTransientFailure)
+    val downloadErrorLines = lines.filter(_.toLowerCase.contains("download error"))
     val selected =
-      if (prioritized.nonEmpty) prioritized
-      else if (cleaned.nonEmpty) cleaned
-      else Seq(collapseWhitespace(Option(fallback).getOrElse("unknown resolution failure"))).filter(_.nonEmpty)
+      if (transientLines.nonEmpty) transientLines
+      else if (downloadErrorLines.nonEmpty) downloadErrorLines
+      else if (lines.nonEmpty) lines
+      else splitLines(Seq(Option(fallback).getOrElse("unknown resolution failure")))
     sanitizeSystemPropertyValue(selected.mkString("; "))
   }
 
@@ -92,6 +97,21 @@ object ReleasedPluginsRetry {
     else if (collapsed.length <= maxLength) collapsed
     else if (maxLength <= 3) collapsed.take(maxLength)
     else collapsed.take(maxLength - 3) + "..."
+  }
+
+  def classifyResolutionFailure(
+      resolveMessages: Seq[String],
+      capturedLogMessages: Seq[String],
+      fallback: String,
+      throwable: Option[Throwable] = None
+  ): FailureDetail = {
+    val resolveLines = splitLines(resolveMessages)
+    val effectiveMessages =
+      if (hasSpecificDiagnostic(resolveLines)) resolveLines
+      else capturedLogMessages ++ resolveMessages
+    val reason    = summarizeFailure(effectiveMessages, fallback)
+    val transient = isTransientFailure(reason) || throwable.exists(isTransientThrowable)
+    FailureDetail(reason, transient)
   }
 
   def failureFromThrowable(throwable: Throwable): FailureDetail = {
@@ -138,6 +158,16 @@ object ReleasedPluginsRetry {
 
     loop(throwable, Vector.empty)
   }
+
+  private def splitLines(messages: Seq[String]): Seq[String] =
+    messages
+      .flatMap(m => Option(m).toSeq.flatMap(_.split("\\r?\\n|\\r")))
+      .map(collapseWhitespace)
+      .filter(_.nonEmpty)
+      .distinct
+
+  private def hasSpecificDiagnostic(lines: Seq[String]): Boolean =
+    lines.exists(line => isTransientFailure(line) || SpecificDiagnosticPattern.findFirstIn(line).isDefined)
 
   private def collapseWhitespace(value: String): String =
     value.replaceAll("\\s+", " ").trim
