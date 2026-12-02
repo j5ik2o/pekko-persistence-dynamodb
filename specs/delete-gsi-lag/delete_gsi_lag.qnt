@@ -96,7 +96,7 @@ module delete_gsi_lag {
   var checked: Set[int]          // seqNrs already resolved (Present or Absent) by strong read
   var pendingUnknown: Set[int]   // seqNrs whose last strong read returned Unknown
 
-  // Forward probe state (used when headEnabled == false and toSeq == UNBOUNDED)
+  // Forward probe state (used when headEnabled == false and toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT)
   var fwdCursor: int
   var fwdConsecAbsent: int
   var fwdDone: bool
