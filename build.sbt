@@ -127,7 +127,10 @@ lazy val `schema-check` = (project in file("schema-check"))
       "org.scalatestplus"                    %% "scalacheck-1-17" % s"$scalaTest32Version.0" % Test
     ),
     Test / javaOptions += s"-Drepo.root=${baseDirectory.value.getParentFile.getAbsolutePath}",
-    Test / unmanagedSources += baseDirectory.value.getParentFile / "project" / "ModuleBoundaryCheck.scala"
+    Test / unmanagedSources ++= Seq(
+      baseDirectory.value.getParentFile / "project" / "ModuleBoundaryCheck.scala",
+      baseDirectory.value.getParentFile / "project" / "ReleasedPluginsRetry.scala"
+    )
   )
 
 lazy val `base` = (project in file("base/base"))
