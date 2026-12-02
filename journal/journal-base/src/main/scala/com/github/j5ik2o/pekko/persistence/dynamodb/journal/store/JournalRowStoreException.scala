@@ -32,12 +32,15 @@ object JournalRowStoreException {
         cause
       )
 
-  /** A write was refused because the key of the row already holds an event of another persistence id.
+  /** A write was refused because the key of the row already holds an event of another persistence id, or an event of
+    * the same persistence id at another sequence number.
     *
     * The default key resolvers give two persistence ids the same key when they differ only after the second separator
-    * (issue #1009). Earlier releases overwrote the other event; the write now fails and leaves it as it is. Retrying
-    * does not help: give the persistence id at most one separator, or see the compatibility note on the persistence id
-    * separator in the documentation.
+    * (issue #1009). A custom `SortKeyResolver` or `PartitionKeyResolver` can also map two sequence numbers of the same
+    * persistence id to the same key (issue #1063). Earlier releases overwrote the other event; the write now fails and
+    * leaves it as it is. Retrying does not help: give the persistence id at most one separator (or see the
+    * compatibility note on the persistence id separator in the documentation), or fix the key resolvers so distinct
+    * sequence numbers map to distinct keys.
     */
   final class KeyConflict(
       val persistenceId: String,
@@ -46,6 +49,8 @@ object JournalRowStoreException {
       val key: String
   ) extends JournalRowStoreException(
         conflictingPersistenceId match {
+          case Some(id) if id == persistenceId =>
+            s"persistenceId=[$persistenceId]: the journal row for sequence number $sequenceNr was not written because its key ($key) already holds an event of the same persistenceId at another sequence number. Check the configured SortKeyResolver and PartitionKeyResolver, which mapped different sequence numbers of the same persistenceId to the same key."
           case Some(id) =>
             s"persistenceId=[$persistenceId]: the journal row for sequence number $sequenceNr was not written because its key ($key) already holds an event of persistenceId=[$id]. The two ids resolve to the same key; see https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1009 for the workaround."
           case None =>
