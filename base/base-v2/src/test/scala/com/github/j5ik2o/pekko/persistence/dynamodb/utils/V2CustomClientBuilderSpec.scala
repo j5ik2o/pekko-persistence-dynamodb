@@ -36,6 +36,7 @@ import software.amazon.awssdk.http.{ ExecutableHttpRequest, HttpExecuteRequest, 
 import software.amazon.awssdk.http.apache.ApacheHttpClient
 import software.amazon.awssdk.http.async.{ AsyncExecuteRequest, SdkAsyncHttpClient }
 import software.amazon.awssdk.http.nio.netty.NettyNioAsyncHttpClient
+import software.amazon.awssdk.metrics.{ MetricCollection, MetricPublisher }
 import software.amazon.awssdk.services.dynamodb.{ DynamoDbAsyncClientBuilder, DynamoDbClientBuilder }
 import software.amazon.awssdk.utils.AttributeMap
 
@@ -76,6 +77,11 @@ object V2CustomClientBuilderSpec {
   }
 
   final class NoOpExecutionInterceptor extends ExecutionInterceptor
+
+  final class NoOpMetricPublisher extends MetricPublisher {
+    override def publish(metricCollection: MetricCollection): Unit = ()
+    override def close(): Unit                                     = ()
+  }
 
   final class CustomV2CredentialsProviderProvider extends AwsCredentialsProviderProvider {
     override def create: Option[AwsCredentialsProvider] = {
@@ -312,6 +318,25 @@ final class V2CustomClientBuilderSpec extends AnyFreeSpec with Matchers with Bef
              |client-version = "v2"
              |v2.execution-interceptor-class-names = ["${classOf[NoOpExecutionInterceptor].getName}"]
              |""".stripMargin
+        )
+      }
+    }
+
+    "rejects non-ExecutionInterceptor classes in execution-interceptor-class-names" in {
+      an[IllegalArgumentException] should be thrownBy {
+        parseClientConfig(
+          s"""
+             |client-version = "v2"
+             |v2.execution-interceptor-class-names = ["${classOf[NoOpMetricPublisher].getName}"]
+             |""".stripMargin
+        )
+      }
+      an[IllegalArgumentException] should be thrownBy {
+        parseClientConfig(
+          """
+            |client-version = "v2"
+            |v2.execution-interceptor-class-names = ["java.lang.String"]
+            |""".stripMargin
         )
       }
     }
