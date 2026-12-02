@@ -1,6 +1,6 @@
 # The quint runs of delete_gsi_lag.qnt (PPD #1070; design: docs/design/ppd-1070-delete-gsi-lag.md).
 # One run per line: <pass|violation> <file> <arguments of quint run>. These are random samples, not proofs.
-# 1. Fixed design on the complete-guarantee regime (bounded toSeq OR headEnabled == true):
+# 1. Fixed design on the complete-guarantee regime (headEnabled == true OR toSeq - gsiMax <= TAIL_EXHAUSTIVE_LIMIT):
 #    all 7 invariants with zero exclusions, and all 14 witnesses reachable.
 pass delete_gsi_lag.qnt --init initFixedGuaranteed --invariants noLaggingLiveMissed tombstoneAtTrueHighest softBodyAndRangePreserved noUnresolvedUnknownOnSuccess noMutationOnDiscoveryFailure boundedStrongReads boundedUnknownRetries --max-samples 10000 --max-steps 20 --seed 0x1070 --witnesses wSoftSucceeded wSoftCaughtTailLag wSoftCaughtHoleLag wSoftCaughtPrefixLag wSoftEmptyGsiCaughtLag wHardSucceeded wHardCaughtTailLag wHardCaughtHoleLag wHardPreservedSoft wHeadBoundUsed wUnknownRetriedAndRecovered wFailedOnUnknownCap wFailedOnBudgetCap wFailedOnHeadRead wSplitGsiReadCaughtAnchor
 # 2. Fixed design across all combinations including headEnabled == false + (toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT) forward probe:

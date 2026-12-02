@@ -144,12 +144,13 @@ Phase 1 が全対象を確定して完了した場合のみ、既存の書き込
 
 | シナリオ | 追加 GSI クエリ | 追加強い `GetItem`（1 RCU/回） | 挙動 |
 | :--- | :--- | :--- | :--- |
-| 定常（ラグなし、`deleteMessages(snapshotSeqNr)`、`gsiMin == 1`） | 1 回（1 RCU、`limit=1`） | **0 回** | 追加レイテンシほぼゼロ |
-| 定常（ラグなし、`deleteMessages(snapshotSeqNr)`、前回削除済みあり） | 1 回（1 RCU） | **1 回**（`gsiMin - 1` の `Soft` 確認で即停止） | 1 RCU のみ |
-| 定常（ラグなし、`deleteMessages(Long.MaxValue)`） | 1 回（1 RCU） | **2〜3 回**（末尾 2 回 + 先頭 0〜1 回） | 定数コストで即完了 |
-| 末尾ラグ `k` 件（`k <= MAX_STRONG_READS`） | 1 回（1 RCU） | **`k`〜`k + 3` 回** | 全 `k` 件を即座に捕捉・削除 |
-| 中間穴ラグ `m` 件 | 1 回（1 RCU） | **`m`〜`m + 1` 回** | 全 `m` 件を即座に捕捉・削除 |
-| 異常系（広大な欠番または継続的障害） | 1 回（1 RCU） | **最大 `MAX_STRONG_READS`（既定 2048 回）で強制停止** | ベーステーブル未変更で `DeleteMessagesFailure` |
+| 定常（ラグなし、`deleteMessages(snapshotSeqNr)`、`gsiMin == 1`） | 1 回（`highestSequenceNrUpTo`、`limit=1`） | **0 回** | 追加レイテンシほぼゼロ |
+| 定常（ラグなし、`deleteMessages(snapshotSeqNr)`、前回削除済みあり・`gsiMin - 1 <= 64`） | 1 回（`highestSequenceNrUpTo`） | **`gsiMin - 1` 回**（先頭 `1..gsiMin-1` を全件確認。例: `1..32` が `Soft`、`33..40` が `Live`、`toSeq=40` なら 32 回） | 先頭 64 件以下を全件確認 |
+| 定常（ラグなし、`deleteMessages(snapshotSeqNr)`、前回削除済みあり・`gsiMin - 1 > 64`） | 1 回（`highestSequenceNrUpTo`） | **1 回**（`gsiMin - 1` の `Soft` 確認で即停止） | 定数コストで即停止 |
+| 定常（ラグなし、`deleteMessages(Long.MaxValue)`） | 1 回（`highestSequenceNrUpTo`） | **`gsiMin == 1`: 2 回** / **`gsiMin - 1 <= 64`: `2 + (gsiMin - 1)` 回**（例: `1..32` が `Soft` なら 34 回） / **`gsiMin - 1 > 64`: 3 回**（末尾 2 回 + 先頭 1 回） | `gsiMin - 1 > 64` では定数コストで即完了 |
+| 末尾ラグ `k` 件（`k <= MAX_STRONG_READS`） | 1 回（`highestSequenceNrUpTo`） | **`k`〜`k + 2` 回**（+ 先頭探索分: `gsiMin == 1` なら 0 回、`gsiMin - 1 <= 64` なら `gsiMin - 1` 回、`> 64` なら 1 回） | 全 `k` 件を即座に捕捉・削除 |
+| 中間穴ラグ `m` 件 | **2 回**（`highestSequenceNrUpTo` + `getDeletedSequenceNumbersInRange`。後者が空集合でも問い合わせは発生） | **`m` 回**（+ 先頭探索分: `gsiMin == 1` なら 0 回、`gsiMin - 1 <= 64` なら `gsiMin - 1` 回、`> 64` なら 1 回） | 全 `m` 件を即座に捕捉・削除 |
+| 異常系（広大な欠番または継続的障害） | 1〜2 回 | **最大 `MAX_STRONG_READS`（既定 2048 回）で強制停止** | ベーステーブル未変更で `DeleteMessagesFailure` |
 
 - `docs/known-gaps.md`（PR #1069 行）への影響: 本修正により「削除時の GSI 遅延による消し残し」は解消し、同項目に残る発生条件は「削除処理が途中で失敗・中断した場合」のみとなる（実装 PR で同項目の記述を更新する）。
 

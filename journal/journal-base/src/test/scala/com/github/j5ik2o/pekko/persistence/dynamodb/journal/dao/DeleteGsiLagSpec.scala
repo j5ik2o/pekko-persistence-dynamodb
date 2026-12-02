@@ -1002,6 +1002,235 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
       r1Flaky shouldBe a[DeleteStrongRowResult.Unknown]
     }
 
+    "dual-copy soft delete does not skip a sequence number whose only GSI-deleted copy is on a legacy key (#1070 review)" in {
+      import system.dispatcher
+      val adapter = new InMemoryDdbAdapter(
+        Map(
+          JournalTestSupport.schema.table -> Vector(
+            JournalTestSupport.schema.partitionKey,
+            JournalTestSupport.schema.sortKey
+          )
+        )
+      )
+      val legacyResolver = new PartitionKeyResolver with PartitionKeyResolver.LegacyKeys {
+        override def resolve(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): PartitionKey =
+          PartitionKey(s"cur-${persistenceId.asString}")
+        override def resolveLegacy(persistenceId: PersistenceId): Option[PartitionKey] =
+          Some(PartitionKey(s"leg-${persistenceId.asString}"))
+      }
+
+      def makeKey(pkey: String, seq: Long): RowKey =
+        RowKey(
+          JournalTestSupport.schema.table,
+          AttributeMap(
+            Vector(
+              JournalTestSupport.schema.partitionKey -> DdbValue.Str(pkey),
+              JournalTestSupport.schema.sortKey      -> DdbValue.Str("%019d".format(seq))
+            )
+          )
+        )
+
+      val p   = PersistenceId("dual-copy-soft-pid")
+      val k1c = makeKey(s"cur-${p.asString}", 1L)
+      val k2c = makeKey(s"cur-${p.asString}", 2L)
+      val k2l = makeKey(s"leg-${p.asString}", 2L)
+      val k3c = makeKey(s"cur-${p.asString}", 3L)
+
+      // Hide k2c from GSI queries to simulate GSI lag on the current-key Live copy of seq 2.
+      val laggingGsiAdapter = new DdbClientAdapter {
+        override def capabilities: CapabilityProfile = adapter.capabilities
+        override def close(): Unit                   = adapter.close()
+        override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] =
+          adapter.queryAll(query).filterNot(item => JournalTestSupport.schema.tableSpec.keyOf(item) == Right(k2c))
+        override def run(operation: Operation): Source[OperationResult, NotUsed] =
+          operation match {
+            case q: Operation.Query if q.index.isDefined =>
+              adapter.run(q).map {
+                case OperationResult.Items(items, lastKey) =>
+                  OperationResult.Items(
+                    items.filterNot(item => JournalTestSupport.schema.tableSpec.keyOf(item) == Right(k2c)),
+                    lastKey
+                  )
+                case other => other
+              }
+            case other => adapter.run(other)
+          }
+      }
+
+      val store = new JournalRowStore(
+        schema = JournalTestSupport.schema,
+        partitionKeyResolver = legacyResolver,
+        sortKeyResolver = JournalTestSupport.sortKeyResolver,
+        adapter = laggingGsiAdapter,
+        queryBatchSize = 16,
+        consistentRead = false,
+        batchWriteLimit = 25,
+        readBackoffConfig = JournalTestSupport.disabledBackoff,
+        writeBackoffConfig = JournalTestSupport.disabledBackoff,
+        headConfig = None
+      )
+
+      def putDirect(key: RowKey, row: JournalRow): Unit = {
+        val item = store.rowCodec.encode(row, key)
+        Await.result(
+          adapter.run(Operation.Put(JournalTestSupport.schema.table, item, None)).runWith(Sink.head),
+          5.seconds
+        )
+      }
+
+      val row1 = JournalTestSupport.row(p, 1L, "ev-1", deleted = false)
+      val row2 = JournalTestSupport.row(p, 2L, "ev-2-cur-live", deleted = false)
+      val row3 = JournalTestSupport.row(p, 3L, "ev-3", deleted = false)
+      putDirect(k1c, row1)
+      putDirect(k2l, JournalTestSupport.row(p, 2L, "ev-2-leg-soft", deleted = true))
+      putDirect(k2c, row2)
+      putDirect(k3c, row3)
+
+      // Only the legacy key of seq 2 is deleted in GSI; current key is lagging Live.
+      // getDeletedSequenceNumbersInRange MUST NOT mark seq 2 as fully deleted.
+      val deletedInGap = Await.result(
+        store.getDeletedSequenceNumbersInRange(p, SequenceNumber(1L), SequenceNumber(3L)).runWith(Sink.head),
+        5.seconds
+      )
+      deletedInGap should not contain 2L
+
+      // discoverForSoftDelete must strongly read seq 2 and discover the lagging current-key Live copy.
+      val discovered = Await.result(
+        DeleteDiscovery
+          .discoverForSoftDelete(
+            persistenceId = p,
+            toSequenceNr = 3L,
+            gsiLiveRows = Seq(row1, row3),
+            strongReader = store.asDeleteStrongRowReads,
+            headEnabled = false,
+            headSequenceNr = _ => Source.single(None),
+            limits = DeleteDiscovery.Limits.default(16)
+          )
+          .runWith(Sink.head),
+        5.seconds
+      )
+      discovered.map(_.sequenceNumber.value) shouldBe Vector(1L, 2L, 3L)
+
+      // Once BOTH derivable keys (current + legacy) are deleted in GSI, seq 2 IS confirmed deleted.
+      putDirect(k2c, row2.withDeleted)
+      val fullGsiStore = new JournalRowStore(
+        schema = JournalTestSupport.schema,
+        partitionKeyResolver = legacyResolver,
+        sortKeyResolver = JournalTestSupport.sortKeyResolver,
+        adapter = adapter,
+        queryBatchSize = 16,
+        consistentRead = false,
+        batchWriteLimit = 25,
+        readBackoffConfig = JournalTestSupport.disabledBackoff,
+        writeBackoffConfig = JournalTestSupport.disabledBackoff,
+        headConfig = None
+      )
+      val bothDeleted = Await.result(
+        fullGsiStore.getDeletedSequenceNumbersInRange(p, SequenceNumber(1L), SequenceNumber(3L)).runWith(Sink.head),
+        5.seconds
+      )
+      bothDeleted should contain(2L)
+
+      // Single derivable key (no legacy key): one GSI-deleted copy at currentKey confirms seq 2 is deleted.
+      val singleKeyResolver = new PartitionKeyResolver {
+        override def resolve(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): PartitionKey =
+          PartitionKey(s"cur-${persistenceId.asString}")
+      }
+      val singleKeyStore = new JournalRowStore(
+        schema = JournalTestSupport.schema,
+        partitionKeyResolver = singleKeyResolver,
+        sortKeyResolver = JournalTestSupport.sortKeyResolver,
+        adapter = adapter,
+        queryBatchSize = 16,
+        consistentRead = false,
+        batchWriteLimit = 25,
+        readBackoffConfig = JournalTestSupport.disabledBackoff,
+        writeBackoffConfig = JournalTestSupport.disabledBackoff,
+        headConfig = None
+      )
+      val singleKeyDeleted = Await.result(
+        singleKeyStore.getDeletedSequenceNumbersInRange(p, SequenceNumber(1L), SequenceNumber(3L)).runWith(Sink.head),
+        5.seconds
+      )
+      singleKeyDeleted should contain(2L)
+    }
+
+    "interior hole discovery handles gsiMin == gsiMax == Long.MaxValue without Long overflow (#1070 review)" in {
+      import system.dispatcher
+      val p      = PersistenceId("max-long-pid")
+      val maxSeq = Long.MaxValue
+      val maxRow = JournalTestSupport.row(p, maxSeq, "ev-max", deleted = false)
+      val maxKey = RowKey(
+        JournalTestSupport.schema.table,
+        AttributeMap(
+          Vector(
+            JournalTestSupport.schema.partitionKey -> DdbValue.Str(p.asString),
+            JournalTestSupport.schema.sortKey      -> DdbValue.Str("%019d".format(maxSeq))
+          )
+        )
+      )
+
+      val strongReads = new java.util.concurrent.atomic.AtomicInteger(0)
+      val reader = new DeleteStrongRowReads {
+        override private[dynamodb] def readRowForDeleteStrongly(
+            persistenceId: PersistenceId,
+            sequenceNumber: SequenceNumber
+        ): Source[DeleteStrongRowResult, NotUsed] = {
+          strongReads.incrementAndGet()
+          if (sequenceNumber.value == maxSeq) Source.single(DeleteStrongRowResult.Present(Vector(maxRow -> maxKey)))
+          else Source.single(DeleteStrongRowResult.Absent)
+        }
+        override private[dynamodb] def highestSequenceNrUpTo(
+            persistenceId: PersistenceId,
+            toSequenceNr: SequenceNumber
+        ): Source[Option[Long], NotUsed] = Source.single(Some(maxSeq))
+        override private[dynamodb] def getDeletedSequenceNumbersInRange(
+            persistenceId: PersistenceId,
+            fromSequenceNr: SequenceNumber,
+            toSequenceNr: SequenceNumber
+        ): Source[Set[Long], NotUsed] = Source.single(Set.empty)
+      }
+
+      // Case 1: Long.MaxValue is already in gsiObservedSeqs (must not overflow cur += 1 in holeIter.advance()).
+      val resObserved = Await.result(
+        DeleteDiscovery
+          .discoverForSoftDelete(
+            persistenceId = p,
+            toSequenceNr = maxSeq,
+            gsiLiveRows = Seq(maxRow),
+            strongReader = reader,
+            headEnabled = false,
+            headSequenceNr = _ => Source.single(None),
+            limits = DeleteDiscovery.Limits.default(16)
+          )
+          .runWith(Sink.head),
+        5.seconds
+      )
+      resObserved.map(_.sequenceNumber.value) shouldBe Vector(maxSeq)
+      // Only prefix backward probe (2 Absents below Long.MaxValue), never negative seqNrs or budget exhaustion.
+      strongReads.get() shouldBe 2
+
+      // Case 2: Long.MaxValue is an unconfirmed anchor (empty gsiLiveRows, highestSequenceNrUpTo = Some(Long.MaxValue)).
+      strongReads.set(0)
+      val resAnchor = Await.result(
+        DeleteDiscovery
+          .discoverForSoftDelete(
+            persistenceId = p,
+            toSequenceNr = maxSeq,
+            gsiLiveRows = Seq.empty,
+            strongReader = reader,
+            headEnabled = false,
+            headSequenceNr = _ => Source.single(None),
+            limits = DeleteDiscovery.Limits.default(16)
+          )
+          .runWith(Sink.head),
+        5.seconds
+      )
+      resAnchor.map(_.sequenceNumber.value) shouldBe Vector(maxSeq)
+      // 1 strong read on Long.MaxValue anchor + 2 Absents below Long.MaxValue.
+      strongReads.get() shouldBe 3
+    }
+
     "PBT (P1/P3/P5): guaranteed regime (head.enabled=true or toSeq - gsiMax <= 64) satisfies I1, I2, I3, idempotency" in {
       val cellGen: Gen[CellState] = Gen.oneOf(LiveCell, SoftCell, TombstoneCell, AbsentCell)
       val caseGen = for {

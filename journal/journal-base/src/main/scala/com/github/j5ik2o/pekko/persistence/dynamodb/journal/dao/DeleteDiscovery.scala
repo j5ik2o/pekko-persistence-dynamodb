@@ -212,9 +212,11 @@ private[dynamodb] object DeleteDiscovery {
         gsiMax = math.max(if (gsiLiveSeqs.isEmpty) 0L else gsiLiveSeqs.max, gsiHighestAny)
         gsiMin = if (gsiLiveSeqs.isEmpty) gsiMax else gsiLiveSeqs.min
         // When interior gaps exist in [gsiMin, gsiMax] (e.g. rows already soft-deleted by an earlier partial delete),
-        // fetch deleted sequence numbers in [gsiMin, gsiMax] from the GSI so already-deleted rows do not consume the
-        // strong-read budget (#1070 review). When gsiLiveSeqs is empty and gsiMin == gsiMax == gsiHighestAny, the
-        // unconfirmed anchor is intentionally NOT skipped and is strongly read.
+        // fetch sequence numbers whose every derivable base-table key is already confirmed deleted in the GSI so they
+        // do not consume the strong-read budget (#1070 review). A sequence number with only one of multiple derivable
+        // keys deleted in the GSI (e.g. legacy deleted while current is lagging Live) is NOT returned and is strongly
+        // read. When gsiLiveSeqs is empty and gsiMin == gsiMax == gsiHighestAny, the unconfirmed anchor is also
+        // strongly read.
         hasInteriorGap = gsiMin > 0L && gsiMax > gsiMin && gsiLiveSeqs.size.toLong < (gsiMax - gsiMin + 1L)
         gsiDeletedInGap <-
           if (hasInteriorGap)
@@ -332,22 +334,7 @@ private[dynamodb] object DeleteDiscovery {
       // Region A: interior holes and unconfirmed anchors in [gsiMin, gsiMax] not in gsiObservedSeqs.
       def runInteriorHoles(): Future[Unit] =
         if (gsiMin <= 0L || gsiMax < gsiMin) Future.successful(())
-        else {
-          val holeIter = new Iterator[Long] {
-            private var cur = gsiMin
-            private def advance(): Unit =
-              while (cur <= gsiMax && gsiObservedSeqs.contains(cur)) cur += 1
-            advance()
-            override def hasNext: Boolean = cur <= gsiMax
-            override def next(): Long = {
-              val v = cur
-              cur += 1
-              advance()
-              v
-            }
-          }
-          probeRangeSequential(holeIter)
-        }
+        else probeRangeSequential(longRangeIterator(gsiMin, gsiMax).filterNot(gsiObservedSeqs.contains))
 
       // Region B: tail above gsiMax up to effective upper bound.
       def runTail(): Future[Unit] =

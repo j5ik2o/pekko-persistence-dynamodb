@@ -24,8 +24,8 @@
  *        - Region A: interior holes in [gsiMin, gsiMax] not returned by GSI.
  *        - Region B: tail above gsiMax up to effective upper bound:
  *            * headEnabled == true  => exact (gsiMax, min(toSeq, max(gsiMax, headSeq))]
- *            * headEnabled == false and toSeq <= N => exact (gsiMax, toSeq]
- *            * headEnabled == false and toSeq == UNBOUNDED => forward probe from gsiMax + 1
+ *            * headEnabled == false and toSeq - gsiMax <= TAIL_EXHAUSTIVE_LIMIT => exact (gsiMax, toSeq]
+ *            * headEnabled == false and toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT => forward probe from gsiMax + 1
  *              stopping after CONSECUTIVE_ABSENT_STOP consecutive Absents.
  *        - Region C: prefix below gsiMin (down to 1; exhaustive for small prefix <= N).
  *        Each strong read returns Present (exact base-table state), Absent, or Unknown (fault/throttle).
@@ -688,7 +688,7 @@ module delete_gsi_lag {
 
   // ---- invariants ----
 
-  // I1 (no exclusions on guaranteed regime: bounded toSeq OR headEnabled == true):
+  // I1 (no exclusions on guaranteed regime: headEnabled == true OR toSeq - gsiMax <= TAIL_EXHAUSTIVE_LIMIT):
   // When deleteMessages returns Succeeded, NO Live row <= toSeq remains in the base table.
   val noLaggingLiveMissed: bool =
     phase == Succeeded implies

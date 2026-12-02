@@ -305,8 +305,12 @@ final class JournalRowStore(
     }
   }
 
-  /** Sequence numbers visible in the journal rows index as deleted (`deleted = true`) within
-    * `[fromSequenceNr, toSequenceNr]` (#1070).
+  /** Sequence numbers visible in the journal rows index as deleted (`deleted = true`) on every derivable base-table key
+    * within `[fromSequenceNr, toSequenceNr]` (#1070).
+    *
+    * When a persistence id has multiple derivable keys (e.g., current + legacy), a sequence number is included only if
+    * every derivable key for `(persistenceId, seqNr)` was observed as `deleted = true` in the GSI; otherwise
+    * soft-delete discovery strongly reads that sequence number so a lagging `Live` copy on another key is never missed.
     */
   private[dynamodb] def getDeletedSequenceNumbersInRange(
       persistenceId: PersistenceId,
@@ -317,8 +321,28 @@ final class JournalRowStore(
       Source.single(Set.empty[Long])
     } else {
       queryPages(readQuery(persistenceId, Some(fromSequenceNr), toSequenceNr, Some(true)), None)
-        .mapConcat(_.get(schema.sequenceNr).collect { case DdbValue.Num(value) => value.toLong }.toList)
-        .fold(Set.empty[Long])(_ + _)
+        .fold(Map.empty[Long, Set[RowKey]]) { (acc, item) =>
+          (
+            item.get(schema.sequenceNr).collect { case DdbValue.Num(value) => value.toLong },
+            schema.tableSpec.keyOf(item).toOption
+          ) match {
+            case (Some(seq), Some(key)) =>
+              acc.updated(seq, acc.getOrElse(seq, Set.empty) + key)
+            case _ =>
+              acc
+          }
+        }
+        .map { deletedKeysBySeq =>
+          deletedKeysBySeq.collect {
+            case (seq, observedKeys) if {
+                  val seqNr = SequenceNumber(seq)
+                  val expectedKeys =
+                    (keyOf(persistenceId, seqNr) +: legacyKeyOf(persistenceId, seqNr).toVector).toSet
+                  expectedKeys.subsetOf(observedKeys)
+                } =>
+              seq
+          }.toSet
+        }
     }
 
   /** The rows to delete, each with the key of the base table that the journal rows index returned for it (part (i) of
