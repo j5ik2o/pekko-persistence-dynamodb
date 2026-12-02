@@ -482,7 +482,7 @@ module delete_gsi_lag {
     }
   }
 
-  // Step 3b: Forward probe step (when headEnabled == false and toSeq == UNBOUNDED)
+  // Step 3b: Forward probe step (when headEnabled == false and toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT)
   action probeForward: bool = {
     val rem = remainingStatic(ver, headEnabled, toSeq, gsiMin, gsiMax, gsiObserved, headSeq, checked, pendingUnknown)
     all {
