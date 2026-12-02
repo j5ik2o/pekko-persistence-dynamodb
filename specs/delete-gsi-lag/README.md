@@ -1,0 +1,47 @@
+# `delete-gsi-lag` Quint 仕様（PPD #1070）
+
+## 概要
+
+[j5ik2o/pekko-persistence-dynamodb#1070](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1070)（「`deleteMessages` が、索引（GSI）にまだ出ていない行を消し残したまま成功を返す」）に対する修正設計の状態機械仕様である。設計の正本は `docs/design/ppd-1070-delete-gsi-lag.md` に置く。
+
+## ファイル構成
+
+| ファイル | 役割 |
+| :--- | :--- |
+| `delete_gsi_lag.qnt` | 状態機械本体（修正版 `Fixed`、現行不具合再現 `CurrentGsiOnly`、および 6 種の設計ミュータント、不変条件 8 本、witness 15 本） |
+| `delete_gsi_lag_test.qnt` | 決定論的シナリオテスト 9 本（Shape A 末尾ラグ、Shape B 中間穴ラグ、hard delete tombstone、soft 行保護、`JournalHead` 上限、forward probe、head 読み失敗、現行不具合再現、範囲外不変） |
+| `ci-runs.txt` | `tools/quint-check-specs.sh` が実行する `quint run` 一覧（固定シード・サンプル数・不変条件・witness・負の対照 8 本） |
+
+## 実物との対応
+
+| Quint 要素 | 実物（Scala）の対応 |
+| :--- | :--- |
+| `st: int -> RowSt` | DynamoDB ベーステーブルの strongly consistent な真の状態（`Live` / `Soft` / `Tombstone` / `Absent`） |
+| `visible: int -> bool` | `GetJournalRowsIndex`（GSI）への結果整合伝播の有無 |
+| `gsiQuery` | Soft: `getJournalRows(pid, toSequenceNr, deleted = false)` + `highestSequenceNrUpTo(pid, toSequenceNr)` / Hard: `getJournalRowsWithKeys(pid, toSequenceNr)` |
+| `readHeadOk` / `readHeadFail` | `head.enabled = true` 時の `store.headSequenceNr(pid)`（`JournalHead` への `ConsistentRead = true` GetItem） |
+| `probeStatic` / `probeForward` | `DeleteStrongRowReads.readRowForDeleteStrongly(pid, seqNr)`（ベーステーブルへの `ConsistentRead = true` GetItem） |
+| `retryUnknown` | `Unknown` を返した番号に対する上限付き再試行（`MAX_UNKNOWN_RETRIES`） |
+| `failOnUnknownCap` / `failOnBudgetCap` | 上限到達時にベーステーブルを変更せず失敗終了（`DeleteMessagesFailure`） |
+| `executeDelete` | Soft: `putJournalRows(allLive.map(_.withDeleted), withHead = false)` / Hard: `HardDeleteExecution.stream`（真の最大番号へ tombstone を残し下位を削除） |
+
+## モデルの検査範囲・上限とモデル化しないもの
+
+- **検査ドメイン**: `N = 5`（シーケンス番号 `1..5`）、`UNBOUNDED = 99`（`Long.MaxValue` 相当）、`CONSECUTIVE_ABSENT_STOP = 2`、`MAX_STRONG_READS = 6`、`MAX_UNKNOWN_RETRIES = 2`。
+- **モデル化しないもの**:
+  - 物理キーの複数コピー（current key + legacy key）と `TransactWriteItems` の競合再試行（`specs/hard-delete-highest/` で検証済み）。
+  - 実行中に別ノードから並行書き込みが発生するケース（Pekko Persistence は同一 `persistenceId` の書き込みと削除を直列化する）。
+  - 異なる `PartitionKeyResolver` / `SortKeyResolver` 混在による導出不能キー（`docs/known-gaps.md` L24 と同じ前提外）。
+- **`headEnabled == false` かつ `toSeq == UNBOUNDED` の境界**:
+  - `initFixedGuaranteed`（有界 `toSeq` または `headEnabled == true`）では、全 7 不変条件（`noLaggingLiveMissed` を含む）が**除外なし**で成立する。
+  - `headEnabled == false` かつ `toSeq == UNBOUNDED` の場合のみ、`gsiMax` より後に `CONSECUTIVE_ABSENT_STOP` 個以上の連続 `Absent`（シリアライズ拒否等の欠番）を挟んだ先の遅延行は forward probe が手前で停止する（`noLaggingLiveMissedDense` で境界を明示）。
+
+## 検証コマンド
+
+```bash
+bash tools/quint-check-specs.sh
+```
+
+## 更新ルール
+
+`WriteJournalDaoImpl`、`JournalRowStore`、`DeleteStrongRowReads` の削除探索ロジック・上限・失敗条件を変更する場合は、先にこの仕様を更新して `bash tools/quint-check-specs.sh` で全不変条件・witness・負の対照を再確認する。
