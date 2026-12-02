@@ -31,7 +31,7 @@
 
 ### 3.1 新規クラスと設定キー
 
-新しい設定キーは追加しない。既存の `persistence-id-separator`（既定 `"-"`）・`partition-key-resolver-class-name`・`sort-key-resolver-class-name`・`table-name-resolver-class-name`・`legacy-keys-enabled` をそのまま使う。
+新しい設定キーは追加しない。既存の `persistence-id-separator`（既定 `"-"`）・`partition-key-resolver-class-name`・`sort-key-resolver-class-name`・`table-name-resolver-class-name`（State のみ）・`legacy-keys-enabled`（Journal・Snapshot のみ）をそのまま使う。
 
 | モジュール | 新規公開クラス（FQCN） | 役割 |
 | :--- | :--- | :--- |
@@ -154,11 +154,11 @@ final class PersistenceIdOps(self: PersistenceId, separator: String) {
 | P1 | Journal `PlainText*` | 任意の `separator`・`shardCount` 固定下で、`(pid1, seq1) != (pid2, seq2)` ならば `(pkey1, skey1) != (pkey2, skey2)`（単射性） |
 | P2 | Snapshot `PlainText*` | 任意の `separator`・`shardCount` 固定下で、`(pid1, seq1) != (pid2, seq2)` ならば `(pkey1, skey1) != (pkey2, skey2)`（単射性） |
 | P3 | State `PlainTextPersistenceIdBased` + 既定 `SortKeyResolver$PersistenceIdBased` | 任意の `separator`・`shardCount` で例外を送出せず、`pid1 != pid2` ならば `(pkey1, skey1) != (pkey2, skey2)`（単射性） |
-| P4 | State `TableNameResolver$PlainTextPrefix` | 任意の `pid`・`separator` と非空 `tableName` に対し例外を送出せず、非空の `TableName` を返す |
+| P4 | State `TableNameResolver$PlainTextPrefix` | 任意の `pid`・`separator` と非空 `tableName` に対し例外を送出せず非空の `TableName` を返す。さらに抽出された `prefix`（またはフォールバック先の `tableName`）が DynamoDB テーブル名規約（`^[a-zA-Z0-9_.-]{3,255}$`）を満たすドメイン内では、返却される `TableName` も同規約を満たす（規約外の文字や 3 文字未満・255 文字超の `prefix` を与える場合は `TableNameResolver$Prefix` と同じく呼び出し側責任） |
 | P5 | DynamoDB キー長上限 | Journal・Snapshot の `PlainText*` は常に `utf8Bytes(pkey) <= 2048` かつ `utf8Bytes(skey) <= 1024`。State の `PlainTextPersistenceIdBased` は常に `utf8Bytes(pkey) <= 2048` |
 | P6 | 3 プラグイン横断 `pkey` 一致 | 同一の `(pid, separator, shardCount)` に対し、Journal・Snapshot・State の `PlainTextPersistenceIdBased` が返す `pkey.asString` は完全一致する |
 | P7 | 同一 ID 内の整合性 | Journal・Snapshot の `PlainText*` で、同一 `pid` の任意の `seq1, seq2` に対し `pkey` が一致し、`skey` のハッシュ形式有無（`#h1#` 接頭辞）も一致する |
-| P8 | `#1020` 後方互換（`state.PersistenceIdOps`） | 任意の `(pid, separator)` に対し、旧 `value.split(separator)` が例外なく要素 `0`（または `1`）を返した全入力で新 `prefix`（または `body`）が完全一致し、旧実装が例外を送出した全入力で新実装が例外なく `PersistenceIdKeyParts.split` と一致する値を返す |
+| P8 | `#1020` 後方互換（`state.PersistenceIdOps`） | 任意の `(pid, separator)` に対し、`hasHyphen = value.contains(separator)` ガードを含む旧 `prefix`（または `body`）メソッド全体が例外なく値を返した全入力（`hasHyphen == false` で `None` を返す入力、および `separator = ""` で `contains("") == true` かつ要素 `0`/`1` が存在する入力を含む）で新実装の出力が完全一致し、旧実装が例外を送出した全入力（`separator = ""` かつ 1 文字 ID の `body` を含む）で新実装が例外なく `PersistenceIdKeyParts.split` と一致する値を返す |
 | P9 | 非衝突既存 ID のバイト不変性 | 正規表現メタ文字を含まない `separator` かつ区切り文字 0 個、または区切り文字 1 個（末尾除く）かつ上限長以内の `pid` について、Journal・Snapshot・State の `PlainText*` は既定 Resolver と 1 バイトも変わらないキーを返す |
 
 単射性（P1・P2）が成り立つ構造的根拠:
@@ -200,6 +200,8 @@ j5ik2o {
 ### 6.2 既存テーブルからの移行
 
 #### Journal・Snapshot
+
+Journal と Snapshot の既定 Resolver（`PersistenceIdBased`・`PersistenceIdWithSeqNr`）は 1.3.0 互換契約（`KeyMigration` および `legacy-keys-enabled`）を保つため変更していない。そのため、`.`・`+`・`*`・`[`・`(`・`\` 等の正規表現メタ文字を `persistence-id-separator` に設定した場合、既定 Resolver では引き続き例外が発生する。正規表現メタ文字のセパレータや区切り文字 2 個以上の `persistenceId` を安全に使うには、以下の手順で `PlainTextPersistenceIdBased`・`PlainTextPersistenceIdWithSeqNr` へオプトインする。
 
 1. PITR 等でテーブルのバックアップを取得する。
 2. 対象テーブルへ書き込む全アプリケーションノードを停止する。
