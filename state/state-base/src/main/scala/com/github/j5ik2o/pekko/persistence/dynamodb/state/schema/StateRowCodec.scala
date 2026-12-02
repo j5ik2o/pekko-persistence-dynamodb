@@ -16,7 +16,7 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.state.schema
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
-import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, Revision }
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, Revision, Tag }
 
 import scala.util.Try
 
@@ -39,7 +39,7 @@ final class StateRowCodec(val schema: StateSchema, val tableSpec: StateTableSpec
     val withManifest = row.serializerManifest.fold(required)(manifest =>
       required.updated(schema.serializerManifest, DdbValue.Str(manifest))
     )
-    row.tag.filter(_.nonEmpty).fold(withManifest)(tag => withManifest.updated(schema.tags, DdbValue.Str(tag)))
+    Tag.fromOption(row.tag).fold(withManifest)(tag => withManifest.updated(schema.tags, DdbValue.Str(tag.value)))
   }
 
   def decode(values: AttributeMap): Either[DecodeError, StateRow] =
@@ -59,7 +59,7 @@ final class StateRowCodec(val schema: StateSchema, val tableSpec: StateTableSpec
       serializerId = serializerId,
       serializerManifest = optionalString(values, schema.serializerManifest),
       ordering = ordering,
-      tag = optionalString(values, schema.tags)
+      tag = Tag.fromOption(optionalString(values, schema.tags)).map(_.value)
     )
 
   private def string(values: AttributeMap, name: AttributeName): Either[DecodeError, String] =
