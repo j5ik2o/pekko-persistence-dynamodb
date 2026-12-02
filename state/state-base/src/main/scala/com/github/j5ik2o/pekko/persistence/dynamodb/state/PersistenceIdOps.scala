@@ -15,14 +15,27 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.state
 
-import com.github.j5ik2o.pekko.persistence.dynamodb.model.PersistenceId
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, PersistenceIdKeyParts }
+
+import java.util.regex.PatternSyntaxException
 
 final class PersistenceIdOps(self: PersistenceId, separator: String) {
-  private def value                       = self.asString
-  def hasHyphen: Boolean                  = value.contains(separator)
-  private def splits: Option[Seq[String]] = if (hasHyphen) Some(value.split(separator)) else None
-  def prefix: Option[String]              = splits.map(_(0))
-  def body: Option[String]                = splits.map(_(1))
+  private def value      = self.asString
+  def hasHyphen: Boolean = value.contains(separator)
+
+  private def legacyElement(index: Int): Option[String] =
+    try Some(value.split(separator)(index))
+    catch {
+      case _: PatternSyntaxException | _: ArrayIndexOutOfBoundsException => None
+    }
+
+  def prefix: Option[String] =
+    if (!hasHyphen) None
+    else legacyElement(0).orElse(PersistenceIdKeyParts.split(self, separator).map(_._1))
+
+  def body: Option[String] =
+    if (!hasHyphen) None
+    else legacyElement(1).orElse(PersistenceIdKeyParts.split(self, separator).map(_._2))
 }
 
 trait ToPersistenceIdOps {

@@ -17,6 +17,7 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.state
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.ClientVersion
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.ClientVariant
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.PersistenceId
 import com.github.j5ik2o.pekko.persistence.dynamodb.state.config.StatePluginConfig
 import com.github.j5ik2o.pekko.persistence.dynamodb.state.scaladsl.{
   ScalaDurableStateUpdateStoreFactory,
@@ -109,6 +110,31 @@ final class StateStartupMatrixSpec extends AnyFreeSpec with Matchers with Before
       .newDynamicAccessor[ScalaDurableStateUpdateStoreFactory]()
       .createThrow(classOf[V2DaxScalaDurableStateUpdateStoreFactory].getName) shouldBe
     a[V2DaxScalaDurableStateUpdateStoreFactory]
+  }
+
+  "the durable state plugin resolves PlainText opt-in resolvers via StatePluginConfig.fromConfig for v2" in {
+    val config = ConfigFactory
+      .parseString(
+        s"""
+           |j5ik2o.dynamo-db-state {
+           |  persistence-id-separator = "."
+           |  partition-key-resolver-class-name = "${classOf[PartitionKeyResolver.PlainTextPersistenceIdBased].getName}"
+           |  table-name-resolver-class-name = "${classOf[TableNameResolver.PlainTextPrefix].getName}"
+           |  dynamo-db-client {
+           |    client-version = "${ClientVersion.V2.toString}"
+           |    client-type = "sync"
+           |  }
+           |}
+           |""".stripMargin
+      )
+      .withFallback(ConfigFactory.load("state-reference"))
+      .resolve()
+    val pluginContext =
+      StatePluginContext(system, StatePluginConfig.fromConfig(config.getConfig("j5ik2o.dynamo-db-state")))
+    pluginContext.partitionKeyResolver shouldBe a[PartitionKeyResolver.PlainTextPersistenceIdBased]
+    pluginContext.tableNameResolver shouldBe a[TableNameResolver.PlainTextPrefix]
+    pluginContext.partitionKeyResolver.resolve(PersistenceId("Order.1.2")).asString should startWith("Order-")
+    pluginContext.tableNameResolver.resolve(PersistenceId("Order.1.2")).asString shouldBe "Order"
   }
 
 }

@@ -15,7 +15,7 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.state
 
-import com.github.j5ik2o.pekko.persistence.dynamodb.model.PersistenceId
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, PersistenceIdKeyParts }
 import net.ceedubs.ficus.Ficus._
 
 import java.nio.charset.StandardCharsets
@@ -57,6 +57,60 @@ object PartitionKeyResolverProvider {
 
 object PartitionKeyResolver {
 
+  /** The shard of the id, `md5(persistenceId.reverse) % shardCount + 1`, in 40 digits. */
+  private[state] def shardOf(persistenceId: PersistenceId, shardCount: Int): String = {
+    val md5   = MessageDigest.getInstance("MD5")
+    val df    = new DecimalFormat("0000000000000000000000000000000000000000")
+    val bytes = persistenceId.asString.reverse.getBytes(StandardCharsets.UTF_8)
+    val hash  = BigInt(md5.digest(bytes))
+    df.format((hash.abs % shardCount) + 1)
+  }
+
+  /** The partition key of `PlainTextPersistenceIdBased`: `${prefix}-${shard}`, or the shard alone without a prefix. A
+    * prefix that would make the key exceed 2,048 bytes is replaced with its marked SHA-256 (see
+    * `PersistenceIdKeyParts.partitionKey`).
+    */
+  private[state] def persistenceIdBased(
+      persistenceId: PersistenceId,
+      prefix: Option[String],
+      shardCount: Int
+  ): PartitionKey =
+    PartitionKey(PersistenceIdKeyParts.partitionKey(prefix, shardOf(persistenceId, shardCount)))
+
+  /** The partition key of `PersistenceIdBased`, which has no length bound. */
+  private[state] def legacyPersistenceIdBased(
+      persistenceId: PersistenceId,
+      prefix: Option[String],
+      shardCount: Int
+  ): PartitionKey = {
+    val shard = shardOf(persistenceId, shardCount)
+    prefix match {
+      case Some(modelName) => PartitionKey("%s-%s".format(modelName, shard))
+      case None            => PartitionKey(shard) // fallback
+    }
+  }
+
+  /** Opt-in non-colliding resolver (issues #1009, #1020). The prefix is the text before the first
+    * `persistence-id-separator`, matched as plain text, bounded to 2,048 UTF-8 bytes. Select it by its class name.
+    */
+  final class PlainTextPersistenceIdBased(pluginContext: StatePluginContext)
+      extends PartitionKeyResolver
+      with ToPersistenceIdOps {
+    import pluginContext._
+
+    override def separator: String =
+      pluginConfig.sourceConfig.getAs[String]("persistence-id-separator").getOrElse(PersistenceId.Separator)
+
+    // ${the text before the first separator}-${md5(persistenceId.reverse) % shardCount}
+    override def resolve(persistenceId: PersistenceId): PartitionKey =
+      persistenceIdBased(
+        persistenceId,
+        PersistenceIdKeyParts.split(persistenceId, separator).map(_._1),
+        pluginConfig.shardCount
+      )
+
+  }
+
   final class PersistenceIdBased(pluginContext: StatePluginContext)
       extends PartitionKeyResolver
       with ToPersistenceIdOps {
@@ -67,21 +121,8 @@ object PartitionKeyResolver {
       pluginConfig.sourceConfig.getAs[String]("persistence-id-separator").getOrElse(PersistenceId.Separator)
 
     // ${persistenceId.prefix}-${md5(persistenceId.reverse) % shardCount}
-    override def resolve(persistenceId: PersistenceId): PartitionKey = {
-      val md5          = MessageDigest.getInstance("MD5")
-      val df           = new DecimalFormat("0000000000000000000000000000000000000000")
-      val bytes        = persistenceId.asString.reverse.getBytes(StandardCharsets.UTF_8)
-      val hash         = BigInt(md5.digest(bytes))
-      val mod          = (hash.abs % pluginConfig.shardCount) + 1
-      val modelNameOpt = persistenceId.prefix
-      val pkey = modelNameOpt match {
-        case Some(modelName) =>
-          "%s-%s".format(modelName, df.format(mod))
-        case None => // fallback
-          df.format(mod)
-      }
-      PartitionKey(pkey)
-    }
+    override def resolve(persistenceId: PersistenceId): PartitionKey =
+      legacyPersistenceIdBased(persistenceId, persistenceId.prefix, pluginConfig.shardCount)
 
   }
 
