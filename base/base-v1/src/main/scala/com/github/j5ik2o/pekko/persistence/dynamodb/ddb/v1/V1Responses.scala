@@ -17,11 +17,18 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1
 
 import com.amazonaws.services.dynamodbv2.model.{
   AttributeValue,
+  BatchGetItemRequest,
+  BatchGetItemResult,
   BatchWriteItemRequest,
   BatchWriteItemResult,
   QueryResult
 }
-import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ BatchWriteUnprocessedItemsException, OperationResult }
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{
+  BatchWriteUnprocessedItemsException,
+  OperationResult,
+  RowKey,
+  TableName
+}
 
 import scala.jdk.CollectionConverters._
 
@@ -37,6 +44,22 @@ private[v1] object V1Responses {
     val lastEvaluatedKey =
       Option(response.getLastEvaluatedKey).filter(_.asScala.nonEmpty).map(V1AttributeValues.fromItem)
     OperationResult.Items(values, lastEvaluatedKey)
+  }
+
+  def batchGet(request: BatchGetItemRequest, response: BatchGetItemResult): OperationResult = {
+    val table = TableName(request.getRequestItems.keySet.iterator().next())
+    val values = Option(response.getResponses)
+      .flatMap(responses => Option(responses.get(table.value)))
+      .map(_.asScala.toVector.map(V1AttributeValues.fromItem))
+      .getOrElse(Vector.empty)
+    val unprocessed = Option(response.getUnprocessedKeys)
+      .flatMap(keys => Option(keys.get(table.value)))
+      .flatMap(keys => Option(keys.getKeys))
+      .map(
+        _.asScala.toVector.map(key => RowKey(table, V1AttributeValues.fromItem(key)))
+      )
+      .getOrElse(Vector.empty)
+    OperationResult.BatchItems(values, unprocessed)
   }
 
   def batch(

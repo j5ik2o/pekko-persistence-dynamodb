@@ -46,6 +46,24 @@ private[dynamodb] object DeleteStrongRowResult {
   final case class Unknown(cause: Option[Throwable]) extends DeleteStrongRowResult
 }
 
+private[dynamodb] final case class DeleteStrongRowBatchResult(
+    results: Vector[(Long, DeleteStrongRowResult)],
+    processedKeys: Set[RowKey]
+)
+
+/** One bounded BatchGetItem round over at most 50 sequence numbers, hence at most 100 current and legacy keys. */
+private[dynamodb] trait DeleteStrongRowBatchReads {
+
+  private[dynamodb] def readRowsForDeleteStrongly(
+      persistenceId: PersistenceId,
+      sequenceNumbers: Vector[SequenceNumber]
+  ): Source[DeleteStrongRowBatchResult, NotUsed]
+}
+
+private[dynamodb] object DeleteStrongRowBatchReads {
+  val MaxSequenceNumbers: Int = 50
+}
+
 /** Internal capability for strongly consistent base-table discovery during `deleteMessages` (#1070). Only the standard
   * drivers of pekko-persistence-dynamodb implement it; public driver traits gain no method.
   */

@@ -12,10 +12,11 @@ module delete_gsi_lag_test {
   pure def mkVis(v1: bool, v2: bool, v3: bool, v4: bool, v5: bool): int -> bool =
     Map(1 -> v1, 2 -> v2, 3 -> v3, 4 -> v4, 5 -> v5)
 
-  action setup(
+  action setupWithHead(
     v: Ver,
     m: Mode,
     h: bool,
+    hp: bool,
     t: int,
     f: bool,
     initMap: int -> RowSt,
@@ -24,6 +25,7 @@ module delete_gsi_lag_test {
     ver' = v,
     mode' = m,
     headEnabled' = h,
+    headPresent' = hp,
     toSeq' = t,
     flaky' = f,
     initSt' = initMap,
@@ -50,8 +52,19 @@ module delete_gsi_lag_test {
     retriedUnknown' = false,
     usedHeadBound' = false,
     usedForwardProbe' = false,
+    usedMissingHeadFallback' = false,
     splitGsiCaughtAnchor' = false,
   }
+
+  action setup(
+    v: Ver,
+    m: Mode,
+    h: bool,
+    t: int,
+    f: bool,
+    initMap: int -> RowSt,
+    visMap: int -> bool
+  ): bool = setupWithHead(v, m, h, true, t, f, initMap, visMap)
 
   // 1. Issue #1070 Shape A (tail lag: 1..5 live, GSI sees 1..3, 4..5 lag) on SoftMode
   run softDeleteCatchesTailLagTest = {
@@ -285,6 +298,127 @@ module delete_gsi_lag_test {
         assert(phase == Succeeded),
         assert(st.get(1) == Live),
         assert(not(noLaggingLiveMissed)),
+        step or true,
+      })
+  }
+
+  // 12. Missing JournalHead uses the bounded exhaustive tail in SoftMode.
+  run missingHeadSoftFallbackTest = {
+    val s0 = mkState(Live, Live, Live, Absent, Absent)
+    val v0 = mkVis(true, false, false, false, false)
+    setupWithHead(Fixed, SoftMode, true, false, 3, false, s0, v0)
+      .then(gsiQuery)
+      .then(gsiHighestQuery)
+      .then(readHeadMissing)
+      .then(beginProbing)
+      .then(probeStatic)
+      .then(probeStatic)
+      .then(finishProbing)
+      .then(executeDelete)
+      .then(all {
+        assert(phase == Succeeded),
+        assert(usedMissingHeadFallback),
+        assert(noLaggingLiveMissed),
+        assert(Set(1, 2, 3).forall(s => st.get(s) == Soft)),
+        assert(strongReads == 2),
+        step or true,
+      })
+  }
+
+  // 13. Empty GSI at the exhaustive boundary also completes in HardMode.
+  run missingHeadHardFallbackEmptyGsiTest = {
+    val s0 = mkState(Live, Absent, Live, Absent, Absent)
+    val v0 = mkVis(false, false, false, false, false)
+    setupWithHead(Fixed, HardMode, true, false, 3, false, s0, v0)
+      .then(gsiQuery)
+      .then(readHeadMissing)
+      .then(beginProbing)
+      .then(probeStatic)
+      .then(probeStatic)
+      .then(probeStatic)
+      .then(finishProbing)
+      .then(executeDelete)
+      .then(all {
+        assert(phase == Succeeded),
+        assert(usedMissingHeadFallback),
+        assert(tombstoneAtTrueHighest),
+        assert(st.get(1) == Absent and st.get(2) == Absent and st.get(3) == Tombstone),
+        assert(strongReads == 3),
+        step or true,
+      })
+  }
+
+  // 14. Missing JournalHead outside the exhaustive boundary fails without mutation.
+  run missingHeadOutsideFallbackFailsTest = {
+    val s0 = mkState(Live, Absent, Absent, Live, Absent)
+    val v0 = mkVis(false, false, false, false, false)
+    setupWithHead(Fixed, SoftMode, true, false, 4, false, s0, v0)
+      .then(gsiQuery)
+      .then(gsiHighestQuery)
+      .then(readHeadMissing)
+      .then(all {
+        assert(phase == Failed),
+        assert(failReason == "headMissing"),
+        assert(noMutationOnDiscoveryFailure),
+        assert(st == s0),
+        step or true,
+      })
+  }
+
+  // 15. Negative control: collapsing a missing JournalHead to zero leaves the hidden tail Live.
+  run missingHeadAsZeroReproducesBugTest = {
+    val s0 = mkState(Live, Live, Live, Live, Live)
+    val v0 = mkVis(true, true, true, false, false)
+    setupWithHead(MissingHeadAsZero, SoftMode, true, false, 5, false, s0, v0)
+      .then(gsiQuery)
+      .then(gsiHighestQuery)
+      .then(readHeadMissing)
+      .then(beginProbing)
+      .then(executeDelete)
+      .then(all {
+        assert(phase == Succeeded),
+        assert(st.get(4) == Live and st.get(5) == Live),
+        assert(not(noLaggingLiveMissed)),
+        step or true,
+      })
+  }
+
+  // 16. The interior-hole mutant still reproduces the hole bug when no prefix can confound it.
+  run noInteriorHoleProbeReproducesInteriorBugTest = {
+    val s0 = mkState(Live, Live, Live, Absent, Absent)
+    val v0 = mkVis(true, false, true, false, false)
+    setup(NoInteriorHoleProbe, SoftMode, false, 3, false, s0, v0)
+      .then(gsiQuery)
+      .then(gsiHighestQuery)
+      .then(skipHeadRead)
+      .then(beginProbing)
+      .then(executeDelete)
+      .then(all {
+        assert(phase == Succeeded),
+        assert(st.get(2) == Live),
+        assert(not(caughtHoleLag)),
+        assert(not(noLaggingLiveMissed)),
+        step or true,
+      })
+  }
+
+  // 17. The same mutant no longer disables prefix discovery.
+  run noInteriorHoleProbeKeepsPrefixProbeTest = {
+    val s0 = mkState(Live, Live, Absent, Absent, Absent)
+    val v0 = mkVis(false, true, false, false, false)
+    setup(NoInteriorHoleProbe, SoftMode, false, 2, false, s0, v0)
+      .then(gsiQuery)
+      .then(gsiHighestQuery)
+      .then(skipHeadRead)
+      .then(beginProbing)
+      .then(probeStatic)
+      .then(finishProbing)
+      .then(executeDelete)
+      .then(all {
+        assert(phase == Succeeded),
+        assert(caughtPrefixLag),
+        assert(noLaggingLiveMissed),
+        assert(st.get(1) == Soft and st.get(2) == Soft),
         step or true,
       })
   }

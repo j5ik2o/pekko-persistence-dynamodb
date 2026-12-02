@@ -153,8 +153,10 @@ final class OperationPlannerSpec extends AnyFreeSpec with Matchers {
     renderedTransact.items should have size 3
   }
 
-  "OperationPlanner rejects an empty update, batch write, and transaction" in {
+  "OperationPlanner rejects an empty update, batch read, batch write, and transaction" in {
     OperationPlanner.plan(Operation.Update(table, rowKey, Vector.empty)).isLeft shouldBe true
+    OperationPlanner.plan(Operation.BatchGet(table, Vector.empty)).isLeft shouldBe true
+    OperationPlanner.plan(Operation.BatchGet(table, Vector(rowKey, rowKey))).isLeft shouldBe true
     OperationPlanner.plan(Operation.BatchWrite(table, Vector.empty, Vector.empty)).isLeft shouldBe true
     OperationPlanner.plan(Operation.TransactWrite(Vector.empty)).isLeft shouldBe true
     OperationPlanner
@@ -169,6 +171,7 @@ final class OperationPlannerSpec extends AnyFreeSpec with Matchers {
 
     val operations = Vector[Operation](
       Operation.Get(table, otherKey),
+      Operation.BatchGet(table, Vector(otherKey)),
       Operation.Delete(table, otherKey),
       Operation.Update(table, otherKey, updates),
       Operation.BatchWrite(table, Vector.empty, Vector(otherKey)),
@@ -183,6 +186,7 @@ final class OperationPlannerSpec extends AnyFreeSpec with Matchers {
     val operations = Vector[Operation](
       Operation.Put(table, AttributeMap.empty),
       Operation.Get(table, rowKey),
+      Operation.BatchGet(table, Vector(rowKey)),
       Operation.Delete(table, rowKey),
       Operation.Update(table, rowKey, Vector(AttributeUpdate.Remove(AttributeName("a")))),
       Operation.Query(table, None, AttributeName("pkey") -> DdbValue.Str("p")),

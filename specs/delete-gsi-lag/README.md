@@ -8,34 +8,42 @@
 
 | ファイル | 役割 |
 | :--- | :--- |
-| `delete_gsi_lag.qnt` | 状態機械本体（修正版 `Fixed`、現行不具合再現 `CurrentGsiOnly` + 設計ミュータント 7 種の計 8 ミュータント、不変条件 9 `val`、witness 17 `val`、SoftMode の分割 GSI 読み取り・中間追いつきモデルを含む） |
-| `delete_gsi_lag_test.qnt` | 決定論的シナリオテスト 11 本（Shape A 末尾ラグ、Shape B 中間穴ラグ、hard delete tombstone、soft 行保護、`JournalHead` 上限、forward probe、head 読み失敗、現行不具合再現、範囲外不変、分割 GSI 読み取りアンカー捕捉、未確認アンカー見落としミュータント再現） |
-| `ci-runs.txt` | `tools/quint-check-specs.sh` が実行する `quint run` 一覧（固定シード・サンプル数・不変条件・witness・負の対照 9 本） |
+| `delete_gsi_lag.qnt` | Head、末尾、中間穴、先頭の探索を検査する状態機械。修正版 `Fixed`、現行不具合と設計ミュータント、不変条件 9 `val`、witness 19 `val` を持つ |
+| `delete_gsi_lag_test.qnt` | 上記モデルの決定論的シナリオ 17 本。Head 不在の fallback と失敗、中間穴ミュータント、先頭探索の非干渉を含む |
+| `delete_gsi_lag_batch.qnt` | 現在キーとレガシーキーの物理コピー、有界 `BatchGetItem`、独立した予算を検査する状態機械。不変条件 10 `val`、witness 9 `val` を持つ |
+| `delete_gsi_lag_batch_test.qnt` | 物理コピーとバッチ読み取りの決定論的シナリオ 15 本。二重コピー、未処理キー、Unknown、各予算超過、負の対照を含む |
+| `ci-runs.txt` | `tools/quint-check-specs.sh` が実行する `quint run` 一覧。固定シード、サンプル数、不変条件、witness、負の対照を指定する |
 
 ## 実物との対応
 
 | Quint 要素 | 実物（Scala）の対応 |
 | :--- | :--- |
-| `st: int -> RowSt` | DynamoDB ベーステーブルの strongly consistent な真の状態（`Live` / `Soft` / `Tombstone` / `Absent`） |
-| `visible: int -> bool` | `GetJournalRowsIndex`（GSI）への結果整合伝播の有無 |
-| `gsiQuery` | Soft: `getJournalRows(pid, toSequenceNr, deleted = false)` + `highestSequenceNrUpTo(pid, toSequenceNr)` / Hard: `getJournalRowsWithKeys(pid, toSequenceNr)` |
-| `readHeadOk` / `readHeadFail` | `head.enabled = true` 時の `store.headSequenceNr(pid)`（`JournalHead` への `ConsistentRead = true` GetItem） |
-| `probeStatic` / `probeForward` | `DeleteStrongRowReads.readRowForDeleteStrongly(pid, seqNr)`（ベーステーブルへの `ConsistentRead = true` GetItem） |
-| `retryUnknown` | `Unknown` を返した番号に対する上限付き再試行（`MAX_UNKNOWN_RETRIES`） |
-| `failOnUnknownCap` / `failOnBudgetCap` | 上限到達時にベーステーブルを変更せず失敗終了（`DeleteMessagesFailure`） |
-| `executeDelete` | Soft: `putJournalRows(allLive.map(_.withDeleted), withHead = false)` / Hard: `HardDeleteExecution.stream`（真の最大番号へ tombstone を残し下位を削除） |
+| `st: int -> RowSt` | 番号ごとのベーステーブル状態（`Live` / `Soft` / `Tombstone` / `Absent`） |
+| `store.current` / `store.legacy` | `JournalRowStore` が導出する現在キーとレガシーキーの物理行 |
+| `visible` / `visibility` | `GetJournalRowsIndex` への結果整合伝播の有無 |
+| `gsiQuery` | Soft: `getJournalRows` + `highestSequenceNrUpTo` / Hard: `getJournalRowsWithKeys` |
+| `readHeadOk` / `readHeadMissing` / `readHeadFail` | `head.enabled = true` 時の `store.headSequenceNr(pid)`。Head 不在時は 64 以下の末尾を全件読み、64 を超える場合は変更前に失敗する |
+| `probeStatic` / `probeForward` | `DeleteStrongRowReads.readRowForDeleteStrongly(pid, seqNr)` による番号ごとの強い読み取り |
+| `batchRead` | `DeleteStrongRowBatchReads.readRowsForDeleteStrongly` による全導出キーの強いバッチ読み取り |
+| `retryUnknown` / `batchReadWith` の再試行 | `Unknown` と未処理キーに対する上限付き再試行 |
+| `failOnUnknownCap` / 各予算超過 action | 上限到達時にベーステーブルを変更せず失敗する経路 |
+| `executeDelete` | Soft: `putJournalRows(allLive.map(_.withDeleted), withHead = false)` / Hard: `HardDeleteExecution.stream` |
 
-## モデルの検査範囲・上限とモデル化しないもの
+## モデルの検査範囲と上限
 
-- **検査ドメイン**: `N = 5`（シーケンス番号 `1..5`）、`LONG_FINITE = 8`（`N` を超える有限 `toSeq`）、`UNBOUNDED = 99`（`Long.MaxValue` 相当）、`TAIL_EXHAUSTIVE_LIMIT = 3`、`CONSECUTIVE_ABSENT_STOP = 2`、`MAX_STRONG_READS = 6`、`MAX_UNKNOWN_RETRIES = 2`。
-- **モデル化しないもの**:
-  - 物理キーの複数コピー（current key + legacy key）と `TransactWriteItems` の競合再試行（`specs/hard-delete-highest/` で検証済み）。
-  - `PREFIX_EXHAUSTIVE_LIMIT`（=64）を超える大規模プレフィックスに対する `Soft`/`Tombstone`・連続 `Absent` 即停止最適化（`N = 5 < 64` のため本モデルでは先頭プレフィックスを全件確認する。大規模プレフィックス即停止は Scala の単体テストで検証する）。
-  - 実行中に別ノードから並行書き込みが発生するケース（Pekko Persistence は同一 `persistenceId` の書き込みと削除を直列化する）。
-  - 異なる `PartitionKeyResolver` / `SortKeyResolver` 混在による導出不能キー（`docs/known-gaps.md` L24 と同じ前提外）。
-- **`headEnabled == false` かつ `toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT` の境界**:
-  - `initFixedGuaranteed`（`headEnabled == true` または `toSeq - gsiMax <= TAIL_EXHAUSTIVE_LIMIT`）では、全 7 不変条件（`noLaggingLiveMissed`・`tombstoneAtTrueHighest` を含む）が**除外なし**で成立する。
-  - `headEnabled == false` かつ `toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT`（`Long.MaxValue` に限らず、`toSeq - gsiMax > 64` となる有限 `toSeq` を含む）の場合のみ、`gsiMax` より後に `CONSECUTIVE_ABSENT_STOP` 個以上の連続 `Absent`（シリアライズ拒否等の欠番）を挟んだ先の遅延行は forward probe が手前で停止し得る（`noLaggingLiveMissedDense`・`tombstoneAtTrueHighestDense` で境界を明示し全域検査する）。
+- 基本モデルは `N = 5`、`LONG_FINITE = 8`、`UNBOUNDED = 99`、`TAIL_EXHAUSTIVE_LIMIT = 3`、`CONSECUTIVE_ABSENT_STOP = 2`、`MAX_STRONG_READS = 6`、`MAX_UNKNOWN_RETRIES = 2` を使う。`UNBOUNDED` は `Long.MaxValue` を表す。
+- 物理コピーモデルは `N = 3`、1 バッチ最大 2 番号とする。本実装の 50 番号・100 物理キーを縮小したもので、現在キーとレガシーキー、キーごとの GSI 可視性、Unknown、未処理キーを生成する。
+- 基本モデルの `initFixedGuaranteed` は、有効な Head または末尾差が exhaustive limit 以下の完全探索を対象にする。Head 不在の fallback と、範囲外で変更せず失敗する経路も含む。
+- `headEnabled == false` かつ末尾差が exhaustive limit を超える場合は、連続 2 件以上の `Absent` の先にある遅延行を残し得る。`noLaggingLiveMissedDense` と `tombstoneAtTrueHighestDense` は、この停止条件を除いた範囲を検査する。
+- `NoInteriorHoleProbe` は中間穴だけを無効にし、先頭探索を維持する。決定論テストで、中間穴の再現と先頭探索への非干渉を分けて確認する。
+
+## モデル化しないもの
+
+- `TransactWriteItems` の競合再試行は `specs/hard-delete-highest/` が検査する。
+- SDK の request rendering、item encoding、V1/V2 の応答変換は Scala テストが検査する。
+- 64 を超える大規模プレフィックスの早期停止は Scala テストが検査する。基本モデルの `N = 5` ではこの領域を表せない。
+- 実行中の別ノードからの並行書き込みは対象外である。Pekko Persistence は同一 `persistenceId` の書き込みと削除を直列化する。
+- 異なる `PartitionKeyResolver` または `SortKeyResolver` の混在で導出できないキーは対象外である。
 
 ## 検証コマンド
 

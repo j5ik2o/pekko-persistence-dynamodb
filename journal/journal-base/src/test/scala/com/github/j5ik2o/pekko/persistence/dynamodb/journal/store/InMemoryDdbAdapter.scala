@@ -58,6 +58,11 @@ final class InMemoryDdbAdapter(keyColumns: Map[TableName, Vector[AttributeName]]
       }
     case Operation.Get(table, key, _) =>
       OperationResult.Item(tables.get(table).flatMap(_.get(keysOf(table, key.values))))
+    case Operation.BatchGet(table, keys, _) =>
+      OperationResult.BatchItems(
+        keys.flatMap(key => tables.get(table).flatMap(_.get(keysOf(table, key.values)))),
+        Vector.empty
+      )
     case Operation.Delete(table, key, condition) =>
       val existing = tables.get(table).flatMap(_.get(keysOf(table, key.values)))
       if (condition.exists(c => !matchesCondition(existing.getOrElse(AttributeMap.empty), c))) rejected

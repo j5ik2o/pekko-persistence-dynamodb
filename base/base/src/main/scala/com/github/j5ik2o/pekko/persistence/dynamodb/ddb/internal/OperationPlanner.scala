@@ -32,6 +32,15 @@ private[dynamodb] object OperationPlanner {
     case Operation.Get(table, key, consistentRead) =>
       Right(RenderedOperation.Get(table, key.values, consistentRead))
 
+    case Operation.BatchGet(table, keys, consistentRead) =>
+      if (keys.isEmpty) {
+        Left(EncodeError("a batch read needs at least one key"))
+      } else if (keys.distinct.size != keys.size) {
+        Left(EncodeError("a batch read cannot contain duplicate keys"))
+      } else {
+        Right(RenderedOperation.BatchGet(table, keys.map(_.values), consistentRead))
+      }
+
     case Operation.Delete(table, key, condition) =>
       Right(RenderedOperation.Delete(table, key.values, condition.map(renderCondition)))
 

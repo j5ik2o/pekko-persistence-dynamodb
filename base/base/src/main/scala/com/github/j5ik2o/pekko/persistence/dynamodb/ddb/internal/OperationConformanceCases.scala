@@ -89,7 +89,8 @@ private[dynamodb] object OperationConformanceCases {
         )
       )
     ),
-    "get with consistent read" -> Operation.Get(table, rowKey, consistentRead = true),
+    "get with consistent read"       -> Operation.Get(table, rowKey, consistentRead = true),
+    "batch get with consistent read" -> Operation.BatchGet(table, Vector(rowKey), consistentRead = true),
     "delete with condition" -> Operation.Delete(
       table,
       rowKey,

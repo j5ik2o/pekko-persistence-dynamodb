@@ -40,6 +40,7 @@ final class OperationCaseListSpec extends AnyFreeSpec with Matchers {
       Set[Class[_]](
         classOf[Operation.Put],
         classOf[Operation.Get],
+        classOf[Operation.BatchGet],
         classOf[Operation.Delete],
         classOf[Operation.Update],
         classOf[Operation.Query],
@@ -73,6 +74,7 @@ final class OperationCaseListSpec extends AnyFreeSpec with Matchers {
       Set[Class[_]](
         classOf[RenderedOperation.Put],
         classOf[RenderedOperation.Get],
+        classOf[RenderedOperation.BatchGet],
         classOf[RenderedOperation.Delete],
         classOf[RenderedOperation.Update],
         classOf[RenderedOperation.Query],

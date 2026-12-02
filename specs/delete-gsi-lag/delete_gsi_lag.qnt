@@ -71,10 +71,12 @@ module delete_gsi_lag {
     | NoUnknownRetryCap
     | HardDeleteGsiHighestOnly
     | SkipUnconfirmedAnchor
+    | MissingHeadAsZero
 
   var ver: Ver
   var mode: Mode
   var headEnabled: bool
+  var headPresent: bool
   var toSeq: int
   var flaky: bool
 
@@ -112,6 +114,7 @@ module delete_gsi_lag {
   var retriedUnknown: bool
   var usedHeadBound: bool
   var usedForwardProbe: bool
+  var usedMissingHeadFallback: bool
   var splitGsiCaughtAnchor: bool
 
   // ---- pure helpers ----
@@ -174,7 +177,7 @@ module delete_gsi_lag {
     hSeq: int
   ): Set[int] = {
     val holes = if (v == NoInteriorHoleProbe) Set() else interiorHoles(v, gMin, gMax, gObs)
-    val prefix = if (v == NoInteriorHoleProbe) Set() else prefixTargets(gMin, gObs)
+    val prefix = prefixTargets(gMin, gObs)
     val tailSet = boundedTailTargets(v, hEnabled, tSeq, gMax, hSeq)
     holes.union(prefix).union(tailSet)
   }
@@ -198,10 +201,17 @@ module delete_gsi_lag {
 
   // ---- initialization ----
 
-  action initWith(versions: Set[Ver], modes: Set[Mode], headOpts: Set[bool], toSeqOpts: Set[int]): bool = {
+  action initWithHead(
+    versions: Set[Ver],
+    modes: Set[Mode],
+    headOpts: Set[bool],
+    toSeqOpts: Set[int],
+    headPresenceOpts: Set[bool]
+  ): bool = {
     nondet v = versions.oneOf()
     nondet m = modes.oneOf()
     nondet h = headOpts.oneOf()
+    nondet hp = headPresenceOpts.oneOf()
     nondet t = toSeqOpts.oneOf()
     nondet f = Set(true, false).oneOf()
     nondet rawSt = nums.setOfMaps(Set("L", "S", "T", "A")).oneOf()
@@ -212,6 +222,7 @@ module delete_gsi_lag {
       ver' = v,
       mode' = m,
       headEnabled' = h,
+      headPresent' = hp,
       toSeq' = t,
       flaky' = f,
       initSt' = initMap,
@@ -238,9 +249,13 @@ module delete_gsi_lag {
       retriedUnknown' = false,
       usedHeadBound' = false,
       usedForwardProbe' = false,
+      usedMissingHeadFallback' = false,
       splitGsiCaughtAnchor' = false,
     }
   }
+
+  action initWith(versions: Set[Ver], modes: Set[Mode], headOpts: Set[bool], toSeqOpts: Set[int]): bool =
+    initWithHead(versions, modes, headOpts, toSeqOpts, Set(true, false))
 
   // Default init: Fixed across all modes, headEnabled, bounded (including finite > TAIL_EXHAUSTIVE_LIMIT) and unbounded toSeq
   action init: bool =
@@ -278,6 +293,9 @@ module delete_gsi_lag {
   action initSkipUnconfirmedAnchor: bool =
     initWith(Set(SkipUnconfirmedAnchor), Set(SoftMode), Set(true, false), Set(1, 2, 3, 4, 5))
 
+  action initMissingHeadAsZero: bool =
+    initWithHead(Set(MissingHeadAsZero), Set(SoftMode, HardMode), Set(true), Set(4, 5, UNBOUNDED), Set(false))
+
   // ---- transitions ----
 
   // Step 1a: Query GSI (`GetJournalRowsIndex`)
@@ -305,13 +323,13 @@ module delete_gsi_lag {
         if (ver == CurrentGsiOnly) ReadyToExecute
         else if (mode == SoftMode) GsiLiveDone
         else GsiDone,
-      ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+      ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
       initSt' = initSt, st' = st, visible' = visible, failReason' = failReason,
       headSeq' = headSeq, discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
       strongReads' = strongReads, unknownRetries' = unknownRetries,
       caughtTailLag' = caughtTailLag, caughtHoleLag' = caughtHoleLag, caughtPrefixLag' = caughtPrefixLag,
       retriedUnknown' = retriedUnknown, usedHeadBound' = usedHeadBound,
-      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe,
+      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
     }
   }
 
@@ -324,7 +342,7 @@ module delete_gsi_lag {
       nondet s = hiddenPresent.oneOf()
       all {
         visible' = visible.set(s, true),
-        ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+        ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
         initSt' = initSt, st' = st, phase' = phase, failReason' = failReason,
         gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
         headSeq' = headSeq, discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
@@ -332,7 +350,7 @@ module delete_gsi_lag {
         strongReads' = strongReads, unknownRetries' = unknownRetries,
         caughtTailLag' = caughtTailLag, caughtHoleLag' = caughtHoleLag, caughtPrefixLag' = caughtPrefixLag,
         retriedUnknown' = retriedUnknown, usedHeadBound' = usedHeadBound,
-      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe,
+      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
       }
     }
   }
@@ -353,14 +371,14 @@ module delete_gsi_lag {
       fwdConsecAbsent' = 0,
       fwdDone' = (not(needsForwardProbe(ver, headEnabled, toSeq, gMax)) or gMax >= effTo),
       phase' = GsiDone,
-      ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+      ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
       initSt' = initSt, st' = st, visible' = visible, failReason' = failReason,
       gsiObserved' = gsiObserved,
       headSeq' = headSeq, discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
       strongReads' = strongReads, unknownRetries' = unknownRetries,
       caughtTailLag' = caughtTailLag, caughtHoleLag' = caughtHoleLag, caughtPrefixLag' = caughtPrefixLag,
       retriedUnknown' = retriedUnknown, usedHeadBound' = usedHeadBound,
-      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe,
+      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
     }
   }
 
@@ -368,14 +386,41 @@ module delete_gsi_lag {
   action readHeadOk: bool = all {
     phase == GsiDone,
     headEnabled,
+    headPresent,
     ver != NoHeadBound,
     val hSeq = trueHeadSeq(st)
     all {
       headSeq' = hSeq,
       usedHeadBound' = true,
       phase' = HeadDone,
-      ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+      ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
       initSt' = initSt, st' = st, visible' = visible, failReason' = failReason,
+      gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
+      discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
+      fwdCursor' = fwdCursor, fwdConsecAbsent' = fwdConsecAbsent, fwdDone' = fwdDone,
+      strongReads' = strongReads, unknownRetries' = unknownRetries,
+      caughtTailLag' = caughtTailLag, caughtHoleLag' = caughtHoleLag, caughtPrefixLag' = caughtPrefixLag,
+      retriedUnknown' = retriedUnknown, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
+      splitGsiCaughtAnchor' = splitGsiCaughtAnchor,
+    }
+  }
+
+  // Step 2b: JournalHead is absent. Fixed uses the exhaustive tail only inside the small bounded regime;
+  // outside it there is no safe upper bound, so discovery fails before mutation. The negative control repeats None -> 0.
+  action readHeadMissing: bool = all {
+    phase == GsiDone,
+    headEnabled,
+    not(headPresent),
+    ver != NoHeadBound,
+    val bounded = toSeq - gsiMax <= TAIL_EXHAUSTIVE_LIMIT
+    all {
+      headSeq' = if (ver == MissingHeadAsZero) 0 else if (bounded) effectiveTo(toSeq) else headSeq,
+      usedHeadBound' = if (ver == MissingHeadAsZero) true else usedHeadBound,
+      usedMissingHeadFallback' = if (ver != MissingHeadAsZero and bounded) true else usedMissingHeadFallback,
+      phase' = if (ver != MissingHeadAsZero and not(bounded)) Failed else HeadDone,
+      failReason' = if (ver != MissingHeadAsZero and not(bounded)) "headMissing" else failReason,
+      ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
+      initSt' = initSt, st' = st, visible' = visible,
       gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
       discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
       fwdCursor' = fwdCursor, fwdConsecAbsent' = fwdConsecAbsent, fwdDone' = fwdDone,
@@ -386,7 +431,7 @@ module delete_gsi_lag {
     }
   }
 
-  // Step 2b: JournalHead strong read fails (when flaky) -> fail cleanly before any mutation
+  // Step 2c: JournalHead strong read fails (when flaky) -> fail cleanly before any mutation
   action readHeadFail: bool = all {
     phase == GsiDone,
     headEnabled,
@@ -395,7 +440,7 @@ module delete_gsi_lag {
     all {
       phase' = Failed,
       failReason' = "headReadFailed",
-      ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+      ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
       initSt' = initSt, st' = st, visible' = visible,
       gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
       headSeq' = headSeq, discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
@@ -403,7 +448,7 @@ module delete_gsi_lag {
       strongReads' = strongReads, unknownRetries' = unknownRetries,
       caughtTailLag' = caughtTailLag, caughtHoleLag' = caughtHoleLag, caughtPrefixLag' = caughtPrefixLag,
       retriedUnknown' = retriedUnknown, usedHeadBound' = usedHeadBound,
-      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe,
+      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
     }
   }
 
@@ -413,7 +458,7 @@ module delete_gsi_lag {
     not(headEnabled) or ver == NoHeadBound,
     all {
       phase' = HeadDone,
-      ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+      ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
       initSt' = initSt, st' = st, visible' = visible, failReason' = failReason,
       gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
       headSeq' = headSeq, discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
@@ -421,7 +466,7 @@ module delete_gsi_lag {
       strongReads' = strongReads, unknownRetries' = unknownRetries,
       caughtTailLag' = caughtTailLag, caughtHoleLag' = caughtHoleLag, caughtPrefixLag' = caughtPrefixLag,
       retriedUnknown' = retriedUnknown, usedHeadBound' = usedHeadBound,
-      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe,
+      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
     }
   }
 
@@ -432,7 +477,7 @@ module delete_gsi_lag {
     val hasFwd = forwardProbeActive(ver, headEnabled, toSeq, gsiMax, fwdDone, fwdCursor)
     all {
       phase' = if (rem.size() == 0 and not(hasFwd)) ReadyToExecute else Probing,
-      ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+      ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
       initSt' = initSt, st' = st, visible' = visible, failReason' = failReason,
       gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
       headSeq' = headSeq, discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
@@ -440,7 +485,7 @@ module delete_gsi_lag {
       strongReads' = strongReads, unknownRetries' = unknownRetries,
       caughtTailLag' = caughtTailLag, caughtHoleLag' = caughtHoleLag, caughtPrefixLag' = caughtPrefixLag,
       retriedUnknown' = retriedUnknown, usedHeadBound' = usedHeadBound,
-      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe,
+      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
     }
   }
 
@@ -472,12 +517,12 @@ module delete_gsi_lag {
         caughtHoleLag' = (caughtHoleLag or (foundLive and isHole)),
         caughtPrefixLag' = (caughtPrefixLag or (foundLive and isPrefix)),
         splitGsiCaughtAnchor' = (splitGsiCaughtAnchor or (foundLive and mode == SoftMode and s == gsiHighestAny and not(gsiObserved.contains(s)))),
-        ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+        ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
         initSt' = initSt, st' = st, visible' = visible, phase' = phase, failReason' = failReason,
         gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
         headSeq' = headSeq, fwdCursor' = fwdCursor, fwdConsecAbsent' = fwdConsecAbsent, fwdDone' = fwdDone,
         unknownRetries' = unknownRetries, retriedUnknown' = retriedUnknown,
-        usedHeadBound' = usedHeadBound, usedForwardProbe' = usedForwardProbe,
+        usedHeadBound' = usedHeadBound, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
       }
     }
   }
@@ -503,6 +548,7 @@ module delete_gsi_lag {
       all {
         strongReads' = strongReads + 1,
         usedForwardProbe' = true,
+        usedMissingHeadFallback' = usedMissingHeadFallback,
         discovered' = if (foundPresent) discovered.union(Set(s)) else discovered,
         checked' = if (advanceCursor) checked.union(Set(s)) else checked,
         pendingUnknown' =
@@ -512,7 +558,7 @@ module delete_gsi_lag {
         fwdConsecAbsent' = if (advanceCursor) nextConsec else fwdConsecAbsent,
         fwdDone' = (stopNow or (advanceCursor and s >= effectiveTo(toSeq))),
         caughtTailLag' = (caughtTailLag or foundLive),
-        ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+        ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
         initSt' = initSt, st' = st, visible' = visible, phase' = phase, failReason' = failReason,
         gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
         headSeq' = headSeq, unknownRetries' = unknownRetries,
@@ -554,10 +600,10 @@ module delete_gsi_lag {
       caughtHoleLag' = (caughtHoleLag or (foundLive and isHole)),
       caughtPrefixLag' = (caughtPrefixLag or (foundLive and isPrefix)),
       splitGsiCaughtAnchor' = (splitGsiCaughtAnchor or (foundLive and mode == SoftMode and s == gsiHighestAny and not(gsiObserved.contains(s)))),
-      ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+      ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
       initSt' = initSt, st' = st, visible' = visible, phase' = phase, failReason' = failReason,
       gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
-      headSeq' = headSeq, usedHeadBound' = usedHeadBound, usedForwardProbe' = usedForwardProbe,
+      headSeq' = headSeq, usedHeadBound' = usedHeadBound, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
     }
   }
 
@@ -572,7 +618,7 @@ module delete_gsi_lag {
       pendingUnknown.size() == 0,
       all {
         phase' = ReadyToExecute,
-        ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+        ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
         initSt' = initSt, st' = st, visible' = visible, failReason' = failReason,
         gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
         headSeq' = headSeq, discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
@@ -580,7 +626,7 @@ module delete_gsi_lag {
         strongReads' = strongReads, unknownRetries' = unknownRetries,
         caughtTailLag' = caughtTailLag, caughtHoleLag' = caughtHoleLag, caughtPrefixLag' = caughtPrefixLag,
         retriedUnknown' = retriedUnknown, usedHeadBound' = usedHeadBound,
-      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe,
+      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
       }
     }
   }
@@ -594,7 +640,7 @@ module delete_gsi_lag {
     all {
       phase' = Failed,
       failReason' = "unknownCap",
-      ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+      ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
       initSt' = initSt, st' = st, visible' = visible,
       gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
       headSeq' = headSeq, discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
@@ -602,7 +648,7 @@ module delete_gsi_lag {
       strongReads' = strongReads, unknownRetries' = unknownRetries,
       caughtTailLag' = caughtTailLag, caughtHoleLag' = caughtHoleLag, caughtPrefixLag' = caughtPrefixLag,
       retriedUnknown' = retriedUnknown, usedHeadBound' = usedHeadBound,
-      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe,
+      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
     }
   }
 
@@ -618,7 +664,7 @@ module delete_gsi_lag {
       all {
         phase' = Failed,
         failReason' = "budgetCap",
-        ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+        ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
         initSt' = initSt, st' = st, visible' = visible,
         gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
         headSeq' = headSeq, discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
@@ -626,7 +672,7 @@ module delete_gsi_lag {
         strongReads' = strongReads, unknownRetries' = unknownRetries,
         caughtTailLag' = caughtTailLag, caughtHoleLag' = caughtHoleLag, caughtPrefixLag' = caughtPrefixLag,
         retriedUnknown' = retriedUnknown, usedHeadBound' = usedHeadBound,
-      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe,
+      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
       }
     }
   }
@@ -657,7 +703,7 @@ module delete_gsi_lag {
     all {
       st' = nextSt,
       phase' = Succeeded,
-      ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
+      ver' = ver, mode' = mode, headEnabled' = headEnabled, headPresent' = headPresent, toSeq' = toSeq, flaky' = flaky,
       initSt' = initSt, visible' = visible, failReason' = failReason,
       gsiObserved' = gsiObserved, gsiHighestAny' = gsiHighestAny, gsiMin' = gsiMin, gsiMax' = gsiMax,
       headSeq' = headSeq, discovered' = discovered, checked' = checked, pendingUnknown' = pendingUnknown,
@@ -665,7 +711,7 @@ module delete_gsi_lag {
       strongReads' = strongReads, unknownRetries' = unknownRetries,
       caughtTailLag' = caughtTailLag, caughtHoleLag' = caughtHoleLag, caughtPrefixLag' = caughtPrefixLag,
       retriedUnknown' = retriedUnknown, usedHeadBound' = usedHeadBound,
-      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe,
+      splitGsiCaughtAnchor' = splitGsiCaughtAnchor, usedForwardProbe' = usedForwardProbe, usedMissingHeadFallback' = usedMissingHeadFallback,
     }
   }
 
@@ -674,6 +720,7 @@ module delete_gsi_lag {
     gsiCatchUpBetweenReads,
     gsiHighestQuery,
     readHeadOk,
+    readHeadMissing,
     readHeadFail,
     skipHeadRead,
     beginProbing,
@@ -811,6 +858,12 @@ module delete_gsi_lag {
 
   val wFailedOnHeadRead: bool =
     phase == Failed and failReason == "headReadFailed"
+
+  val wMissingHeadFallbackUsed: bool =
+    phase == Succeeded and headEnabled and not(headPresent) and usedMissingHeadFallback and caughtTailLag
+
+  val wFailedOnMissingHead: bool =
+    phase == Failed and failReason == "headMissing"
 
   val wSplitGsiReadCaughtAnchor: bool =
     phase == Succeeded and mode == SoftMode and splitGsiCaughtAnchor

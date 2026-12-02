@@ -1,11 +1,11 @@
 # The quint runs of delete_gsi_lag.qnt (PPD #1070; design: docs/design/ppd-1070-delete-gsi-lag.md).
 # One run per line: <pass|violation> <file> <arguments of quint run>. These are random samples, not proofs.
-# 1. Fixed design on the complete-guarantee regime (headEnabled == true OR toSeq - gsiMax <= TAIL_EXHAUSTIVE_LIMIT):
-#    all 7 invariants with zero exclusions, and all 14 witnesses reachable.
-pass delete_gsi_lag.qnt --init initFixedGuaranteed --invariants noLaggingLiveMissed tombstoneAtTrueHighest softBodyAndRangePreserved noUnresolvedUnknownOnSuccess noMutationOnDiscoveryFailure boundedStrongReads boundedUnknownRetries --max-samples 10000 --max-steps 20 --seed 0x1070 --witnesses wSoftSucceeded wSoftCaughtTailLag wSoftCaughtHoleLag wSoftCaughtPrefixLag wSoftEmptyGsiCaughtLag wHardSucceeded wHardCaughtTailLag wHardCaughtHoleLag wHardPreservedSoft wHeadBoundUsed wUnknownRetriedAndRecovered wFailedOnUnknownCap wFailedOnBudgetCap wFailedOnHeadRead wSplitGsiReadCaughtAnchor
-# 2. Fixed design across all combinations including headEnabled == false + (toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT) forward probe:
+# Fixed design on the complete-guarantee regime (headEnabled == true OR toSeq - gsiMax <= TAIL_EXHAUSTIVE_LIMIT):
+# all 7 invariants with zero exclusions, and all 17 witnesses reachable.
+pass delete_gsi_lag.qnt --init initFixedGuaranteed --invariants noLaggingLiveMissed tombstoneAtTrueHighest softBodyAndRangePreserved noUnresolvedUnknownOnSuccess noMutationOnDiscoveryFailure boundedStrongReads boundedUnknownRetries --max-samples 10000 --max-steps 20 --seed 0x1070 --witnesses wSoftSucceeded wSoftCaughtTailLag wSoftCaughtHoleLag wSoftCaughtPrefixLag wSoftEmptyGsiCaughtLag wHardSucceeded wHardCaughtTailLag wHardCaughtHoleLag wHardPreservedSoft wHeadBoundUsed wUnknownRetriedAndRecovered wFailedOnUnknownCap wFailedOnBudgetCap wFailedOnHeadRead wMissingHeadFallbackUsed wFailedOnMissingHead wSplitGsiReadCaughtAnchor
+# Fixed design across all combinations including headEnabled == false + (toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT) forward probe:
 pass delete_gsi_lag.qnt --init init --invariants noLaggingLiveMissedDense tombstoneAtTrueHighestDense softBodyAndRangePreserved noUnresolvedUnknownOnSuccess noMutationOnDiscoveryFailure boundedStrongReads boundedUnknownRetries --max-samples 10000 --max-steps 20 --seed 0x1071 --witnesses wForwardProbeUsed wFiniteForwardProbeUsed wHeadBoundUsed wSoftCaughtTailLag wHardCaughtTailLag wFailedOnUnknownCap wFailedOnBudgetCap
-# 3-10. Negative controls: current bug (#1070) and design mutants must each fail with [violation] + [State 1].
+# Negative controls: current bug (#1070) and design mutants must each fail with [violation] + [State 1].
 violation delete_gsi_lag.qnt --init initCurrentGsiOnly --invariant noLaggingLiveMissed --max-samples 5000 --max-steps 20 --seed 0x1072
 violation delete_gsi_lag.qnt --init initCurrentGsiOnly --invariant tombstoneAtTrueHighest --max-samples 5000 --max-steps 20 --seed 0x1073
 violation delete_gsi_lag.qnt --init initUnknownAsAbsent --invariant noLaggingLiveMissed --max-samples 5000 --max-steps 20 --seed 0x1074
@@ -15,3 +15,14 @@ violation delete_gsi_lag.qnt --init initNoBudgetCap --invariant boundedStrongRea
 violation delete_gsi_lag.qnt --init initNoUnknownRetryCap --invariant boundedUnknownRetries --max-samples 5000 --max-steps 20 --seed 0x1078
 violation delete_gsi_lag.qnt --init initHardDeleteGsiHighestOnly --invariant tombstoneAtTrueHighest --max-samples 5000 --max-steps 20 --seed 0x1079
 violation delete_gsi_lag.qnt --init initSkipUnconfirmedAnchor --invariant noLaggingLiveMissed --max-samples 5000 --max-steps 20 --seed 0x107a
+violation delete_gsi_lag.qnt --init initMissingHeadAsZero --invariant noLaggingLiveMissed --max-samples 5000 --max-steps 20 --seed 0x107b
+# Physical copies and bounded BatchGetItem: all 10 invariants in one run, and all 9 witnesses reachable.
+pass delete_gsi_lag_batch.qnt --init init --invariants noLaggingLiveMissed tombstoneAtTrueHighest softBodyPreserved noUnresolvedUnknownOnSuccess noMutationOnDiscoveryFailure boundedBatchSequenceAttempts boundedBatchPhysicalCalls boundedBatchProcessedKeys boundedBatchRetries boundedUnknownRetries --max-samples 10000 --max-steps 20 --seed 0x1080 --witnesses wBatchSucceeded wDualCopyCaught wUnprocessedRetriedAndRecovered wUnknownRetriedAndRecovered wFailedOnUnknownCap wFailedOnSequenceAttemptBudget wFailedOnPhysicalCallBudget wFailedOnProcessedKeyBudget wFailedOnBatchRetryBudget
+# Physical-copy and independent-budget negative controls.
+violation delete_gsi_lag_batch.qnt --init initUnobservedLegacyAsAbsent --invariant noLaggingLiveMissed --max-samples 5000 --max-steps 20 --seed 0x1081
+violation delete_gsi_lag_batch.qnt --init initUnprocessedAsAbsent --invariant noLaggingLiveMissed --max-samples 5000 --max-steps 20 --seed 0x1082
+violation delete_gsi_lag_batch.qnt --init initNoBatchBudgetCaps --invariant boundedBatchSequenceAttempts --max-samples 5000 --max-steps 20 --seed 0x1083
+violation delete_gsi_lag_batch.qnt --init initNoBatchBudgetCaps --invariant boundedBatchPhysicalCalls --max-samples 5000 --max-steps 20 --seed 0x1084
+violation delete_gsi_lag_batch.qnt --init initNoBatchBudgetCaps --invariant boundedBatchProcessedKeys --max-samples 5000 --max-steps 20 --seed 0x1085
+violation delete_gsi_lag_batch.qnt --init initNoBatchBudgetCaps --invariant boundedBatchRetries --max-samples 5000 --max-steps 20 --seed 0x1086
+violation delete_gsi_lag_batch.qnt --init initNoBatchBudgetCaps --invariant boundedUnknownRetries --max-samples 5000 --max-steps 20 --seed 0x1087

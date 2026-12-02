@@ -63,7 +63,7 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatestplus.scalacheck.ScalaCheckPropertyChecks
 
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.atomic.{ AtomicInteger, AtomicReference }
+import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger, AtomicReference }
 import scala.collection.mutable
 import scala.concurrent.Await
 import scala.concurrent.duration._
@@ -118,12 +118,13 @@ object DeleteGsiLagSpec {
 
   final class DummyClientFactory
 
-  final class LaggingInMemoryJournalDriver(
+  class LaggingInMemoryJournalDriver(
       val system: ActorSystem,
       initialState: Map[Long, CellState],
       visibleInGsi: Set[Long],
       headEnabled: Boolean,
-      failHeadRead: Boolean = false,
+      headReadFailure: Option[RuntimeException] = None,
+      headPresent: Boolean = true,
       unknownBudgetBySeq: Map[Long, Int] = Map.empty,
       visibleInHighestQuery: Option[Set[Long]] = None,
       extraLiveCopyBySeq: Set[Long] = Set.empty,
@@ -139,7 +140,7 @@ object DeleteGsiLagSpec {
 
     private val headSeqValue: Option[Long] = {
       val present = initialState.collect { case (seq, cell) if cell != AbsentCell => seq }
-      if (headEnabled && present.nonEmpty) Some(present.max) else None
+      if (headEnabled && headPresent) Some(if (present.isEmpty) 0L else present.max) else None
     }
 
     def snapshotTable: Map[Long, CellState] = table.toMap
@@ -200,8 +201,7 @@ object DeleteGsiLagSpec {
     }
 
     override def headSequenceNr(persistenceId: PersistenceId): Source[Option[Long], NotUsed] =
-      if (failHeadRead) Source.failed(new RuntimeException("simulated JournalHead strong read failure"))
-      else Source.single(headSeqValue)
+      headReadFailure.fold(Source.single(headSeqValue))(Source.failed)
 
     override private[dynamodb] def readRowForDeleteStrongly(
         persistenceId: PersistenceId,
@@ -372,6 +372,42 @@ object DeleteGsiLagSpec {
       }
     }
   }
+
+  final class BatchLaggingInMemoryJournalDriver(
+      actorSystem: ActorSystem,
+      initial: Map[Long, CellState],
+      gsiVisible: Set[Long],
+      unknownBySeq: Map[Long, Int]
+  ) extends LaggingInMemoryJournalDriver(
+        actorSystem,
+        initial,
+        gsiVisible,
+        headEnabled = false,
+        unknownBudgetBySeq = unknownBySeq
+      )
+      with DeleteStrongRowBatchReads {
+
+    private val batchCalls  = new AtomicInteger(0)
+    def batchCallCount: Int = batchCalls.get()
+
+    override private[dynamodb] def readRowsForDeleteStrongly(
+        persistenceId: PersistenceId,
+        sequenceNumbers: Vector[SequenceNumber]
+    ): Source[DeleteStrongRowBatchResult, NotUsed] = {
+      batchCalls.incrementAndGet()
+      Source(sequenceNumbers)
+        .flatMapConcat { sequenceNumber =>
+          readRowForDeleteStrongly(persistenceId, sequenceNumber).map(sequenceNumber.value -> _)
+        }
+        .fold(Vector.empty[(Long, DeleteStrongRowResult)])(_ :+ _)
+        .map(results =>
+          DeleteStrongRowBatchResult(
+            results,
+            sequenceNumbers.map(sequenceNumber => keyFor(persistenceId, sequenceNumber.value)).toSet
+          )
+        )
+    }
+  }
 }
 
 final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll with ScalaCheckPropertyChecks {
@@ -486,9 +522,10 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
         system,
         initialState,
         visibleInGsi,
-        headEnabled,
-        failHeadRead,
-        unknownBudgetBySeq
+        headEnabled = headEnabled,
+        headReadFailure =
+          if (failHeadRead) Some(new RuntimeException("simulated JournalHead strong read failure")) else None,
+        unknownBudgetBySeq = unknownBudgetBySeq
       )
     val dao = buildDao(driver, softDelete, headEnabled, queueEnable, queryBatchSize)
     try {
@@ -499,6 +536,64 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
       currentDriverRef.set(null)
     }
   }
+
+  private def legacyStore(adapter: DdbClientAdapter, queryBatchSize: Int = 512): JournalRowStore = {
+    val resolver = new PartitionKeyResolver with PartitionKeyResolver.LegacyKeys {
+      override def resolve(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): PartitionKey =
+        PartitionKey(s"cur-${persistenceId.asString}")
+      override def resolveLegacy(persistenceId: PersistenceId): Option[PartitionKey] =
+        Some(PartitionKey(s"leg-${persistenceId.asString}"))
+    }
+    new JournalRowStore(
+      schema = JournalTestSupport.schema,
+      partitionKeyResolver = resolver,
+      sortKeyResolver = JournalTestSupport.sortKeyResolver,
+      adapter = adapter,
+      queryBatchSize = queryBatchSize,
+      consistentRead = false,
+      batchWriteLimit = 25,
+      readBackoffConfig = JournalTestSupport.disabledBackoff,
+      writeBackoffConfig = JournalTestSupport.disabledBackoff,
+      headConfig = None
+    )
+  }
+
+  private def legacyKey(persistenceId: PersistenceId, sequenceNumber: Long, legacy: Boolean): RowKey =
+    RowKey(
+      JournalTestSupport.schema.table,
+      AttributeMap(
+        Vector(
+          JournalTestSupport.schema.partitionKey -> DdbValue.Str(
+            s"${if (legacy) "leg" else "cur"}-${persistenceId.asString}"
+          ),
+          JournalTestSupport.schema.sortKey -> DdbValue.Str("%019d".format(sequenceNumber))
+        )
+      )
+    )
+
+  private def seedLegacyRow(
+      adapter: InMemoryDdbAdapter,
+      store: JournalRowStore,
+      persistenceId: PersistenceId,
+      sequenceNumber: Long,
+      state: CellState,
+      legacy: Boolean = false
+  ): Unit = {
+    rowFor(persistenceId, sequenceNumber, state).foreach { row =>
+      val key = legacyKey(persistenceId, sequenceNumber, legacy)
+      adapter.seed(JournalTestSupport.schema.table, store.rowCodec.encode(row, key))
+    }
+  }
+
+  private def newJournalAdapter(): InMemoryDdbAdapter =
+    new InMemoryDdbAdapter(
+      Map(
+        JournalTestSupport.schema.table -> Vector(
+          JournalTestSupport.schema.partitionKey,
+          JournalTestSupport.schema.sortKey
+        )
+      )
+    )
 
   "WriteJournalDaoImpl.deleteMessages under GSI lag (#1070)" - {
 
@@ -540,7 +635,7 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
       }
     }
 
-    "soft delete skips already-deleted GSI rows in wide interior gap without exhausting strong read budget" in {
+    "soft delete confirms visible Live copies and skips fully deleted GSI rows in a wide interior gap" in {
       val init: Map[Long, CellState] =
         Map(1L -> LiveCell, 2051L -> LiveCell) ++ (2L to 2050L).map(_ -> (SoftCell: CellState)).toMap
       val (_, after, reads) = runDelete(
@@ -552,7 +647,298 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
       )
       after(1L) shouldBe SoftCell
       after(2051L) shouldBe SoftCell
-      reads shouldBe 0
+      reads shouldBe 2
+    }
+
+    "soft delete confirms absent legacy keys of a large Soft history with bounded batch reads" in {
+      import system.dispatcher
+      val adapter    = newJournalAdapter()
+      val pointReads = new AtomicInteger(0)
+      val countingAdapter = new DdbClientAdapter {
+        override def capabilities: CapabilityProfile                                 = adapter.capabilities
+        override def close(): Unit                                                   = adapter.close()
+        override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = adapter.queryAll(query)
+        override def run(operation: Operation): Source[OperationResult, NotUsed] = {
+          operation match {
+            case _: Operation.Get => pointReads.incrementAndGet()
+            case _                => ()
+          }
+          adapter.run(operation)
+        }
+      }
+      val store = legacyStore(countingAdapter)
+      val p     = PersistenceId("large-soft-without-legacy")
+      (1L to 2051L).foreach { seq =>
+        val state = if (seq == 1L || seq == 2051L) LiveCell else SoftCell
+        seedLegacyRow(adapter, store, p, seq, state)
+      }
+      val liveRows = Vector(1L, 2051L).map(seq => rowFor(p, seq, LiveCell).get)
+
+      val discovered = Await.result(
+        DeleteDiscovery
+          .discoverForSoftDelete(
+            persistenceId = p,
+            toSequenceNr = 2051L,
+            gsiLiveRows = liveRows,
+            strongReader = store.asDeleteStrongRowReads,
+            headEnabled = false,
+            headSequenceNr = _ => Source.single(None),
+            limits = DeleteDiscovery.Limits.default(512)
+          )
+          .runWith(Sink.head),
+        30.seconds
+      )
+
+      discovered.map(_.sequenceNumber.value) shouldBe Vector(1L, 2051L)
+      pointReads.get() shouldBe 0
+    }
+
+    "hard delete confirms absent legacy keys of a large Soft history with bounded batch reads" in {
+      import system.dispatcher
+      val adapter    = newJournalAdapter()
+      val pointReads = new AtomicInteger(0)
+      val countingAdapter = new DdbClientAdapter {
+        override def capabilities: CapabilityProfile                                 = adapter.capabilities
+        override def close(): Unit                                                   = adapter.close()
+        override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = adapter.queryAll(query)
+        override def run(operation: Operation): Source[OperationResult, NotUsed] = {
+          operation match {
+            case _: Operation.Get => pointReads.incrementAndGet()
+            case _                => ()
+          }
+          adapter.run(operation)
+        }
+      }
+      val store = legacyStore(countingAdapter)
+      val p     = PersistenceId("large-hard-without-legacy")
+      (1L to 2050L).foreach { seq =>
+        seedLegacyRow(adapter, store, p, seq, if (seq == 2050L) LiveCell else SoftCell)
+      }
+      val observed = Await.result(store.readAllRowsWithKeys(p, SequenceNumber(2050L)).runWith(Sink.head), 30.seconds)
+
+      val discovered = Await.result(
+        DeleteDiscovery
+          .discoverForHardDelete(
+            persistenceId = p,
+            toSequenceNr = 2050L,
+            gsiObserved = observed,
+            strongReader = store.asDeleteStrongRowReads,
+            headEnabled = false,
+            headSequenceNr = _ => Source.single(None),
+            limits = DeleteDiscovery.Limits.default(512)
+          )
+          .runWith(Sink.head),
+        30.seconds
+      )
+
+      val eligible = discovered.filter(k => !k.deleted || !k.carriesBody)
+      eligible.map(_.sequenceNumber.value) shouldBe Vector(2050L)
+      discovered.filter(k => k.sequenceNumber.value < 2050L).foreach(k => k.carriesBody shouldBe true)
+      pointReads.get() shouldBe 0
+    }
+
+    "batch discovery covers 100 physical keys and retries an unprocessed legacy key" in {
+      import system.dispatcher
+      val adapter          = newJournalAdapter()
+      val store            = legacyStore(adapter)
+      val p                = PersistenceId("batch-unprocessed-legacy")
+      val pendingKey       = legacyKey(p, 25L, legacy = true)
+      val canonicalPending = RowKey(pendingKey.table, pendingKey.values.sorted)
+      val batchReads       = new AtomicInteger(0)
+      val maxBatchKeys     = new AtomicInteger(0)
+      val pointReads       = new AtomicInteger(0)
+      val unprocessedSent  = new AtomicBoolean(false)
+      val unprocessedAdapter = new DdbClientAdapter {
+        override def capabilities: CapabilityProfile                                 = adapter.capabilities
+        override def close(): Unit                                                   = adapter.close()
+        override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = adapter.queryAll(query)
+        override def run(operation: Operation): Source[OperationResult, NotUsed] = operation match {
+          case _: Operation.Get =>
+            pointReads.incrementAndGet()
+            adapter.run(operation)
+          case batch: Operation.BatchGet =>
+            batchReads.incrementAndGet()
+            if (batch.keys.size > maxBatchKeys.get()) maxBatchKeys.set(batch.keys.size)
+            val markUnprocessed = batch.keys.contains(canonicalPending) && unprocessedSent.compareAndSet(false, true)
+            adapter.run(batch).map {
+              case OperationResult.BatchItems(items, unprocessed) if markUnprocessed =>
+                OperationResult.BatchItems(
+                  items.filterNot { item =>
+                    JournalTestSupport.schema.tableSpec
+                      .keyOf(item).toOption
+                      .map(key => RowKey(key.table, key.values.sorted))
+                      .contains(canonicalPending)
+                  },
+                  unprocessed :+ canonicalPending
+                )
+              case other => other
+            }
+          case other => adapter.run(other)
+        }
+      }
+      val batchedStore = legacyStore(unprocessedAdapter)
+      (1L to 50L).foreach(seq => seedLegacyRow(adapter, store, p, seq, SoftCell))
+      seedLegacyRow(adapter, store, p, 51L, LiveCell)
+      val live51 = rowFor(p, 51L, LiveCell).get
+
+      val discovered = Await.result(
+        DeleteDiscovery
+          .discoverForSoftDelete(
+            persistenceId = p,
+            toSequenceNr = 51L,
+            gsiLiveRows = Vector(live51),
+            strongReader = batchedStore.asDeleteStrongRowReads,
+            headEnabled = false,
+            headSequenceNr = _ => Source.single(None),
+            limits = DeleteDiscovery.Limits.default(512)
+          )
+          .runWith(Sink.head),
+        30.seconds
+      )
+
+      discovered.map(_.sequenceNumber.value) shouldBe Vector(51L)
+      maxBatchKeys.get() shouldBe 100
+      batchReads.get() shouldBe 3
+      pointReads.get() shouldBe 0
+    }
+
+    "large Soft history still detects an unobserved Live legacy copy" in {
+      import system.dispatcher
+      val baseAdapter = newJournalAdapter()
+      val baseStore   = legacyStore(baseAdapter)
+      val p           = PersistenceId("large-soft-with-lagging-legacy")
+      val hiddenKey   = legacyKey(p, 2049L, legacy = true)
+      val laggingAdapter = new DdbClientAdapter {
+        override def capabilities: CapabilityProfile = baseAdapter.capabilities
+        override def close(): Unit                   = baseAdapter.close()
+        override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] =
+          baseAdapter
+            .queryAll(query).filterNot(item => JournalTestSupport.schema.tableSpec.keyOf(item) == Right(hiddenKey))
+        override def run(operation: Operation): Source[OperationResult, NotUsed] =
+          operation match {
+            case query: Operation.Query if query.index.isDefined =>
+              baseAdapter.run(query).map {
+                case OperationResult.Items(items, lastKey) =>
+                  OperationResult.Items(
+                    items.filterNot(item => JournalTestSupport.schema.tableSpec.keyOf(item) == Right(hiddenKey)),
+                    lastKey
+                  )
+                case other => other
+              }
+            case other => baseAdapter.run(other)
+          }
+      }
+      val store = legacyStore(laggingAdapter)
+      (1L to 2051L).foreach { seq =>
+        val state = if (seq == 1L || seq == 2051L) LiveCell else SoftCell
+        seedLegacyRow(baseAdapter, baseStore, p, seq, state)
+      }
+      seedLegacyRow(baseAdapter, baseStore, p, 2049L, LiveCell, legacy = true)
+      val liveRows = Vector(1L, 2051L).map(seq => rowFor(p, seq, LiveCell).get)
+
+      val discovered = Await.result(
+        DeleteDiscovery
+          .discoverForSoftDelete(
+            persistenceId = p,
+            toSequenceNr = 2051L,
+            gsiLiveRows = liveRows,
+            strongReader = store.asDeleteStrongRowReads,
+            headEnabled = false,
+            headSequenceNr = _ => Source.single(None),
+            limits = DeleteDiscovery.Limits.default(512)
+          )
+          .runWith(Sink.head),
+        30.seconds
+      )
+
+      discovered.map(_.sequenceNumber.value) shouldBe Vector(1L, 2049L, 2051L)
+      discovered.find(_.sequenceNumber.value == 2049L).map(_.deleted) shouldBe Some(false)
+    }
+
+    "soft and hard discovery confirm an unobserved legacy copy when the current Live copy is GSI-visible" in {
+      import system.dispatcher
+      for (softDelete <- Seq(true, false)) {
+        val baseAdapter = newJournalAdapter()
+        val baseStore   = legacyStore(baseAdapter)
+        val p           = PersistenceId(s"visible-current-hidden-legacy-$softDelete")
+        val hiddenKey   = legacyKey(p, 1L, legacy = true)
+        seedLegacyRow(baseAdapter, baseStore, p, 1L, LiveCell)
+        seedLegacyRow(baseAdapter, baseStore, p, 1L, LiveCell, legacy = true)
+        val batchReads = new AtomicInteger(0)
+        val batchKeys  = new AtomicInteger(0)
+        val adapter = new DdbClientAdapter {
+          override def capabilities: CapabilityProfile = baseAdapter.capabilities
+          override def close(): Unit                   = baseAdapter.close()
+          override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] =
+            baseAdapter
+              .queryAll(query).filterNot(item => JournalTestSupport.schema.tableSpec.keyOf(item) == Right(hiddenKey))
+          override def run(operation: Operation): Source[OperationResult, NotUsed] = operation match {
+            case query: Operation.Query if query.index.isDefined =>
+              baseAdapter.run(query).map {
+                case OperationResult.Items(items, lastKey) =>
+                  OperationResult.Items(
+                    items.filterNot(item => JournalTestSupport.schema.tableSpec.keyOf(item) == Right(hiddenKey)),
+                    lastKey
+                  )
+                case other => other
+              }
+            case batch: Operation.BatchGet =>
+              batchReads.incrementAndGet()
+              batchKeys.addAndGet(batch.keys.size)
+              baseAdapter.run(batch)
+            case other => baseAdapter.run(other)
+          }
+        }
+        val store = legacyStore(adapter)
+        val discovered = if (softDelete) {
+          Await
+            .result(
+              DeleteDiscovery
+                .discoverForSoftDelete(
+                  persistenceId = p,
+                  toSequenceNr = 1L,
+                  gsiLiveRows = Vector(rowFor(p, 1L, LiveCell).get),
+                  strongReader = store.asDeleteStrongRowReads,
+                  headEnabled = false,
+                  headSequenceNr = _ => Source.single(None),
+                  limits = DeleteDiscovery.Limits.default(512)
+                )
+                .runWith(Sink.head),
+              5.seconds
+            ).map(row =>
+              KeyedJournalRow(
+                legacyKey(p, row.sequenceNumber.value, legacy = false),
+                row.sequenceNumber,
+                row.deleted,
+                row.message.nonEmpty
+              )
+            )
+        } else {
+          val observed = Await.result(store.readAllRowsWithKeys(p, SequenceNumber(1L)).runWith(Sink.head), 5.seconds)
+          observed.map(_.key) shouldBe Vector(legacyKey(p, 1L, legacy = false))
+          Await.result(
+            DeleteDiscovery
+              .discoverForHardDelete(
+                persistenceId = p,
+                toSequenceNr = 1L,
+                gsiObserved = observed,
+                strongReader = store.asDeleteStrongRowReads,
+                headEnabled = false,
+                headSequenceNr = _ => Source.single(None),
+                limits = DeleteDiscovery.Limits.default(512)
+              )
+              .runWith(Sink.head),
+            5.seconds
+          )
+        }
+        withClue(s"softDelete=$softDelete") {
+          batchReads.get() shouldBe 1
+          batchKeys.get() shouldBe 2
+          if (!softDelete) {
+            discovered.map(_.key).toSet shouldBe Set(legacyKey(p, 1L, legacy = false), hiddenKey)
+          }
+        }
+      }
     }
 
     "hard delete checks soft-only GSI sequence numbers strongly to catch lagging live copies (highest and lower)" in {
@@ -773,11 +1159,11 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
       val (_, after, reads) =
         runDelete(init, visibleInGsi = Set(1L, 2L, 3L), toSeq = 1000L, softDelete = true, headEnabled = false)
       (1L to 5L).foreach(seq => after(seq) shouldBe SoftCell)
-      // 4 (Live), 5 (Live), 6 (Absent), 7 (Absent) -> 4 strong reads, never scans up to 1000
-      reads shouldBe 4
+      // Confirm visible 1..3, then probe 4 (Live), 5 (Live), 6 (Absent), 7 (Absent); never scan up to 1000.
+      reads shouldBe 7
     }
 
-    "large soft-deleted prefix stops backward probe in 1 strong read" in {
+    "large soft-deleted prefix stops backward probe after one backward read" in {
       val init =
         (1L to 1000L).map(_ -> (SoftCell: CellState)).toMap ++
         (1001L to 1005L).map(_ -> (LiveCell: CellState)).toMap
@@ -790,8 +1176,8 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
           headEnabled = false
         )
       (1001L to 1005L).foreach(seq => after(seq) shouldBe SoftCell)
-      // Only 1000 is checked backward -> Soft -> stops immediately
-      reads shouldBe 1
+      // Confirm visible 1001..1005, then check only 1000 backward -> Soft -> stops immediately.
+      reads shouldBe 6
     }
 
     "head.enabled=true with Long.MaxValue catches all lagging rows even when GSI is empty across gaps" in {
@@ -844,20 +1230,198 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
       }
     }
 
-    "fails closed with zero base-table mutations when JournalHead strong read fails" in {
-      val init = (1L to 4L).map(_ -> (LiveCell: CellState)).toMap
+    "batch discovery fails without mutation when a physical-key Unknown persists" in {
+      val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+      for (softDelete <- Seq(true, false)) {
+        val driver = new BatchLaggingInMemoryJournalDriver(
+          system,
+          init,
+          gsiVisible = Set(1L, 2L, 3L),
+          unknownBySeq = Map(4L -> 10)
+        )
+        val dao = buildDao(driver, softDelete = softDelete, headEnabled = false)
+        try {
+          val ex = intercept[IllegalStateException] {
+            Await.result(dao.deleteMessages(pid, SequenceNumber(5L)).runWith(Sink.head), 10.seconds)
+          }
+          ex.getMessage should include("batch")
+          ex.getMessage should include("Unknown")
+          driver.snapshotTable shouldBe init
+          driver.batchCallCount shouldBe 5
+        } finally {
+          dao.dispose()
+          currentDriverRef.set(null)
+        }
+      }
+    }
+
+    "batch discovery exhausts its own budget without mutation" in {
+      val init = (1L to 302L).map(_ -> (LiveCell: CellState)).toMap
+      for (softDelete <- Seq(true, false)) {
+        val driver = new BatchLaggingInMemoryJournalDriver(
+          system,
+          init,
+          gsiVisible = Set(1L, 302L),
+          unknownBySeq = Map.empty
+        )
+        val dao = buildDao(driver, softDelete = softDelete, headEnabled = false, queryBatchSize = 1)
+        try {
+          val ex = intercept[IllegalStateException] {
+            Await.result(dao.deleteMessages(pid, SequenceNumber(302L)).runWith(Sink.head), 10.seconds)
+          }
+          ex.getMessage should include("batch sequence-attempt budget")
+          driver.snapshotTable shouldBe init
+          driver.batchCallCount shouldBe 5
+        } finally {
+          dao.dispose()
+          currentDriverRef.set(null)
+        }
+      }
+    }
+
+    "missing JournalHead exhaustively completes a tail within 64 in soft and hard modes" in {
+      for (softDelete <- Seq(true, false)) {
+        val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+        val driver = new LaggingInMemoryJournalDriver(
+          system,
+          init,
+          visibleInGsi = Set(1L, 2L, 3L),
+          headEnabled = true,
+          headPresent = false
+        )
+        val dao = buildDao(driver, softDelete = softDelete, headEnabled = true)
+        try {
+          Await.result(dao.deleteMessages(pid, SequenceNumber(5L)).runWith(Sink.head), 10.seconds)
+          if (softDelete) {
+            (1L to 5L).foreach(seq => driver.snapshotTable(seq) shouldBe SoftCell)
+          } else {
+            (1L to 4L).foreach(seq => driver.snapshotTable(seq) shouldBe AbsentCell)
+            driver.snapshotTable(5L) shouldBe TombstoneCell
+          }
+          driver.strongReadCount shouldBe 5
+        } finally {
+          dao.dispose()
+          currentDriverRef.set(null)
+        }
+      }
+    }
+
+    "missing JournalHead exhaustively completes an empty GSI at the 64 boundary" in {
+      for (softDelete <- Seq(true, false)) {
+        val init = Map(1L -> (LiveCell: CellState), 64L -> (LiveCell: CellState))
+        val driver = new LaggingInMemoryJournalDriver(
+          system,
+          init,
+          visibleInGsi = Set.empty,
+          headEnabled = true,
+          headPresent = false
+        )
+        val dao = buildDao(driver, softDelete = softDelete, headEnabled = true)
+        try {
+          Await.result(dao.deleteMessages(pid, SequenceNumber(64L)).runWith(Sink.head), 10.seconds)
+          if (softDelete) {
+            driver.snapshotTable(1L) shouldBe SoftCell
+            driver.snapshotTable(64L) shouldBe SoftCell
+          } else {
+            driver.snapshotTable(1L) shouldBe AbsentCell
+            driver.snapshotTable(64L) shouldBe TombstoneCell
+          }
+          driver.strongReadCount shouldBe 64
+        } finally {
+          dao.dispose()
+          currentDriverRef.set(null)
+        }
+      }
+    }
+
+    "missing JournalHead preserves the empty-id no-op within the bounded fallback" in {
+      val driver = new LaggingInMemoryJournalDriver(
+        system,
+        Map.empty,
+        visibleInGsi = Set.empty,
+        headEnabled = true,
+        headPresent = false
+      )
+      val dao = buildDao(driver, softDelete = true, headEnabled = true)
+      try {
+        Await.result(dao.deleteMessages(pid, SequenceNumber(64L)).runWith(Sink.head), 10.seconds) shouldBe 0L
+        driver.snapshotTable shouldBe empty
+      } finally {
+        dao.dispose()
+        currentDriverRef.set(null)
+      }
+    }
+
+    "missing JournalHead fails before mutation outside the bounded fallback, including Long.MaxValue" in {
+      for {
+        toSeq <- Seq(65L, Long.MaxValue)
+        softDelete <- Seq(true, false)
+      } {
+        val init = Map(1L -> (LiveCell: CellState))
+        val driver = new LaggingInMemoryJournalDriver(
+          system,
+          init,
+          visibleInGsi = Set.empty,
+          headEnabled = true,
+          headPresent = false
+        )
+        val dao = buildDao(driver, softDelete = softDelete, headEnabled = true)
+        try {
+          val ex = intercept[IllegalStateException] {
+            Await.result(dao.deleteMessages(pid, SequenceNumber(toSeq)).runWith(Sink.head), 10.seconds)
+          }
+          ex.getMessage should include("JournalHead")
+          ex.getMessage should include("missing")
+          driver.snapshotTable shouldBe init
+        } finally {
+          dao.dispose()
+          currentDriverRef.set(null)
+        }
+      }
+    }
+
+    "missing JournalHead rejects an empty out-of-range id that previously returned success" in {
+      for {
+        toSeq <- Seq(65L, Long.MaxValue)
+        softDelete <- Seq(true, false)
+      } {
+        val driver = new LaggingInMemoryJournalDriver(
+          system,
+          Map.empty,
+          visibleInGsi = Set.empty,
+          headEnabled = true,
+          headPresent = false
+        )
+        val dao = buildDao(driver, softDelete = softDelete, headEnabled = true)
+        try {
+          val ex = intercept[IllegalStateException] {
+            Await.result(dao.deleteMessages(pid, SequenceNumber(toSeq)).runWith(Sink.head), 10.seconds)
+          }
+          ex.getMessage should include("JournalHead is missing")
+          driver.snapshotTable shouldBe empty
+        } finally {
+          dao.dispose()
+          currentDriverRef.set(null)
+        }
+      }
+    }
+
+    "fails closed with the identical injected JournalHead failure and zero base-table mutations" in {
+      val init     = (1L to 4L).map(_ -> (LiveCell: CellState)).toMap
+      val sentinel = new RuntimeException("caller-supplied JournalHead failure")
       val driver = new LaggingInMemoryJournalDriver(
         system,
         init,
         visibleInGsi = Set(1L, 2L),
         headEnabled = true,
-        failHeadRead = true
+        headReadFailure = Some(sentinel)
       )
       val dao = buildDao(driver, softDelete = false, headEnabled = true)
       try {
-        intercept[RuntimeException] {
+        val ex = intercept[RuntimeException] {
           Await.result(dao.deleteMessages(pid, SequenceNumber(Long.MaxValue)).runWith(Sink.head), 10.seconds)
         }
+        Iterator.iterate(ex: Throwable)(_.getCause).takeWhile(_ != null).exists(_ eq sentinel) shouldBe true
         driver.snapshotTable shouldBe init
       } finally {
         dao.dispose()
@@ -1191,7 +1755,7 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
         ): Source[Set[Long], NotUsed] = Source.single(Set.empty)
       }
 
-      // Case 1: Long.MaxValue is already in gsiObservedSeqs (must not overflow cur += 1 in holeIter.advance()).
+      // Case 1: Long.MaxValue is visible in the GSI and still receives a physical-copy confirmation.
       val resObserved = Await.result(
         DeleteDiscovery
           .discoverForSoftDelete(
@@ -1207,8 +1771,8 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
         5.seconds
       )
       resObserved.map(_.sequenceNumber.value) shouldBe Vector(maxSeq)
-      // Only prefix backward probe (2 Absents below Long.MaxValue), never negative seqNrs or budget exhaustion.
-      strongReads.get() shouldBe 2
+      // Confirm Long.MaxValue, then probe two Absents below it; never overflow or produce negative sequence numbers.
+      strongReads.get() shouldBe 3
 
       // Case 2: Long.MaxValue is an unconfirmed anchor (empty gsiLiveRows, highestSequenceNrUpTo = Some(Long.MaxValue)).
       strongReads.set(0)

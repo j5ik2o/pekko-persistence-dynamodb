@@ -16,6 +16,7 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1
 
 import com.amazonaws.services.dynamodbv2.model.{
+  BatchGetItemRequest,
   BatchWriteItemRequest,
   DeleteItemRequest,
   GetItemRequest,
@@ -31,6 +32,7 @@ sealed trait V1RenderedOperation
 object V1RenderedOperation {
   final case class Put(request: PutItemRequest) extends V1RenderedOperation
   final case class Get(request: GetItemRequest) extends V1RenderedOperation
+  private[dynamodb] final case class BatchGet(request: BatchGetItemRequest) extends V1RenderedOperation
   final case class Delete(request: DeleteItemRequest) extends V1RenderedOperation
   final case class Update(request: UpdateItemRequest) extends V1RenderedOperation
   final case class Query(request: QueryRequest) extends V1RenderedOperation

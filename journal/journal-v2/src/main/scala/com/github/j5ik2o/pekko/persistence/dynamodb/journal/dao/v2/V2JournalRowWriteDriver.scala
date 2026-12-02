@@ -36,7 +36,6 @@ import software.amazon.awssdk.services.dynamodb.{
 }
 
 import scala.compat.java8.OptionConverters._
-import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ ExecutionContext, Future }
 import scala.jdk.CollectionConverters._
 

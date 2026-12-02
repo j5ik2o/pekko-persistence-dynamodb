@@ -143,56 +143,6 @@ private[dynamodb] object DeleteDiscovery {
     }
   }
 
-  private final class Budget(limits: Limits, persistenceId: PersistenceId, toSequenceNr: Long) {
-    private var strongReads: Int    = 0
-    private var unknownRetries: Int = 0
-
-    def readStrongly(
-        strongReader: DeleteStrongRowReads,
-        seqNr: Long
-    )(implicit ec: ExecutionContext, mat: Materializer): Future[Vector[(JournalRow, RowKey)]] = {
-      def attempt(isRetry: Boolean): Future[Vector[(JournalRow, RowKey)]] = {
-        if (strongReads >= limits.maxStrongReads) {
-          Future.failed(
-            new IllegalStateException(
-              s"deleteMessages($persistenceId, $toSequenceNr): exceeded strong read budget of ${limits.maxStrongReads} " +
-              s"while checking sequence number $seqNr (strongReads=$strongReads, unknownRetries=$unknownRetries)"
-            )
-          )
-        } else if (isRetry && unknownRetries >= limits.maxUnknownRetries) {
-          Future.failed(
-            new IllegalStateException(
-              s"deleteMessages($persistenceId, $toSequenceNr): exceeded Unknown retry limit of ${limits.maxUnknownRetries} " +
-              s"while checking sequence number $seqNr (strongReads=$strongReads, unknownRetries=$unknownRetries)"
-            )
-          )
-        } else {
-          strongReads += 1
-          if (isRetry) unknownRetries += 1
-          strongReader
-            .readRowForDeleteStrongly(persistenceId, SequenceNumber(seqNr))
-            .runWith(Sink.head)
-            .flatMap {
-              case DeleteStrongRowResult.Present(rows) => Future.successful(rows)
-              case DeleteStrongRowResult.Absent        => Future.successful(Vector.empty)
-              case DeleteStrongRowResult.Unknown(cause) =>
-                if (unknownRetries >= limits.maxUnknownRetries) {
-                  val ex = new IllegalStateException(
-                    s"deleteMessages($persistenceId, $toSequenceNr): strong read for sequence number $seqNr " +
-                    s"remained Unknown after $unknownRetries retry/retries (limit=${limits.maxUnknownRetries})"
-                  )
-                  cause.foreach(ex.initCause)
-                  Future.failed(ex)
-                } else {
-                  attempt(isRetry = true)
-                }
-            }
-        }
-      }
-      attempt(isRetry = false)
-    }
-  }
-
   /** Discovers all lagging rows for a soft delete and merges them with the GSI live rows. */
   def discoverForSoftDelete(
       persistenceId: PersistenceId,
@@ -224,7 +174,9 @@ private[dynamodb] object DeleteDiscovery {
               .getDeletedSequenceNumbersInRange(persistenceId, SequenceNumber(gsiMin), SequenceNumber(gsiMax))
               .runWith(Sink.head)
           else Future.successful(Set.empty[Long])
-        gsiObservedSeqs = gsiLiveSeqs ++ gsiDeletedInGap
+        // A visible Live row confirms only its own physical copy. Probe the sequence unless every derivable copy was
+        // already observed deleted, so an unobserved current or legacy Live copy cannot be omitted.
+        gsiObservedSeqs = gsiDeletedInGap
         discovered <- discoverMissing(
           persistenceId = persistenceId,
           toSequenceNr = toSequenceNr,
@@ -264,17 +216,13 @@ private[dynamodb] object DeleteDiscovery {
     val gsiSeqs = gsiObserved.iterator.map(_.sequenceNumber.value).toSet
     val gsiMax  = if (gsiSeqs.isEmpty) 0L else gsiSeqs.max
     val gsiMin  = if (gsiSeqs.isEmpty) 0L else gsiSeqs.min
-    // A sequence number where GSI only observed body-carrying Soft copy(ies) may still have a lagging Live copy under
-    // another derivable key (#1070 review). Exclude soft-only numbers from gsiObservedSeqs so discoverMissing verifies
-    // them strongly under the shared budget while keeping all GSI physical keys in the merged result.
-    val gsiEligibleSeqs = gsiObserved.iterator.collect {
-      case k if !k.deleted || !k.carriesBody => k.sequenceNumber.value
-    }.toSet
+    // GSI observations remain in the merged result, but no sequence is omitted from strong discovery: an eligible or
+    // body-carrying Soft copy can coexist with an unobserved Live or Tombstone copy under another derivable key.
     val fut: Future[Seq[KeyedJournalRow]] =
       discoverMissing(
         persistenceId = persistenceId,
         toSequenceNr = toSequenceNr,
-        gsiObservedSeqs = gsiEligibleSeqs,
+        gsiObservedSeqs = Set.empty,
         gsiMin = gsiMin,
         gsiMax = gsiMax,
         headEnabled = headEnabled,
@@ -312,7 +260,7 @@ private[dynamodb] object DeleteDiscovery {
       limits: Limits,
       isSoftMode: Boolean
   )(implicit ec: ExecutionContext, mat: Materializer): Future[Vector[(JournalRow, RowKey)]] = {
-    val budget = new Budget(limits, persistenceId, toSequenceNr)
+    val budget = new DeleteDiscoveryBudget(limits, persistenceId, toSequenceNr)
 
     val headOptFuture: Future[Option[Long]] =
       if (headEnabled) headSequenceNr(persistenceId).runWith(Sink.head)
@@ -322,13 +270,25 @@ private[dynamodb] object DeleteDiscovery {
       val acc = Vector.newBuilder[(JournalRow, RowKey)]
 
       def probeRangeSequential(seqNrs: Iterator[Long]): Future[Unit] =
-        if (!seqNrs.hasNext) Future.successful(())
-        else {
-          val next = seqNrs.next()
-          budget.readStrongly(strongReader, next).flatMap { rows =>
-            acc ++= rows
-            probeRangeSequential(seqNrs)
-          }
+        strongReader match {
+          case batchReader: DeleteStrongRowBatchReads =>
+            val next = seqNrs.take(DeleteStrongRowBatchReads.MaxSequenceNumbers).toVector
+            if (next.isEmpty) Future.successful(())
+            else {
+              budget.readBatchStrongly(batchReader, next).flatMap { rows =>
+                acc ++= rows
+                probeRangeSequential(seqNrs)
+              }
+            }
+          case _ =>
+            if (!seqNrs.hasNext) Future.successful(())
+            else {
+              val next = seqNrs.next()
+              budget.readStrongly(strongReader, next).flatMap { rows =>
+                acc ++= rows
+                probeRangeSequential(seqNrs)
+              }
+            }
         }
 
       // Region A: interior holes and unconfirmed anchors in [gsiMin, gsiMax] not in gsiObservedSeqs.
@@ -341,9 +301,21 @@ private[dynamodb] object DeleteDiscovery {
         if (gsiMax >= toSequenceNr) {
           Future.successful(())
         } else if (headEnabled) {
-          val upper = math.min(toSequenceNr, math.max(gsiMax, headOpt.getOrElse(0L)))
-          if (upper <= gsiMax) Future.successful(())
-          else probeRangeSequential(longRangeIterator(gsiMax + 1L, upper))
+          headOpt match {
+            case Some(headSeq) =>
+              val upper = math.min(toSequenceNr, math.max(gsiMax, headSeq))
+              if (upper <= gsiMax) Future.successful(())
+              else probeRangeSequential(longRangeIterator(gsiMax + 1L, upper))
+            case None if toSequenceNr - gsiMax <= limits.tailExhaustiveLimit.toLong =>
+              probeRangeSequential(longRangeIterator(gsiMax + 1L, toSequenceNr))
+            case None =>
+              Future.failed(
+                new IllegalStateException(
+                  s"deleteMessages($persistenceId, $toSequenceNr): JournalHead is missing and the tail gap " +
+                  s"${toSequenceNr - gsiMax} exceeds the exhaustive limit of ${limits.tailExhaustiveLimit}"
+                )
+              )
+          }
         } else if (toSequenceNr - gsiMax <= limits.tailExhaustiveLimit.toLong) {
           probeRangeSequential(longRangeIterator(gsiMax + 1L, toSequenceNr))
         } else {

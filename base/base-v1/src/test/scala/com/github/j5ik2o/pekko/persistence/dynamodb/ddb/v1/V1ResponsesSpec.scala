@@ -17,8 +17,11 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1
 
 import com.amazonaws.services.dynamodbv2.model.{
   AttributeValue,
+  BatchGetItemRequest,
+  BatchGetItemResult,
   BatchWriteItemRequest,
   BatchWriteItemResult,
+  KeysAndAttributes,
   QueryResult,
   WriteRequest
 }
@@ -27,7 +30,9 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{
   AttributeName,
   BatchWriteUnprocessedItemsException,
   DdbValue,
-  OperationResult
+  OperationResult,
+  RowKey,
+  TableName
 }
 import org.scalatest.freespec.AnyFreeSpec
 import org.scalatest.matchers.should.Matchers
@@ -66,6 +71,22 @@ final class V1ResponsesSpec extends AnyFreeSpec with Matchers {
 
     V1Responses.items(response) shouldBe
     OperationResult.Items(Vector.empty, Some(AttributeMap.of(AttributeName("k") -> DdbValue.Str("v"))))
+  }
+
+  "a batch get retains returned items and unprocessed physical keys" in {
+    val returned = item("k", "returned")
+    val pending  = item("k", "pending")
+    val request = new BatchGetItemRequest().withRequestItems(
+      Map("t" -> new KeysAndAttributes().withKeys(Vector(returned, pending).asJava)).asJava
+    )
+    val response = new BatchGetItemResult()
+      .withResponses(Map("t" -> Vector(returned).asJava).asJava)
+      .withUnprocessedKeys(Map("t" -> new KeysAndAttributes().withKeys(Vector(pending).asJava)).asJava)
+
+    V1Responses.batchGet(request, response) shouldBe OperationResult.BatchItems(
+      Vector(AttributeMap.of(AttributeName("k") -> DdbValue.Str("returned"))),
+      Vector(RowKey(TableName("t"), AttributeMap.of(AttributeName("k") -> DdbValue.Str("pending"))))
+    )
   }
 
   "an unprocessed batch item fails with the typed recoverable failure" in {
