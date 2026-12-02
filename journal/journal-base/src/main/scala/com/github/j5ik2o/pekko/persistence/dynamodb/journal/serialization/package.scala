@@ -16,12 +16,14 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal
 
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.Tag
+
 package object serialization {
 
   def encodeTags(tags: Set[String], separator: String): Option[String] =
-    if (tags.isEmpty) None else Option(tags.mkString(separator))
+    Tag.encodeAll(tags.flatMap(Tag.fromString), separator)
 
   def decodeTags(tags: Option[String], separator: String): Set[String] =
-    tags.map(_.split(separator).toSet).getOrElse(Set.empty[String])
+    Tag.decodeAll(tags, separator).map(_.value)
 
 }

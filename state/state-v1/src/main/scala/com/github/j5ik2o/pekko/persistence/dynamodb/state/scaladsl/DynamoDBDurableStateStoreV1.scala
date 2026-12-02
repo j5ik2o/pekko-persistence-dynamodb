@@ -29,7 +29,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{
   RowKey
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1.V1ClientAdapter
-import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ Context, PersistenceId }
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ Context, PersistenceId, Tag }
 import com.github.j5ik2o.pekko.persistence.dynamodb.state.DynamoDBDurableStateStoreProvider.Identifier
 import com.github.j5ik2o.pekko.persistence.dynamodb.state._
 import com.github.j5ik2o.pekko.persistence.dynamodb.state.schema.{
@@ -164,7 +164,7 @@ final class DynamoDBDurableStateStoreV1[A](
           serializerId = serialized.serializerId,
           serializerManifest = serialized.serializerManifest,
           ordering = System.currentTimeMillis(),
-          tag = if (tag.isEmpty) None else Some(tag)
+          tag = Tag.fromString(tag).map(_.value)
         )
         store.upsert(row).runWith(Sink.ignore).map(_ => Done)
       }
