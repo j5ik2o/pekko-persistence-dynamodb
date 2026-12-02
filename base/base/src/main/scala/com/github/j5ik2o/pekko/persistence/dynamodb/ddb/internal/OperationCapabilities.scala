@@ -36,6 +36,12 @@ private[dynamodb] object OperationCapabilities {
       } else {
         Right(())
       }
+    case Operation.BatchGet(_, keys, _) =>
+      if (keys.size > Operation.BatchGetLimit) {
+        Left(EncodeError(s"a batch read carries ${keys.size} keys, more than the limit of ${Operation.BatchGetLimit}"))
+      } else {
+        Right(())
+      }
     case Operation.BatchWrite(_, puts, deletes) =>
       val count = puts.size + deletes.size
       if (count > profile.batchWriteLimit) {

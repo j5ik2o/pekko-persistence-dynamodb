@@ -46,6 +46,14 @@ private[v2] object V2RequestNormalizer {
         Option(request.consistentRead()).exists(_.booleanValue())
       )
 
+    case V2RenderedOperation.BatchGet(request) =>
+      val (table, attributes) = request.requestItems().asScala.head
+      RenderedOperation.BatchGet(
+        TableName(table),
+        attributes.keys().asScala.toVector.map(V2AttributeValues.fromItem),
+        Option(attributes.consistentRead()).exists(_.booleanValue())
+      )
+
     case V2RenderedOperation.Delete(request) =>
       RenderedOperation.Delete(
         TableName(request.tableName()),

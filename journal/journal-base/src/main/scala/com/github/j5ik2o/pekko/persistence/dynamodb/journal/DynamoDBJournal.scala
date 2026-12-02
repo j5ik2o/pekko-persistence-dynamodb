@@ -105,6 +105,10 @@ final class DynamoDBJournal(config: Config) extends AsyncWriteJournal with Actor
     .startupWarning(journalPluginConfig, pluginContext.journalRowWriteDriver)
     .foreach(warning => log.warning(warning))
 
+  DeleteStrongRowReads
+    .startupWarning(journalPluginConfig, pluginContext.journalRowWriteDriver)
+    .foreach(warning => log.warning(warning))
+
   import pluginContext._
 
   private val plugInLifecycleHandlerFactory: PlugInLifecycleHandlerFactory = pluginContext

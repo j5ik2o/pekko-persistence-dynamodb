@@ -116,6 +116,10 @@ final class V2ClientAdapter(
       call(client => client.getItem(request), client => client.getItem(request))
         .map(response => V2Responses.item(response.item()))
 
+    case V2RenderedOperation.BatchGet(request) =>
+      call(client => client.batchGetItem(request), client => client.batchGetItem(request))
+        .map(response => V2Responses.batchGet(request, response))
+
     case V2RenderedOperation.Delete(request) =>
       call(client => client.deleteItem(request), client => client.deleteItem(request))
         .map(_ => OperationResult.Written(1))

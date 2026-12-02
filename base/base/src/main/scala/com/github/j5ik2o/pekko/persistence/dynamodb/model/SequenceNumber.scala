@@ -18,6 +18,10 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.model
 object SequenceNumber {
   val MaxValue: SequenceNumber = SequenceNumber(Long.MaxValue)
   val MinValue: SequenceNumber = SequenceNumber(0L)
+
+  private[dynamodb] def fromLong(value: Long): Either[String, SequenceNumber] =
+    if (value >= 0L) Right(SequenceNumber(value))
+    else Left(s"Invalid value: $value (expected >= 0)")
 }
 
 final case class SequenceNumber(value: Long) extends Ordered[SequenceNumber] {

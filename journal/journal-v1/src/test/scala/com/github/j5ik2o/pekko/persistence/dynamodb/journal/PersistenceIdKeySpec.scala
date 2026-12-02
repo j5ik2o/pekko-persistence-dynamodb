@@ -840,9 +840,10 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
           case _              => image.remove("message")
         }
         dynamoDBClient.putItem(journalTableName, image)
-        val next     = journalKey(mode, id, 6)
-        val original = readJournalItem(next).get
-        val deletes  = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
+        val next         = journalKey(mode, id, 6)
+        val original     = readJournalItem(next).get
+        val originalHigh = readJournalItem(journalKey(mode, id, 10))
+        val deletes      = new java.util.concurrent.ConcurrentLinkedQueue[PhysicalKey]()
         val result = observe(
           { case d: sdk.DeleteItemRequest => deletes.add(physicalKey(d.getKey)); () },
           page = page => page.setItems(page.getItems.asScala.filterNot(row => physicalKey(row) == key).asJava)
@@ -858,12 +859,15 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
         invalid match {
           case "foreign pid"  => cause.getMessage should include(id + "-foreign")
           case "wrong number" => cause.getMessage should include("sequence number 99")
-          case _              => cause.getMessage should include("cannot be classified")
+          case _ =>
+            cause.getMessage should include("cannot decode journal row")
+            cause.getMessage should include("Missing(message)")
         }
         readJournalItem(key) shouldBe Some(image)
         readJournalItem(next) shouldBe Some(original)
         deletes.asScala.toVector should not contain next
-        high.get.get("message").getB.remaining() shouldBe 0
+        if (invalid == "malformed body") high shouldBe originalHigh
+        else high.get.get("message").getB.remaining() shouldBe 0
       }
     }
 

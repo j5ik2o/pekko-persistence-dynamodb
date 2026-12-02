@@ -26,6 +26,14 @@ object Operation {
 
   final case class Get(table: TableName, key: RowKey, consistentRead: Boolean = false) extends Operation
 
+  private[dynamodb] final val BatchGetLimit: Int = 100
+
+  private[dynamodb] final case class BatchGet(
+      table: TableName,
+      keys: Vector[RowKey],
+      consistentRead: Boolean = true
+  ) extends Operation
+
   final case class Delete(table: TableName, key: RowKey, condition: Option[Condition] = None) extends Operation
 
   final case class Update(

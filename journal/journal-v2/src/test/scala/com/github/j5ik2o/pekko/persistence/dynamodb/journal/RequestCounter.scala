@@ -17,21 +17,13 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal
 
 import software.amazon.awssdk.core.SdkRequest
 import software.amazon.awssdk.core.interceptor.{ Context, ExecutionAttributes, ExecutionInterceptor }
-import software.amazon.awssdk.metrics.{ MetricCollection, MetricPublisher }
 
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import scala.jdk.CollectionConverters._
 
-/** Counts the requests that the AWS SDK v2 clients of a test system send, by operation (`PutItem`, `Query`, ...).
-  *
-  * It is also a no-op `MetricPublisher`, because `execution-interceptor-class-names` checks each class name against
-  * `MetricPublisher` instead of `ExecutionInterceptor` (issue #1021).
-  */
-final class RequestCounter extends ExecutionInterceptor with MetricPublisher {
-  override def publish(metricCollection: MetricCollection): Unit = ()
-  override def close(): Unit                                     = ()
-
+/** Counts the requests that the AWS SDK v2 clients of a test system send, by operation (`PutItem`, `Query`, ...). */
+final class RequestCounter extends ExecutionInterceptor {
   override def beforeExecution(context: Context.BeforeExecution, executionAttributes: ExecutionAttributes): Unit =
     RequestCounter.record(context.request())
 }

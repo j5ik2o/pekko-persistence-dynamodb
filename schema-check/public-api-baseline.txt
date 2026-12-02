@@ -1,4 +1,4 @@
-# Public declarations of the published modules. The check fails on removed or unregistered declarations.
+# Public and protected declarations of the published modules. The check fails on removed or unregistered declarations.
 # Format: module<TAB>path<TAB>owner<TAB>declaration
 # Regenerate with: sbt "schema-check/runMain com.github.j5ik2o.pekko.persistence.dynamodb.schemacheck.ApiBaseline <repo-root> schema-check/public-api-baseline.txt"
 base	base/base/src/main/scala-2.13/org/apache/pekko/stream/scaladsl/SourceUtils.scala		object SourceUtils
@@ -603,6 +603,11 @@ base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamicAccessor.scala		abstract class DynamicAccessor[A: ClassTag, B <: PluginContext](val pluginContext: B)
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamicAccessor.scala	DynamicAccessor	def create(className: String): Try[A]
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamicAccessor.scala	DynamicAccessor	def createThrow(className: String): A
+base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamicAccessor.scala	DynamicAccessor	protected def createInstanceFor_CTX( className: String, dynamicAccess: DynamicAccess, pluginContext: B, pluginConfigClasses: Seq[Class[_]] ): Try[A]
+base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamicAccessor.scala	DynamicAccessor	protected def createInstanceFor_DA( className: String, dynamicAccess: DynamicAccess ): Try[A]
+base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamicAccessor.scala	DynamicAccessor	protected def createInstanceFor_DA_PC[B <: PluginConfig]( className: String, dynamicAccess: DynamicAccess, pluginConfig: B, pluginConfigClasses: Seq[Class[_]] ): Try[A]
+base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamicAccessor.scala	DynamicAccessor	protected def createInstanceFor_None( className: String, dynamicAccess: DynamicAccess ): Try[A]
+base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamicAccessor.scala	DynamicAccessor	protected def createInstanceFor_PC[B <: PluginConfig]( className: String, dynamicAccess: DynamicAccess, pluginConfig: B, pluginConfigClasses: Seq[Class[_]] ): Try[A]
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/EitherSeq.scala		object EitherSeq
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/EitherSeq.scala	EitherSeq	def sequence[A](seq: Seq[Either[Throwable, A]]): Either[Throwable, Seq[A]]
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/ExecutorServiceUtils.scala		object ExecutorServiceUtils
@@ -612,6 +617,7 @@ base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/JavaFutureConverter.scala	JavaFutureConverter	implicit def to[A](jf: JavaFuture[A]): to[A]
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/JavaFutureConverter.scala	JavaFutureConverter.to	def toScala(implicit ec: ExecutionContext): ScalaFuture[A]
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/LoggingSupport.scala		trait LoggingSupport
+base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/LoggingSupport.scala	LoggingSupport	protected val logger: Logger
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/PlugInLifecycleHandler.scala		object PlugInLifecycleHandler
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/PlugInLifecycleHandler.scala		object PlugInLifecycleHandlerFactory
 base	base/base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/PlugInLifecycleHandler.scala		trait PlugInLifecycleHandler
@@ -845,11 +851,16 @@ journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persist
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournal.scala	DynamoDBJournal	override def postStop(): Unit
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournal.scala	DynamoDBJournal	override def preStart(): Unit
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournal.scala	DynamoDBJournal	override def receivePluginInternal: Receive
+journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournal.scala	DynamoDBJournal	protected val journalDao: JournalDaoWithUpdates
+journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournal.scala	DynamoDBJournal	protected val journalPluginConfig: JournalPluginConfig
+journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournal.scala	DynamoDBJournal	protected val serialization: Serialization
+journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournal.scala	DynamoDBJournal	protected val writeInProgress: mutable.Map[String, Future[_]]
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/DynamoDBJournal.scala	DynamoDBJournal	val factoryKey
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/JournalDynamicAccessor.scala		final class JournalDynamicAccessor[A: ClassTag](pluginContext: JournalPluginContext) extends DynamicAccessor[A, JournalPluginContext](pluginContext)
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/JournalDynamicAccessor.scala		object JournalDynamicAccessor
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/JournalDynamicAccessor.scala	JournalDynamicAccessor	def apply[A: ClassTag](pluginContext: JournalPluginContext): JournalDynamicAccessor[A]
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/JournalDynamicAccessor.scala	JournalDynamicAccessor	override def create(className: String): Try[A]
+journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/JournalDynamicAccessor.scala	JournalDynamicAccessor	protected def createInstanceFor_PC_JRD[B <: PluginConfig]( className: String, dynamicAccess: DynamicAccess, journalRowDriver: JournalRowWriteDriver, pluginConfig: B, pluginConfigClasses: Seq[Class[_]] ): Try[A]
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/JournalPluginContext.scala		final case class JournalPluginContext(system: ActorSystem, pluginConfig: JournalPluginConfig) extends PluginContext
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/JournalPluginContext.scala	JournalPluginContext	override def newDynamicAccessor[A: ClassTag](): JournalDynamicAccessor[A]
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/JournalPluginContext.scala	JournalPluginContext	override type This
@@ -1006,11 +1017,15 @@ journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persist
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/DaoSupport.scala	DaoSupport	def getMessagesAsPersistentReprWithBatch( persistenceId: String, fromSequenceNr: Long, toSequenceNr: Long, batchSize: Int, refreshInterval: Option[(FiniteDuration, actor.Scheduler)] ): Source[Try[PersistentRepr], NotUsed]
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/DaoSupport.scala	DaoSupport	implicit def ec: ExecutionContext
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/DaoSupport.scala	DaoSupport	implicit def mat: Materializer
+journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/DaoSupport.scala	DaoSupport	protected def journalRowDriver: JournalRowReadDriver
+journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/DaoSupport.scala	DaoSupport	protected def metricsReporter: Option[MetricsReporter]
+journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/DaoSupport.scala	DaoSupport	protected def serializer: FlowPersistentReprSerializer[JournalRow]
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/JournalRowDriver.scala		trait JournalRowDriver
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/JournalRowDriver.scala		trait JournalRowReadDriver extends JournalRowDriver
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/JournalRowDriver.scala		trait JournalRowWriteDriver extends JournalRowReadDriver
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/JournalRowDriver.scala	JournalRowDriver	def dispose(): Unit
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/JournalRowDriver.scala	JournalRowDriver	def system: ActorSystem
+journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/JournalRowDriver.scala	JournalRowDriver	protected val logLevels: Attributes
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/JournalRowDriver.scala	JournalRowReadDriver	def getJournalRows( persistenceId: PersistenceId, fromSequenceNr: SequenceNumber, toSequenceNr: SequenceNumber, max: Long, deleted: Option[Boolean] = Some(false) ): Source[JournalRow, NotUsed]
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/JournalRowDriver.scala	JournalRowReadDriver	def getJournalRows( persistenceId: PersistenceId, toSequenceNr: SequenceNumber, deleted: Boolean ): Source[Seq[JournalRow], NotUsed]
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/JournalRowDriver.scala	JournalRowReadDriver	def highestSequenceNr( persistenceId: PersistenceId, fromSequenceNr: Option[SequenceNumber] = None, deleted: Option[Boolean] = None ): Source[Option[Long], NotUsed]
@@ -1043,6 +1058,7 @@ journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persist
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/WriteJournalDaoImpl.scala	WriteJournalDaoImpl	override def highestSequenceNr( persistenceId: PersistenceId, fromSequenceNr: SequenceNumber ): Source[Option[Long], NotUsed]
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/WriteJournalDaoImpl.scala	WriteJournalDaoImpl	override def putMessages(messages: Seq[JournalRow]): Source[Long, NotUsed]
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/WriteJournalDaoImpl.scala	WriteJournalDaoImpl	override def updateMessage(journalRow: JournalRow): Source[Unit, NotUsed]
+journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/dao/WriteJournalDaoImpl.scala	WriteJournalDaoImpl	override protected def metricsReporter: Option[MetricsReporter]
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/head/DynamoDBItemSizeCalculator.scala		object DynamoDBItemSizeCalculator
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/head/DynamoDBItemSizeCalculator.scala	DynamoDBItemSizeCalculator	def binarySize(value: Array[Byte]): Int
 journal-base	journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/head/DynamoDBItemSizeCalculator.scala	DynamoDBItemSizeCalculator	def journalHeadItemSize(head: JournalHeadRow, columnsDefConfig: JournalHeadColumnsDefConfig): Int
@@ -1272,6 +1288,7 @@ snapshot-base	snapshot/snapshot-base/src/main/scala/com/github/j5ik2o/pekko/pers
 snapshot-base	snapshot/snapshot-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/snapshot/DynamoDBSnapshotStore.scala	DynamoDBSnapshotStore	override def postStop(): Unit
 snapshot-base	snapshot/snapshot-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/snapshot/DynamoDBSnapshotStore.scala	DynamoDBSnapshotStore	override def preStart(): Unit
 snapshot-base	snapshot/snapshot-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/snapshot/DynamoDBSnapshotStore.scala	DynamoDBSnapshotStore	override def saveAsync(metadata: SnapshotMetadata, snapshot: Any): Future[Unit]
+snapshot-base	snapshot/snapshot-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/snapshot/DynamoDBSnapshotStore.scala	DynamoDBSnapshotStore	protected val pluginConfig: SnapshotPluginConfig
 snapshot-base	snapshot/snapshot-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/snapshot/PartitionKeyResolver.scala		final case class PartitionKey(private val value: String)
 snapshot-base	snapshot/snapshot-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/snapshot/PartitionKeyResolver.scala		object PartitionKeyResolver
 snapshot-base	snapshot/snapshot-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/snapshot/PartitionKeyResolver.scala		object PartitionKeyResolverProvider
@@ -1466,8 +1483,11 @@ state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/d
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/PartitionKeyResolver.scala	PartitionKey	def asString: String
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/PartitionKeyResolver.scala	PartitionKeyResolver	def resolve(persistenceId: PersistenceId): PartitionKey
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/PartitionKeyResolver.scala	PartitionKeyResolver	final class PersistenceIdBased(pluginContext: StatePluginContext) extends PartitionKeyResolver with ToPersistenceIdOps
+state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/PartitionKeyResolver.scala	PartitionKeyResolver	final class PlainTextPersistenceIdBased(pluginContext: StatePluginContext) extends PartitionKeyResolver with ToPersistenceIdOps
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/PartitionKeyResolver.scala	PartitionKeyResolver.PersistenceIdBased	override def resolve(persistenceId: PersistenceId): PartitionKey
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/PartitionKeyResolver.scala	PartitionKeyResolver.PersistenceIdBased	override def separator: String
+state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/PartitionKeyResolver.scala	PartitionKeyResolver.PlainTextPersistenceIdBased	override def resolve(persistenceId: PersistenceId): PartitionKey
+state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/PartitionKeyResolver.scala	PartitionKeyResolver.PlainTextPersistenceIdBased	override def separator: String
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/PartitionKeyResolver.scala	PartitionKeyResolverProvider	def create(pluginContext: StatePluginContext): PartitionKeyResolverProvider
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/PartitionKeyResolver.scala	PartitionKeyResolverProvider	def create: PartitionKeyResolver
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/PartitionKeyResolver.scala	PartitionKeyResolverProvider	final class Default(pluginContext: StatePluginContext) extends PartitionKeyResolverProvider
@@ -1516,8 +1536,11 @@ state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/d
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/TableNameResolver.scala	TableName	def asString: String
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/TableNameResolver.scala	TableNameResolver	def resolve(persistenceId: PersistenceId): TableName
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/TableNameResolver.scala	TableNameResolver	final class Config(pluginContext: StatePluginContext) extends TableNameResolver
+state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/TableNameResolver.scala	TableNameResolver	final class PlainTextPrefix(pluginContext: StatePluginContext) extends TableNameResolver with ToPersistenceIdOps
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/TableNameResolver.scala	TableNameResolver	final class Prefix(pluginContext: StatePluginContext) extends TableNameResolver with ToPersistenceIdOps
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/TableNameResolver.scala	TableNameResolver.Config	override def resolve(persistenceId: PersistenceId): TableName
+state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/TableNameResolver.scala	TableNameResolver.PlainTextPrefix	override def resolve(persistenceId: PersistenceId): TableName
+state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/TableNameResolver.scala	TableNameResolver.PlainTextPrefix	override def separator: String
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/TableNameResolver.scala	TableNameResolver.Prefix	override def resolve(persistenceId: PersistenceId): TableName
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/TableNameResolver.scala	TableNameResolver.Prefix	override def separator: String
 state-base	state/state-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/state/TableNameResolver.scala	TableNameResolverProvider	def create(pluginContext: StatePluginContext): TableNameResolverProvider
@@ -1630,6 +1653,13 @@ test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/Dyna
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	lazy val controller: DynamoDBLocalController
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	lazy val dynamoDBEndpoint: String
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	lazy val dynamoDBPort: Int
+test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	override protected lazy val dockerControllers: Vector[DockerController]
+test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	override protected lazy val waitPredicatesSettings: Map[DockerController, WaitPredicateSetting]
+test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	protected def createJournalTable(): Unit
+test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	protected def waitDynamoDBLocal(tableNames: Seq[String]): Unit
+test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	protected lazy val dynamoDBClient: AmazonDynamoDB
+test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	protected val MaxCount
+test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	protected val waitIntervalForDynamoDBLocal: FiniteDuration
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	val GetJournalRowsIndexName
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	val dynamoDBAccessKeyId: String
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	val dynamoDBRegion: Regions
@@ -1645,6 +1675,10 @@ test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/Dyna
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	val waitPredicate: WaitPredicate
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DockerControllerHelperUtil	val waitPredicateSetting: WaitPredicateSetting
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DynamoDBContainerHelper	abstract override def run(testName: Option[String], args: Args): Status
+test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DynamoDBContainerHelper	override protected def createDockerContainer(controller: DockerController, testName: Option[String]): Unit
+test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DynamoDBContainerHelper	override protected def removeDockerContainer(controller: DockerController, testName: Option[String]): Unit
+test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DynamoDBContainerHelper	override protected def startDockerContainer(controller: DockerController, testName: Option[String]): Unit
+test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBContainerHelper.scala	DynamoDBContainerHelper	override protected def stopDockerContainer(controller: DockerController, testName: Option[String]): Unit
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBLocalFixture.scala		object DynamoDBLocalFixture
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBLocalFixture.scala	DynamoDBLocalFixture	def table(tableName: String): Config
 test	test/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/utils/DynamoDBLocalFixture.scala	DynamoDBLocalFixture	val FixtureResource: String

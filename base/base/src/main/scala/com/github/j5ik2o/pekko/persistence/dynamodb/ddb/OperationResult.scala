@@ -27,6 +27,8 @@ sealed trait OperationResult
 object OperationResult {
   final case class Item(value: Option[AttributeMap]) extends OperationResult
   final case class Items(values: Vector[AttributeMap], lastEvaluatedKey: Option[AttributeMap]) extends OperationResult
+  private[dynamodb] final case class BatchItems(values: Vector[AttributeMap], unprocessedKeys: Vector[RowKey])
+      extends OperationResult
   final case class Written(count: Int) extends OperationResult
   final case class ConditionRejected(reasons: Vector[ConditionFailure]) extends OperationResult
   final case class TransactionCommitted(count: Int) extends OperationResult

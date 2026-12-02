@@ -19,7 +19,7 @@ object ApiDeclaration {
   }
 }
 
-/** Extracts the public declaration surface of the published modules from their Scala sources.
+/** Extracts the public and protected declaration surface of the published modules from their Scala sources.
   *
   * The gate protects the declarations that existed before a change. A declaration that disappears from a module is a
   * potential compatibility break for callers. New declarations must also be registered so subsequent removals cannot
@@ -56,8 +56,10 @@ object PublicApiSurface {
 
   private val PackageClause: Regex = """(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;?\s*$""".r
 
-  private val StartPattern: Regex =
-    """(?:package\s+)?((?:(?:@[A-Za-z_][A-Za-z0-9_.]*(?:\([^)]*\))?|sealed|final|abstract|implicit|override|lazy|case|transient|private(?:\[[^\]]*\])?|protected(?:\[[^\]]*\])?)\s+)*)(class|trait|object|def|val|var|type)\b""".r
+  private val DeclarationKeywords = Set("class", "trait", "object", "def", "val", "var", "type")
+
+  private val ModifierKeywords =
+    Set("sealed", "final", "abstract", "implicit", "override", "lazy", "case", "transient")
 
   private final case class Start(keyword: String, name: String, isPrivate: Boolean, isType: Boolean)
 
@@ -88,7 +90,7 @@ object PublicApiSurface {
 
   def render(declarations: Vector[ApiDeclaration]): String = {
     val header =
-      "# Public declarations of the published modules. The check fails on removed or unregistered declarations.\n" +
+      "# Public and protected declarations of the published modules. The check fails on removed or unregistered declarations.\n" +
       "# Format: module<TAB>path<TAB>owner<TAB>declaration\n" +
       "# Regenerate with: sbt \"schema-check/runMain com.github.j5ik2o.pekko.persistence.dynamodb.schemacheck.ApiBaseline <repo-root> schema-check/public-api-baseline.txt\"\n"
     header + declarations.map(_.render).mkString("\n") + "\n"
@@ -177,21 +179,116 @@ object PublicApiSurface {
   }
 
   private def startAt(text: String, index: Int): Option[Start] = {
-    val end   = lineEnd(text, index)
-    val line  = text.substring(index, end)
-    val found = StartPattern.findPrefixMatchOf(line)
-    found.map { matched =>
-      val modifiers = matched.group(1)
-      val keyword   = matched.group(2)
-      val rest      = line.substring(matched.end)
+    val line = text.substring(index, lineEnd(text, index))
+    prefixOf(line).map { case (keywordStart, keyword) =>
+      val modifiers = line.substring(0, keywordStart)
+      val rest      = line.substring(keywordStart + keyword.length)
       val name      = identifier(rest).getOrElse(keyword)
       Start(
         keyword = keyword,
         name = name,
-        isPrivate = modifiers.contains("private") || modifiers.contains("protected"),
+        isPrivate = isHiddenModifier(modifiers),
         isType = keyword == "class" || keyword == "trait" || keyword == "object"
       )
     }
+  }
+
+  /** Reads the annotation and modifier prefix of a declaration line and returns the declaration keyword with its
+    * offset. Annotations are skipped by their balanced parentheses, so an argument that nests brackets or holds a
+    * parenthesis in a literal cannot end the annotation early.
+    */
+  private def prefixOf(line: String): Option[(Int, String)] = {
+    var index      = 0
+    var sawPackage = false
+    while (index < line.length) {
+      val c = line.charAt(index)
+      if (c == ' ' || c == '\t') {
+        index += 1
+      } else if (c == '@') {
+        index = annotationEnd(line, index)
+      } else {
+        val start = index
+        while (index < line.length && isWordCharacter(line.charAt(index))) index += 1
+        if (index == start) return None
+        val word = line.substring(start, index)
+        if (word == "private" || word == "protected") {
+          if (index < line.length && line.charAt(index) == '[') {
+            val close = line.indexOf(']', index + 1)
+            if (close < 0) return None
+            index = close + 1
+          }
+        } else if (DeclarationKeywords.contains(word)) {
+          return Some((start, word))
+        } else if (word == "package" && start == 0 && !sawPackage) {
+          sawPackage = true
+        } else if (!ModifierKeywords.contains(word)) {
+          return None
+        }
+      }
+    }
+    None
+  }
+
+  private def annotationEnd(line: String, start: Int): Int = {
+    var index = start + 1
+    while (index < line.length && (isWordCharacter(line.charAt(index)) || line.charAt(index) == '.')) index += 1
+    var end = index
+    while (end < line.length && line.charAt(end) == '(') end = skipParenthesized(line, end)
+    end
+  }
+
+  private def isWordCharacter(c: Char): Boolean =
+    Character.isLetterOrDigit(c) || c == '_' || c == '$'
+
+  private def isHiddenModifier(modifiers: String): Boolean = {
+    var index = 0
+    while (index < modifiers.length) {
+      val c = modifiers.charAt(index)
+      if (c.isWhitespace) {
+        index += 1
+      } else if (c == '@') {
+        index += 1
+        while (index < modifiers.length && !modifiers.charAt(index).isWhitespace && modifiers.charAt(index) != '(') {
+          index += 1
+        }
+        while (index < modifiers.length && modifiers.charAt(index) == '(') {
+          index = skipParenthesized(modifiers, index)
+        }
+      } else {
+        val start = index
+        while (index < modifiers.length && !modifiers.charAt(index).isWhitespace) {
+          if (modifiers.charAt(index) == '[') {
+            val close = modifiers.indexOf(']', index + 1)
+            index = if (close < 0) modifiers.length else close + 1
+          } else {
+            index += 1
+          }
+        }
+        val token = modifiers.substring(start, index)
+        if (token == "private" || token.startsWith("private[") || token.startsWith("protected[")) {
+          return true
+        }
+      }
+    }
+    false
+  }
+
+  private def skipParenthesized(text: String, start: Int): Int = {
+    var index = start + 1
+    var depth = 1
+    while (index < text.length && depth > 0) {
+      val c = text.charAt(index)
+      if (c == '"') {
+        index = skipString(text, index)
+      } else if (c == '\'' && isCharLiteral(text, index)) {
+        index = skipCharLiteral(text, index)
+      } else {
+        if (c == '(') depth += 1
+        else if (c == ')') depth -= 1
+        index += 1
+      }
+    }
+    index
   }
 
   private def identifier(rest: String): Option[String] = {

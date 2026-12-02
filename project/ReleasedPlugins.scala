@@ -1,6 +1,9 @@
+import releasedplugins.ReleasedPluginsRetry
 import sbt._
 import sbt.Keys._
 import sbt.librarymanagement.{ ModuleDescriptorConfiguration, UnresolvedWarningConfiguration, UpdateConfiguration }
+
+import scala.collection.mutable.ArrayBuffer
 
 /** The published journal-v2 and snapshot-v2 of earlier releases, which `ReleasedRowsMigrationSpec` runs in a separate
   * JVM to write the rows that the key migration moves (issue #1027).
@@ -16,16 +19,53 @@ object ReleasedPlugins {
 
   def property(version: String): String = s"pekko-persistence-dynamodb.released-classpath.$version"
 
+  def errorProperty(version: String): String = s"pekko-persistence-dynamodb.released-classpath-error.$version"
+
+  val releasedPluginResolutions: TaskKey[Seq[(String, Either[String, Seq[File]])]] =
+    taskKey[Seq[(String, Either[String, Seq[File]])]](
+      "The resolution result (runtime classpath or failure reason) for each release in versions."
+    )
+
   val releasedPluginClasspaths: TaskKey[Seq[(String, Seq[File])]] =
     taskKey[Seq[(String, Seq[File])]]("The runtime classpath of the published plugins of each release in versions.")
 
+  private final class CapturingLogger(delegate: sbt.util.Logger) extends sbt.util.Logger {
+    private val buffer = ArrayBuffer.empty[(sbt.util.Level.Value, String)]
+
+    override def trace(t: => Throwable): Unit = delegate.trace(t)
+
+    override def success(message: => String): Unit = delegate.success(message)
+
+    override def log(level: sbt.util.Level.Value, message: => String): Unit = {
+      val msg = message
+      if (level == sbt.util.Level.Warn || level == sbt.util.Level.Error) {
+        buffer.synchronized {
+          buffer += (level -> msg)
+        }
+      } else {
+        delegate.log(level, msg)
+      }
+    }
+
+    def capturedWarningsAndErrors: Seq[String] =
+      buffer.synchronized {
+        buffer.map(_._2).toVector
+      }
+
+    def replayToDelegate(): Unit = {
+      val entries = buffer.synchronized(buffer.toVector)
+      entries.foreach { case (level, msg) => delegate.log(level, msg) }
+    }
+  }
+
   lazy val settings: Seq[Def.Setting[_]] = Seq(
-    releasedPluginClasspaths := {
-      val lm    = dependencyResolution.value
-      val log   = streams.value.log
-      val org   = organization.value
-      val smi   = scalaModuleInfo.value
-      val types = classpathTypes.value
+    releasedPluginResolutions := {
+      val lm     = dependencyResolution.value
+      val log    = streams.value.log
+      val org    = organization.value
+      val smi    = scalaModuleInfo.value
+      val types  = classpathTypes.value
+      val policy = ReleasedPluginsRetry.DefaultPolicy
       versions.map { version =>
         val descriptor = lm.moduleDescriptor(
           ModuleDescriptorConfiguration(ModuleID(org, s"released-plugins-$version", "0"), ModuleInfo("released"))
@@ -37,22 +77,66 @@ object ReleasedPlugins {
               )
             )
         )
-        // A release that does not resolve (offline, without it in the cache) leaves its property unset, so that the
-        // other suites of the module still run; ReleasedRowsMigrationSpec then fails and names the property.
-        lm.update(descriptor, UpdateConfiguration(), UnresolvedWarningConfiguration(), log) match {
-          case Right(report) =>
-            Some(
-              version -> report
-                .select(configurationFilter("compile"), moduleFilter(), artifactFilter(`type` = types)).distinct
+        // Retry transient download errors (HTTP 429, 5xx, timeouts) with exponential backoff and jitter (issue #1057).
+        // A release that still does not resolve leaves its classpath property unset and propagates the failure reason
+        // through errorProperty so other suites still run and ReleasedRowsMigrationSpec reports the underlying cause.
+        var lastLogger: Option[CapturingLogger] = None
+        val result = ReleasedPluginsRetry.retry(
+          policy = policy,
+          onRetry = (attempt, _, delayMillis) =>
+            log.warn(
+              s"retrying published plugins resolution for $version (attempt $attempt/${policy.maxAttempts}) " +
+              s"in ${delayMillis}ms after transient failure"
             )
-          case Left(warning) =>
-            log.warn(s"the published plugins of $version did not resolve: ${warning.resolveException.getMessage}")
-            None
+        ) { _ =>
+          val attemptLogger = new CapturingLogger(log)
+          lastLogger = Some(attemptLogger)
+          lm.update(descriptor, UpdateConfiguration(), UnresolvedWarningConfiguration(), attemptLogger) match {
+            case Right(report) =>
+              Right(
+                report
+                  .select(configurationFilter("compile"), moduleFilter(), artifactFilter(`type` = types)).distinct
+              )
+            case Left(warning) =>
+              val resolveMessages =
+                warning.resolveException.messages ++
+                ReleasedPluginsRetry.throwableMessages(warning.resolveException)
+              val fallback =
+                Option(warning.resolveException.getMessage)
+                  .filter(_.trim.nonEmpty)
+                  .getOrElse(warning.resolveException.getClass.getName)
+              val failure = ReleasedPluginsRetry.classifyResolutionFailure(
+                resolveMessages = resolveMessages,
+                capturedLogMessages = attemptLogger.capturedWarningsAndErrors,
+                fallback = fallback,
+                throwable = Some(warning.resolveException)
+              )
+              Left(failure)
+          }
         }
-      }.flatten
+        result.value match {
+          case Right(jars) =>
+            if (result.attempts > 1) {
+              log.info(s"the published plugins of $version resolved on attempt ${result.attempts}")
+            }
+            version -> Right(jars)
+          case Left(failure) =>
+            lastLogger.foreach(_.replayToDelegate())
+            log.warn(
+              s"the published plugins of $version did not resolve after ${result.attempts} attempt(s): ${failure.reason}"
+            )
+            version -> Left(failure.reason)
+        }
+      }
     },
-    Test / javaOptions ++= releasedPluginClasspaths.value.map { case (version, jars) =>
-      s"-D${property(version)}=${jars.map(_.getAbsolutePath).mkString(java.io.File.pathSeparator)}"
+    releasedPluginClasspaths := releasedPluginResolutions.value.collect { case (version, Right(jars)) =>
+      version -> jars
+    },
+    Test / javaOptions ++= releasedPluginResolutions.value.map {
+      case (version, Right(jars)) =>
+        s"-D${property(version)}=${jars.map(_.getAbsolutePath).mkString(java.io.File.pathSeparator)}"
+      case (version, Left(reason)) =>
+        s"-D${errorProperty(version)}=${ReleasedPluginsRetry.sanitizeSystemPropertyValue(reason)}"
     }
   )
 }

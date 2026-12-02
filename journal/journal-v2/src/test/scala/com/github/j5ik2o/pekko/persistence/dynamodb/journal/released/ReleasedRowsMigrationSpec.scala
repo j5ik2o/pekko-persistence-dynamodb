@@ -38,6 +38,27 @@ object ReleasedRowsMigrationSpec extends DockerAssignedPort {
 
   /** A plugin that `ReleasedRowsDriver` runs with: the JVM classpath, and whether to select the PlainText resolvers. */
   final case class Plugin(label: String, classpath: String, plainText: Boolean)
+
+  private[released] def classpathProperty(version: String): String =
+    s"pekko-persistence-dynamodb.released-classpath.$version"
+
+  private[released] def classpathErrorProperty(version: String): String =
+    s"pekko-persistence-dynamodb.released-classpath-error.$version"
+
+  private[released] def resolveReleasedClasspath(
+      version: String,
+      props: scala.collection.Map[String, String]
+  ): Either[String, String] = {
+    val property = classpathProperty(version)
+    props.get(property).filter(_.nonEmpty).toRight {
+      props.get(classpathErrorProperty(version)).map(_.trim).filter(_.nonEmpty) match {
+        case Some(reason) =>
+          s"failed to resolve published plugins for $version ($property is not set; cause: $reason)"
+        case None =>
+          s"$property is not set: run the spec through sbt, which resolves the published plugins (see its warnings)"
+      }
+    }
+  }
 }
 
 /** The key migration tools on the rows that the published JARs of 1.0.59, 1.3.0, and 1.4.0 wrote (issue #1027).
@@ -62,11 +83,7 @@ final class ReleasedRowsMigrationSpec extends AnyWordSpec with Matchers with Dyn
   // --- the plugins -------------------------------------------------------------------------------------------------
 
   private def released(version: String, plainText: Boolean = false): Plugin = {
-    val property = s"pekko-persistence-dynamodb.released-classpath.$version"
-    val jars = sys.props.getOrElse(
-      property,
-      fail(s"$property is not set: run the spec through sbt, which resolves the published plugins (see its warnings)")
-    )
+    val jars   = ReleasedRowsMigrationSpec.resolveReleasedClasspath(version, sys.props).fold(fail(_), identity)
     val driver = Paths.get(ReleasedRowsDriver.getClass.getProtectionDomain.getCodeSource.getLocation.toURI).toString
     // The published JARs come first, so that no class of this code base replaces one of them.
     val resolvers = if (plainText) " with the PlainText resolvers" else ""

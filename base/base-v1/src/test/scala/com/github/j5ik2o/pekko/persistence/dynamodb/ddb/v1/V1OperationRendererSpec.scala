@@ -30,6 +30,7 @@ final class V1OperationRendererSpec extends AnyFreeSpec with Matchers {
         V1OperationRenderer.render(operation) match {
           case Right(_: V1RenderedOperation.Put)           => "put"
           case Right(_: V1RenderedOperation.Get)           => "get"
+          case Right(_: V1RenderedOperation.BatchGet)      => "batch-get"
           case Right(_: V1RenderedOperation.Delete)        => "delete"
           case Right(_: V1RenderedOperation.Update)        => "update"
           case Right(_: V1RenderedOperation.Query)         => "query"
@@ -40,7 +41,7 @@ final class V1OperationRendererSpec extends AnyFreeSpec with Matchers {
       }
     }
 
-    kinds.toSet shouldBe Set("put", "get", "delete", "update", "query", "batch-write", "transact-write")
+    kinds.toSet shouldBe Set("put", "get", "batch-get", "delete", "update", "query", "batch-write", "transact-write")
   }
 
   "a query carries the index, limit, and paging key" in {

@@ -108,6 +108,14 @@ final class StateRowCodecSpec extends AnyFreeSpec with Matchers {
       values.get(schema.tags) shouldBe None
     }
 
+    "treats an empty tag attribute as None on decode" in {
+      val values = codec
+        .encode(row)
+        .updated(schema.tags, DdbValue.Str(""))
+
+      codec.decode(values).map(_.tag) shouldBe Right(None)
+    }
+
     "reports a missing column" in {
       codec.decode(AttributeMap.empty) shouldBe Left(DecodeError.Missing(schema.persistenceId))
     }
@@ -118,6 +126,40 @@ final class StateRowCodecSpec extends AnyFreeSpec with Matchers {
         .updated(schema.revision, DdbValue.Str("three"))
 
       codec.decode(values) shouldBe Left(DecodeError.WrongType(schema.revision, AttributeKind.N))
+    }
+
+    "reports invalid domain values and non-exact numbers" in {
+      val encoded      = codec.encode(row)
+      val longOverflow = BigDecimal(Long.MaxValue) + 1
+      val intOverflow  = BigDecimal(Int.MaxValue.toLong + 1L)
+
+      codec.decode(encoded.updated(schema.persistenceId, DdbValue.Str(""))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.persistenceId =>
+      }
+      codec.decode(encoded.updated(schema.persistenceId, DdbValue.Str("a" * 2049))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.persistenceId =>
+      }
+      codec.decode(encoded.updated(schema.revision, DdbValue.Num(BigDecimal(-1)))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.revision =>
+      }
+      codec.decode(encoded.updated(schema.revision, DdbValue.Num(BigDecimal("1.5")))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.revision =>
+      }
+      codec.decode(encoded.updated(schema.revision, DdbValue.Num(longOverflow))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.revision =>
+      }
+      codec.decode(encoded.updated(schema.serializerId, DdbValue.Num(BigDecimal("1.5")))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.serializerId =>
+      }
+      codec.decode(encoded.updated(schema.serializerId, DdbValue.Num(intOverflow))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.serializerId =>
+      }
+      codec.decode(encoded.updated(schema.ordering, DdbValue.Num(BigDecimal("1.5")))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.ordering =>
+      }
+      codec.decode(encoded.updated(schema.ordering, DdbValue.Num(longOverflow))) should matchPattern {
+        case Left(DecodeError.InvalidValue(name, _)) if name == schema.ordering =>
+      }
     }
   }
 }

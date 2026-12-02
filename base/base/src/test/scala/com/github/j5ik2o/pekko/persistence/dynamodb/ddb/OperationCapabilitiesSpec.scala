@@ -39,6 +39,18 @@ final class OperationCapabilitiesSpec extends AnyFreeSpec with Matchers {
     OperationCapabilities.validate(CapabilityProfile.V2, Operation.TransactWrite(items)).isLeft shouldBe true
   }
 
+  "a batch read accepts 100 keys and rejects 101" in {
+    val atLimit = Vector.fill(Operation.BatchGetLimit)(OperationConformanceCases.rowKey)
+    val over    = atLimit :+ OperationConformanceCases.rowKey
+
+    OperationCapabilities
+      .validate(CapabilityProfile.V2, Operation.BatchGet(OperationConformanceCases.table, atLimit))
+      .isRight shouldBe true
+    OperationCapabilities
+      .validate(CapabilityProfile.V2, Operation.BatchGet(OperationConformanceCases.table, over))
+      .isLeft shouldBe true
+  }
+
   "a batch write over the limit is rejected" in {
     val deletes = Vector.fill(CapabilityProfile.V1.batchWriteLimit + 1)(OperationConformanceCases.rowKey)
 

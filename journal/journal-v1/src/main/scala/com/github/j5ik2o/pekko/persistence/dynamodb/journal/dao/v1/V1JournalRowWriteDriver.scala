@@ -25,6 +25,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1.V1ClientAdapter
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal._
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.RowKey
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
+  DeleteStrongRowReads,
   HardDeleteTombstone,
   JournalRowWriteDriver,
   KeyedJournalRow,
@@ -86,6 +87,8 @@ final class V1JournalRowWriteDriver(
     pluginContext,
     new V1ClientAdapter(clientVariant, asyncClient, syncClient, pluginExecutor).forHardDelete
   )
+
+  DeleteStrongRowReads.register(this, store.asDeleteStrongRowReads)
 
   private[dynamodb] def arrangeOneAttemptLowerDelete(): Unit =
     store.lowerDeleteAdapter = Some(oneAttemptLowerDelete)
