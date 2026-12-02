@@ -211,6 +211,80 @@ final class ApiSurfaceScannerSpec extends AnyFreeSpec with Matchers {
     declarations.exists(_.path.contains("/ddb/")) shouldBe true
   }
 
+  "unqualified protected members are recorded while qualified protected and private members stay hidden" in {
+    val beforeSource = """class Helper {
+      |  def openMethod: Int = 1
+      |  protected val configValue: Int = 1
+      |  protected lazy val lazyValue: String = "v"
+      |  protected var mutableValue: Int = 0
+      |  protected def hook(x: Int): Int = x
+      |  override protected def overriddenHook: Unit = ()
+      |  protected type Element = String
+      |  protected class Extension {
+      |    def visibleInExtension: Int = 1
+      |    protected def protectedInExtension: Int = 2
+      |    private def privateInExtension: Int = 3
+      |  }
+      |  protected[this] val instanceOnly: Int = 1
+      |  protected[example] def packageProtected: Int = 1
+      |  protected[example] class PackageProtectedOwner {
+      |    def hiddenMember: Int = 1
+      |  }
+      |  private val secretVal: Int = 1
+      |  private[this] def secretThis: Int = 1
+      |  private[example] def secretPkg: Int = 1
+      |  private[example] class PackagePrivateOwner {
+      |    def hiddenPrivateMember: Int = 1
+      |  }
+      |}
+      |""".stripMargin
+
+    val before = scan(beforeSource)
+    before.map(d => (d.owner, d.header)) should contain theSameElementsAs Vector(
+      ""                 -> "class Helper",
+      "Helper"           -> "def openMethod: Int",
+      "Helper"           -> "protected val configValue: Int",
+      "Helper"           -> "protected lazy val lazyValue: String",
+      "Helper"           -> "protected var mutableValue: Int",
+      "Helper"           -> "protected def hook(x: Int): Int",
+      "Helper"           -> "override protected def overriddenHook: Unit",
+      "Helper"           -> "protected type Element",
+      "Helper"           -> "protected class Extension",
+      "Helper.Extension" -> "def visibleInExtension: Int",
+      "Helper.Extension" -> "protected def protectedInExtension: Int"
+    )
+
+    val narrowed = scan(beforeSource.replace("def openMethod: Int = 1", "protected def openMethod: Int = 1"))
+    PublicApiSurface.missing(before, narrowed).map(_.header) shouldBe Vector("def openMethod: Int")
+    PublicApiSurface.added(before, narrowed).map(_.header) shouldBe Vector("protected def openMethod: Int")
+
+    val removed = scan(beforeSource.replace("  protected def hook(x: Int): Int = x\n", ""))
+    PublicApiSurface.missing(before, removed).map(_.header) shouldBe Vector("protected def hook(x: Int): Int")
+  }
+
+  "annotations mentioning protected or private in arguments do not hide public declarations" in {
+    val declarations = scan("""class Annotated {
+      |  @deprecated("use protected[example] instead", "2.0") def withQualifiedText: Int = 1
+      |  @deprecated("avoid private (v1) api", "2.0") protected def withParenInText: Int = 2
+      |  @deprecated("replace private", "2.0") protected[example] def hiddenAnnotated: Int = 3
+      |}
+      |""".stripMargin)
+    declarations.map(d => (d.owner, d.header)) should contain theSameElementsAs Vector(
+      ""          -> "class Annotated",
+      "Annotated" -> """@deprecated("use protected[example] instead", "2.0") def withQualifiedText: Int""",
+      "Annotated" -> """@deprecated("avoid private (v1) api", "2.0") protected def withParenInText: Int"""
+    )
+  }
+
+  "the repository surface records unqualified protected members of DockerControllerHelperUtil" in {
+    val declarations = PublicApiSurface.of(Repo.locate().root)
+    val members      = declarations.filter(_.owner == "DockerControllerHelperUtil").map(_.header)
+    members should contain("override protected lazy val dockerControllers: Vector[DockerController]")
+    members should contain("protected lazy val dynamoDBClient: AmazonDynamoDB")
+    members should contain("protected def waitDynamoDBLocal(tableNames: Seq[String]): Unit")
+    members should contain("protected def createJournalTable(): Unit")
+  }
+
   private def scan(source: String): Vector[ApiDeclaration] = {
     val root = Files.createTempDirectory("api-surface-")
     val file = root.resolve("base/base/src/main/scala/example/Api.scala")

@@ -19,7 +19,7 @@ object ApiDeclaration {
   }
 }
 
-/** Extracts the public declaration surface of the published modules from their Scala sources.
+/** Extracts the public and protected declaration surface of the published modules from their Scala sources.
   *
   * The gate protects the declarations that existed before a change. A declaration that disappears from a module is a
   * potential compatibility break for callers. New declarations must also be registered so subsequent removals cannot
@@ -57,7 +57,7 @@ object PublicApiSurface {
   private val PackageClause: Regex = """(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;?\s*$""".r
 
   private val StartPattern: Regex =
-    """(?:package\s+)?((?:(?:@[A-Za-z_][A-Za-z0-9_.]*(?:\([^)]*\))?|sealed|final|abstract|implicit|override|lazy|case|transient|private(?:\[[^\]]*\])?|protected(?:\[[^\]]*\])?)\s+)*)(class|trait|object|def|val|var|type)\b""".r
+    """(?:package\s+)?((?:(?:@[A-Za-z_][A-Za-z0-9_.]*(?:\((?:[^()"]|"(?:\\.|[^"\\])*"|\([^)]*\))*\))*|sealed|final|abstract|implicit|override|lazy|case|transient|private(?:\[[^\]]*\])?|protected(?:\[[^\]]*\])?)\s+)*)(class|trait|object|def|val|var|type)\b""".r
 
   private final case class Start(keyword: String, name: String, isPrivate: Boolean, isType: Boolean)
 
@@ -88,7 +88,7 @@ object PublicApiSurface {
 
   def render(declarations: Vector[ApiDeclaration]): String = {
     val header =
-      "# Public declarations of the published modules. The check fails on removed or unregistered declarations.\n" +
+      "# Public and protected declarations of the published modules. The check fails on removed or unregistered declarations.\n" +
       "# Format: module<TAB>path<TAB>owner<TAB>declaration\n" +
       "# Regenerate with: sbt \"schema-check/runMain com.github.j5ik2o.pekko.persistence.dynamodb.schemacheck.ApiBaseline <repo-root> schema-check/public-api-baseline.txt\"\n"
     header + declarations.map(_.render).mkString("\n") + "\n"
@@ -188,10 +188,61 @@ object PublicApiSurface {
       Start(
         keyword = keyword,
         name = name,
-        isPrivate = modifiers.contains("private") || modifiers.contains("protected"),
+        isPrivate = isHiddenModifier(modifiers),
         isType = keyword == "class" || keyword == "trait" || keyword == "object"
       )
     }
+  }
+
+  private def isHiddenModifier(modifiers: String): Boolean = {
+    var index = 0
+    while (index < modifiers.length) {
+      val c = modifiers.charAt(index)
+      if (c.isWhitespace) {
+        index += 1
+      } else if (c == '@') {
+        index += 1
+        while (index < modifiers.length && !modifiers.charAt(index).isWhitespace && modifiers.charAt(index) != '(') {
+          index += 1
+        }
+        while (index < modifiers.length && modifiers.charAt(index) == '(') {
+          index = skipParenthesized(modifiers, index)
+        }
+      } else {
+        val start = index
+        while (index < modifiers.length && !modifiers.charAt(index).isWhitespace) {
+          if (modifiers.charAt(index) == '[') {
+            val close = modifiers.indexOf(']', index + 1)
+            index = if (close < 0) modifiers.length else close + 1
+          } else {
+            index += 1
+          }
+        }
+        val token = modifiers.substring(start, index)
+        if (token == "private" || token.startsWith("private[") || token.startsWith("protected[")) {
+          return true
+        }
+      }
+    }
+    false
+  }
+
+  private def skipParenthesized(text: String, start: Int): Int = {
+    var index = start + 1
+    var depth = 1
+    while (index < text.length && depth > 0) {
+      val c = text.charAt(index)
+      if (c == '"') {
+        index = skipString(text, index)
+      } else if (c == '\'' && isCharLiteral(text, index)) {
+        index = skipCharLiteral(text, index)
+      } else {
+        if (c == '(') depth += 1
+        else if (c == ')') depth -= 1
+        index += 1
+      }
+    }
+    index
   }
 
   private def identifier(rest: String): Option[String] = {
