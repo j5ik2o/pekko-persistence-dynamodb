@@ -1,0 +1,18 @@
+{
+  "specs": [
+    {
+      "spec": "specs/hard-delete-highest/lowerDelete.qnt",
+      "main": "knownLower",
+      "invariant": "safe",
+      "max_steps": 5,
+      "timeout_sec": 60
+    },
+    {
+      "spec": "specs/hard-delete-highest/indexedDelete.qnt",
+      "main": "guarded",
+      "invariant": "safe",
+      "max_steps": 5,
+      "timeout_sec": 120
+    }
+  ]
+}
