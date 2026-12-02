@@ -183,8 +183,10 @@ lazy val `journal-base` = (project in file("journal/journal-base"))
       pekko.streamTestkit(pekkoVersion)       % Test,
       pekko.persistenceTck(pekkoVersion)      % Test,
       scalatest.scalatest(scalaTest32Version) % Test,
-      "ch.qos.logback"                        % "logback-classic" % logbackVersion % Test,
-      "org.slf4j"                             % "jul-to-slf4j"    % slf4jVersion   % Test
+      // DeleteGsiLagSpec checks deleteMessages under GSI lag with ScalaCheck properties (#1070).
+      "org.scalatestplus" %% "scalacheck-1-17" % s"$scalaTest32Version.0" % Test,
+      "ch.qos.logback"     % "logback-classic" % logbackVersion           % Test,
+      "org.slf4j"          % "jul-to-slf4j"    % slf4jVersion             % Test
     )
   ).dependsOn(base)
 

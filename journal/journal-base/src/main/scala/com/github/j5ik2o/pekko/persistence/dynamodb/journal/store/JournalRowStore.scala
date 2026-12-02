@@ -33,6 +33,8 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{
   JournalHeadConfig
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
+  DeleteStrongRowReads,
+  DeleteStrongRowResult,
   KeyedJournalRow,
   PersistenceIdWithSeqNr,
   StrongRowState
@@ -196,6 +198,104 @@ final class JournalRowStore(
           case _                           => StrongRowState.Absent
         }
       }
+  }
+
+  private[dynamodb] def asDeleteStrongRowReads: DeleteStrongRowReads =
+    new DeleteStrongRowReads {
+      override private[dynamodb] def readRowForDeleteStrongly(
+          persistenceId: PersistenceId,
+          sequenceNumber: SequenceNumber
+      ): Source[DeleteStrongRowResult, NotUsed] =
+        JournalRowStore.this.readRowForDeleteStrongly(persistenceId, sequenceNumber)
+
+      override private[dynamodb] def highestSequenceNrUpTo(
+          persistenceId: PersistenceId,
+          toSequenceNr: SequenceNumber
+      ): Source[Option[Long], NotUsed] =
+        JournalRowStore.this.highestSequenceNrUpTo(persistenceId, toSequenceNr)
+    }
+
+  /** Strongly consistent read of one sequence number for `deleteMessages` lag discovery (#1070). Checks both the
+    * current key and any derivable legacy key; returns all matching decoded rows with their physical keys. If any key
+    * read fails or returns an unclassifiable item, the whole result is `Unknown` so no copy is silently skipped.
+    */
+  private[dynamodb] def readRowForDeleteStrongly(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber
+  ): Source[DeleteStrongRowResult, NotUsed] = {
+    val keys = (keyOf(persistenceId, sequenceNumber) +: legacyKeyOf(persistenceId, sequenceNumber).toVector).distinct
+    Source(keys)
+      .flatMapMerge(
+        keys.size,
+        key =>
+          run(Operation.Get(schema.table, key, consistentRead = true), readBackoffConfig)
+            .map {
+              case OperationResult.Item(Some(item)) =>
+                val storedId  = item.get(schema.persistenceId).collect { case DdbValue.Str(value) => value }
+                val storedSeq = item.get(schema.sequenceNr).collect { case DdbValue.Num(value) => value.toLong }
+                (storedId, storedSeq) match {
+                  case (Some(id), Some(seq)) if id == persistenceId.asString && seq == sequenceNumber.value =>
+                    rowCodec.decode(item) match {
+                      case Right(row) => DeleteStrongRowResult.Present(Vector(row -> key))
+                      case Left(error) =>
+                        DeleteStrongRowResult.Unknown(
+                          Some(
+                            new IllegalStateException(
+                              s"cannot decode journal row of $persistenceId at $sequenceNumber: $error"
+                            )
+                          )
+                        )
+                    }
+                  case (Some(_), Some(_)) =>
+                    DeleteStrongRowResult.Absent
+                  case _ =>
+                    DeleteStrongRowResult.Unknown(None)
+                }
+              case OperationResult.Item(None) =>
+                DeleteStrongRowResult.Absent
+              case _ =>
+                DeleteStrongRowResult.Unknown(None)
+            }
+            .recover { case NonFatal(ex) => DeleteStrongRowResult.Unknown(Some(ex)) }
+      )
+      .fold(DeleteStrongRowResult.Absent: DeleteStrongRowResult) { (acc, result) =>
+        (acc, result) match {
+          case (u: DeleteStrongRowResult.Unknown, _) => u
+          case (_, u: DeleteStrongRowResult.Unknown) => u
+          case (DeleteStrongRowResult.Present(a), DeleteStrongRowResult.Present(b)) =>
+            DeleteStrongRowResult.Present(a ++ b)
+          case (p: DeleteStrongRowResult.Present, DeleteStrongRowResult.Absent) => p
+          case (DeleteStrongRowResult.Absent, p: DeleteStrongRowResult.Present) => p
+          case (DeleteStrongRowResult.Absent, DeleteStrongRowResult.Absent)     => DeleteStrongRowResult.Absent
+        }
+      }
+  }
+
+  /** Highest sequence number visible in the journal rows index up to `toSequenceNr` regardless of `deleted` flag
+    * (1-item reverse GSI query for `deleteMessages` soft-delete anchor discovery, #1070).
+    */
+  private[dynamodb] def highestSequenceNrUpTo(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber
+  ): Source[Option[Long], NotUsed] = {
+    val query = Operation.Query(
+      table = schema.table,
+      index = Some(schema.journalRowsIndex),
+      hashKey = schema.persistenceId -> DdbValue.Str(persistenceId.asString),
+      rangeKey = Some(schema.sequenceNr -> SortKeyCondition.Le(DdbValue.Num(BigDecimal(toSequenceNr.value)))),
+      filter = None,
+      limit = Some(1),
+      consistentRead = consistentRead,
+      scanForward = false
+    )
+    run(query, readBackoffConfig).map {
+      case OperationResult.Items(values, _) =>
+        values.headOption
+          .flatMap(_.get(schema.sequenceNr))
+          .collect { case DdbValue.Num(value) => value.toLong }
+      case other =>
+        throw new IllegalStateException(s"unexpected result for a query: $other")
+    }
   }
 
   /** The rows to delete, each with the key of the base table that the journal rows index returned for it (part (i) of

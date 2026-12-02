@@ -1,0 +1,887 @@
+/*
+ * Copyright 2026 Junichi Kato
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao
+
+import org.apache.pekko.NotUsed
+import org.apache.pekko.actor.ActorSystem
+import org.apache.pekko.serialization.SerializationExtension
+import org.apache.pekko.stream.scaladsl.{ Flow, Sink, Source }
+import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.DynamoDBClientConfig
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{
+  AttributeMap,
+  AttributeName,
+  CapabilityProfile,
+  DdbClientAdapter,
+  DdbValue,
+  Operation,
+  OperationResult,
+  RowKey,
+  TableName
+}
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{
+  JournalPluginContext,
+  JournalRow,
+  JournalRowWriteDriverFactory,
+  PartitionKey,
+  PartitionKeyResolver,
+  PartitionKeyResolverProvider,
+  SortKeyResolver,
+  SortKeyResolverProvider
+}
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{
+  JournalColumnsDefConfig,
+  JournalHeadColumnsDefConfig,
+  JournalHeadConfig,
+  JournalPluginConfig,
+  QueueOverflowStrategy
+}
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.schema.JournalTestSupport
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.serialization.ByteArrayJournalSerializer
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.{ InMemoryDdbAdapter, JournalRowStore }
+import com.github.j5ik2o.pekko.persistence.dynamodb.metrics.MetricsReporterProvider
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
+import com.github.j5ik2o.pekko.persistence.dynamodb.trace.TraceReporterProvider
+import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ PlugInLifecycleHandler, PlugInLifecycleHandlerFactory }
+import com.typesafe.config.ConfigFactory
+import org.scalacheck.Gen
+import org.scalatest.BeforeAndAfterAll
+import org.scalatest.freespec.AnyFreeSpec
+import org.scalatest.matchers.should.Matchers
+import org.scalatestplus.scalacheck.ScalaCheckPropertyChecks
+
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.{ AtomicInteger, AtomicReference }
+import scala.collection.mutable
+import scala.concurrent.Await
+import scala.concurrent.duration._
+
+object DeleteGsiLagSpec {
+
+  sealed trait CellState
+  case object LiveCell extends CellState
+  case object SoftCell extends CellState
+  case object TombstoneCell extends CellState
+  case object AbsentCell extends CellState
+
+  val Table: TableName = TableName("Journal")
+
+  def keyFor(pid: PersistenceId, seqNr: Long): RowKey =
+    RowKey(
+      Table,
+      AttributeMap(
+        Vector(
+          AttributeName("pkey") -> DdbValue.Str(pid.asString),
+          AttributeName("skey") -> DdbValue.Str("%019d".format(seqNr))
+        )
+      )
+    )
+
+  def rowFor(pid: PersistenceId, seqNr: Long, cell: CellState): Option[JournalRow] =
+    cell match {
+      case LiveCell =>
+        Some(
+          JournalRow(pid, SequenceNumber(seqNr), deleted = false, s"ev-$seqNr".getBytes(StandardCharsets.UTF_8), 0L)
+        )
+      case SoftCell =>
+        Some(
+          JournalRow(pid, SequenceNumber(seqNr), deleted = true, s"ev-$seqNr".getBytes(StandardCharsets.UTF_8), 0L)
+        )
+      case TombstoneCell =>
+        Some(JournalRow(pid, SequenceNumber(seqNr), deleted = true, Array.emptyByteArray, 0L))
+      case AbsentCell =>
+        None
+    }
+
+  private val currentDriverRef = new AtomicReference[JournalRowWriteDriver]()
+
+  final class TestDriverFactory(@scala.annotation.unused pluginContext: JournalPluginContext)
+      extends JournalRowWriteDriverFactory {
+    override def create: JournalRowWriteDriver = {
+      val d = currentDriverRef.get()
+      require(d != null, "currentDriverRef must be set before creating JournalPluginContext")
+      d
+    }
+  }
+
+  final class DummyClientFactory
+
+  final class LaggingInMemoryJournalDriver(
+      val system: ActorSystem,
+      initialState: Map[Long, CellState],
+      visibleInGsi: Set[Long],
+      headEnabled: Boolean,
+      failHeadRead: Boolean = false,
+      unknownBudgetBySeq: Map[Long, Int] = Map.empty
+  ) extends JournalRowWriteDriver
+      with HardDeleteTombstone
+      with DeleteStrongRowReads {
+
+    private val table: mutable.Map[Long, CellState]       = mutable.Map.from(initialState)
+    private val remainingUnknowns: mutable.Map[Long, Int] = mutable.Map.from(unknownBudgetBySeq)
+    private val strongReadCalls                           = new AtomicInteger(0)
+
+    private val headSeqValue: Option[Long] = {
+      val present = initialState.collect { case (seq, cell) if cell != AbsentCell => seq }
+      if (headEnabled && present.nonEmpty) Some(present.max) else None
+    }
+
+    def snapshotTable: Map[Long, CellState] = table.toMap
+    def strongReadCount: Int                = strongReadCalls.get()
+
+    override def dispose(): Unit = ()
+
+    private def gsiEntries(toSeq: Long): Vector[(Long, CellState)] =
+      table.toVector
+        .filter { case (seq, cell) => seq <= toSeq && cell != AbsentCell && visibleInGsi.contains(seq) }
+        .sortBy(_._1)
+
+    override def getJournalRows(
+        persistenceId: PersistenceId,
+        toSequenceNr: SequenceNumber,
+        deleted: Boolean
+    ): Source[Seq[JournalRow], NotUsed] = {
+      val rows = gsiEntries(toSequenceNr.value).flatMap { case (seq, cell) =>
+        rowFor(persistenceId, seq, cell).filter(_.deleted == deleted)
+      }
+      Source.single(rows)
+    }
+
+    override def getJournalRows(
+        persistenceId: PersistenceId,
+        fromSequenceNr: SequenceNumber,
+        toSequenceNr: SequenceNumber,
+        max: Long,
+        deleted: Option[Boolean]
+    ): Source[JournalRow, NotUsed] = {
+      val rows = gsiEntries(toSequenceNr.value)
+        .filter(_._1 >= fromSequenceNr.value)
+        .flatMap { case (seq, cell) =>
+          rowFor(persistenceId, seq, cell).filter(r => deleted.forall(_ == r.deleted))
+        }
+        .take(math.min(max, Int.MaxValue.toLong).toInt)
+      Source(rows)
+    }
+
+    override def highestSequenceNr(
+        persistenceId: PersistenceId,
+        fromSequenceNr: Option[SequenceNumber],
+        deleted: Option[Boolean]
+    ): Source[Option[Long], NotUsed] = {
+      val minSeq = fromSequenceNr.map(_.value).getOrElse(1L)
+      val maxOpt = table.toVector
+        .filter { case (seq, cell) =>
+          seq >= minSeq && cell != AbsentCell && visibleInGsi.contains(seq) &&
+          deleted.forall { wantDeleted =>
+            val isDel = cell == SoftCell || cell == TombstoneCell
+            isDel == wantDeleted
+          }
+        }
+        .map(_._1)
+        .maxOption
+      Source.single(maxOpt)
+    }
+
+    override def headSequenceNr(persistenceId: PersistenceId): Source[Option[Long], NotUsed] =
+      if (failHeadRead) Source.failed(new RuntimeException("simulated JournalHead strong read failure"))
+      else Source.single(headSeqValue)
+
+    override private[dynamodb] def readRowForDeleteStrongly(
+        persistenceId: PersistenceId,
+        sequenceNumber: SequenceNumber
+    ): Source[DeleteStrongRowResult, NotUsed] = {
+      strongReadCalls.incrementAndGet()
+      val seq = sequenceNumber.value
+      val rem = remainingUnknowns.getOrElse(seq, 0)
+      if (rem > 0) {
+        remainingUnknowns.update(seq, rem - 1)
+        Source.single(DeleteStrongRowResult.Unknown(Some(new RuntimeException(s"throttled seq=$seq"))))
+      } else {
+        val result: DeleteStrongRowResult = table.get(seq).flatMap(rowFor(persistenceId, seq, _)) match {
+          case Some(row) => DeleteStrongRowResult.Present(Vector(row -> keyFor(persistenceId, seq)))
+          case None      => DeleteStrongRowResult.Absent
+        }
+        Source.single(result)
+      }
+    }
+
+    override private[dynamodb] def highestSequenceNrUpTo(
+        persistenceId: PersistenceId,
+        toSequenceNr: SequenceNumber
+    ): Source[Option[Long], NotUsed] = {
+      val maxOpt = gsiEntries(toSequenceNr.value).map(_._1).maxOption
+      Source.single(maxOpt)
+    }
+
+    override def singlePutJournalRowFlow: Flow[JournalRow, Long, NotUsed] =
+      Flow[JournalRow].map { row =>
+        applyPut(row)
+        1L
+      }
+
+    override def multiPutJournalRowsFlow: Flow[Seq[JournalRow], Long, NotUsed] =
+      Flow[Seq[JournalRow]].map { rows =>
+        rows.foreach(applyPut)
+        rows.size.toLong
+      }
+
+    private def applyPut(row: JournalRow): Unit = {
+      val cell: CellState =
+        if (!row.deleted) LiveCell
+        else if (row.message.nonEmpty) SoftCell
+        else TombstoneCell
+      table.update(row.sequenceNumber.value, cell)
+    }
+
+    override def updateMessage(journalRow: JournalRow): Source[Unit, NotUsed] = Source.single(())
+
+    override def singleDeleteJournalRowFlow: Flow[PersistenceIdWithSeqNr, Long, NotUsed] =
+      Flow[PersistenceIdWithSeqNr].map { entry =>
+        table.update(entry.sequenceNumber.value, AbsentCell)
+        1L
+      }
+
+    override def multiDeleteJournalRowsFlow: Flow[Seq[PersistenceIdWithSeqNr], Long, NotUsed] =
+      Flow[Seq[PersistenceIdWithSeqNr]].map { entries =>
+        entries.foreach(e => table.update(e.sequenceNumber.value, AbsentCell))
+        entries.size.toLong
+      }
+
+    override private[dynamodb] def getJournalRowsWithKeys(
+        persistenceId: PersistenceId,
+        toSequenceNr: SequenceNumber,
+        deleted: Boolean
+    ): Source[Seq[KeyedJournalRow], NotUsed] = {
+      val rows = gsiEntries(toSequenceNr.value).collect {
+        case (seq, cell) if (cell == SoftCell || cell == TombstoneCell) == deleted =>
+          KeyedJournalRow(
+            keyFor(persistenceId, seq),
+            SequenceNumber(seq),
+            deleted = cell == SoftCell || cell == TombstoneCell,
+            carriesBody = cell == LiveCell || cell == SoftCell
+          )
+      }
+      Source.single(rows)
+    }
+
+    override private[dynamodb] def getJournalRowsWithKeys(
+        persistenceId: PersistenceId,
+        toSequenceNr: SequenceNumber
+    ): Source[Seq[KeyedJournalRow], NotUsed] = {
+      val rows = gsiEntries(toSequenceNr.value).map { case (seq, cell) =>
+        KeyedJournalRow(
+          keyFor(persistenceId, seq),
+          SequenceNumber(seq),
+          deleted = cell == SoftCell || cell == TombstoneCell,
+          carriesBody = cell == LiveCell || cell == SoftCell
+        )
+      }
+      Source.single(rows)
+    }
+
+    override private[dynamodb] def writeTombstone(
+        persistenceId: PersistenceId,
+        sequenceNumber: SequenceNumber,
+        keys: Seq[RowKey]
+    ): Source[Unit, NotUsed] = {
+      table.get(sequenceNumber.value) match {
+        case Some(SoftCell) => () // PR #1077: never overwrite body-carrying soft row
+        case _              => table.update(sequenceNumber.value, TombstoneCell)
+      }
+      Source.single(())
+    }
+
+    override private[dynamodb] def deleteJournalRows(keys: Seq[PersistenceIdWithSeqNr]): Source[Long, NotUsed] = {
+      keys.foreach(k => table.update(k.sequenceNumber.value, AbsentCell))
+      Source.single(keys.size.toLong)
+    }
+
+    override private[dynamodb] def deleteJournalRowByKey(
+        persistenceId: PersistenceId,
+        sequenceNumber: SequenceNumber,
+        key: RowKey
+    ): Source[Long, NotUsed] = {
+      table.get(sequenceNumber.value) match {
+        case Some(LiveCell) | Some(TombstoneCell) =>
+          table.update(sequenceNumber.value, AbsentCell)
+          Source.single(1L)
+        case _ =>
+          Source.single(0L)
+      }
+    }
+
+    override private[dynamodb] def oneAttemptLowerDeleteSupported: Boolean = true
+
+    override private[dynamodb] def deleteLowerRow(
+        persistenceId: PersistenceId,
+        sequenceNumber: SequenceNumber,
+        indexedKeys: Seq[RowKey]
+    ): Source[Long, NotUsed] = {
+      table.get(sequenceNumber.value) match {
+        case Some(LiveCell) | Some(TombstoneCell) =>
+          table.update(sequenceNumber.value, AbsentCell)
+          Source.single(1L)
+        case _ =>
+          Source.single(0L)
+      }
+    }
+  }
+}
+
+final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll with ScalaCheckPropertyChecks {
+
+  import DeleteGsiLagSpec._
+
+  private implicit val system: ActorSystem = ActorSystem("DeleteGsiLagSpec")
+  private val pid: PersistenceId           = PersistenceId("pid-1070")
+
+  override protected def afterAll(): Unit = {
+    Await.result(system.terminate(), 10.seconds)
+    super.afterAll()
+  }
+
+  private def buildDao(
+      driver: LaggingInMemoryJournalDriver,
+      softDelete: Boolean,
+      headEnabled: Boolean,
+      queueEnable: Boolean = false,
+      queryBatchSize: Int = 512
+  ): WriteJournalDaoImpl = {
+    currentDriverRef.set(driver)
+    val factoryName = classOf[TestDriverFactory].getName
+    val clientName  = classOf[DummyClientFactory].getName
+    val pluginConfig = JournalPluginConfig(
+      legacyConfigFormat = false,
+      sourceConfig = ConfigFactory.empty(),
+      plugInLifecycleHandlerFactoryClassName = classOf[PlugInLifecycleHandlerFactory.Default].getName,
+      plugInLifecycleHandlerClassName = classOf[PlugInLifecycleHandler.Default].getName,
+      v1AsyncClientFactoryClassName = clientName,
+      v1SyncClientFactoryClassName = clientName,
+      v1DaxAsyncClientFactoryClassName = clientName,
+      v1DaxSyncClientFactoryClassName = clientName,
+      v2AsyncClientFactoryClassName = clientName,
+      v2SyncClientFactoryClassName = clientName,
+      v2DaxAsyncClientFactoryClassName = clientName,
+      v2DaxSyncClientFactoryClassName = clientName,
+      v1JournalRowWriteDriverFactoryClassName = factoryName,
+      v1DaxJournalRowWriteDriverFactoryClassName = factoryName,
+      v2JournalRowWriteDriverFactoryClassName = factoryName,
+      v2DaxJournalRowWriteDriverFactoryClassName = factoryName,
+      tableName = "Journal",
+      headConfig = JournalHeadConfig(
+        enabled = headEnabled,
+        tableName = "JournalHead",
+        columnsDefConfig = JournalHeadColumnsDefConfig(
+          persistenceIdColumnName = "persistence-id",
+          sequenceNrColumnName = "sequence-nr",
+          eventsColumnName = "events",
+          eventSequenceNrColumnName = "sequence-nr",
+          eventMessageColumnName = "message"
+        )
+      ),
+      columnsDefConfig = JournalColumnsDefConfig(
+        sourceConfig = ConfigFactory.empty(),
+        partitionKeyColumnName = "pkey",
+        sortKeyColumnName = "skey",
+        persistenceIdColumnName = "persistence-id",
+        sequenceNrColumnName = "sequence-nr",
+        deletedColumnName = "deleted",
+        messageColumnName = "message",
+        orderingColumnName = "ordering",
+        tagsColumnName = "tags"
+      ),
+      getJournalRowsIndexName = "GetJournalRowsIndex",
+      tagSeparator = ",",
+      partitionKeyResolverClassName = classOf[PartitionKeyResolver.PersistenceIdBased].getName,
+      sortKeyResolverClassName = classOf[SortKeyResolver.PersistenceIdWithSeqNr].getName,
+      partitionKeyResolverProviderClassName = classOf[PartitionKeyResolverProvider.Default].getName,
+      sortKeyResolverProviderClassName = classOf[SortKeyResolverProvider.Default].getName,
+      shardCount = 64,
+      consistentRead = false,
+      queueEnable = queueEnable,
+      queueBufferSize = 512,
+      queueOverflowStrategy = QueueOverflowStrategy.Fail,
+      queueParallelism = 1,
+      writeParallelism = 16,
+      writeBackoffConfig = JournalTestSupport.disabledBackoff,
+      queryBatchSize = queryBatchSize,
+      replayBatchSize = 512,
+      replayBatchRefreshInterval = None,
+      readBackoffConfig = JournalTestSupport.disabledBackoff,
+      softDeleted = softDelete,
+      metricsReporterProviderClassName = classOf[MetricsReporterProvider.Default].getName,
+      metricsReporterClassName = None,
+      traceReporterProviderClassName = classOf[TraceReporterProvider.Default].getName,
+      traceReporterClassName = None,
+      clientConfig = DynamoDBClientConfig.fromConfig(
+        ConfigFactory.load().getConfig("j5ik2o.dynamo-db-defaults.dynamo-db-client"),
+        legacyConfigFormat = false
+      ),
+      journalRowDriverWrapperClassName = None
+    )
+    val pluginContext = JournalPluginContext(system, pluginConfig)
+    val serializer    = new ByteArrayJournalSerializer(SerializationExtension(system), ",", None, None)
+    new WriteJournalDaoImpl(pluginContext, driver, serializer)(pluginContext.pluginExecutor, system)
+  }
+
+  private def runDelete(
+      initialState: Map[Long, CellState],
+      visibleInGsi: Set[Long],
+      toSeq: Long,
+      softDelete: Boolean,
+      headEnabled: Boolean,
+      queueEnable: Boolean = false,
+      failHeadRead: Boolean = false,
+      unknownBudgetBySeq: Map[Long, Int] = Map.empty,
+      queryBatchSize: Int = 512
+  ): (Long, Map[Long, CellState], Int) = {
+    val driver =
+      new LaggingInMemoryJournalDriver(
+        system,
+        initialState,
+        visibleInGsi,
+        headEnabled,
+        failHeadRead,
+        unknownBudgetBySeq
+      )
+    val dao = buildDao(driver, softDelete, headEnabled, queueEnable, queryBatchSize)
+    try {
+      val count = Await.result(dao.deleteMessages(pid, SequenceNumber(toSeq)).runWith(Sink.head), 10.seconds)
+      (count, driver.snapshotTable, driver.strongReadCount)
+    } finally {
+      dao.dispose()
+      currentDriverRef.set(null)
+    }
+  }
+
+  "WriteJournalDaoImpl.deleteMessages under GSI lag (#1070)" - {
+
+    "returns 0 with zero strong reads when toSequenceNr <= 0" in {
+      val init                  = (1L to 3L).map(_ -> (LiveCell: CellState)).toMap
+      val (count, after, reads) = runDelete(init, Set.empty, toSeq = 0L, softDelete = true, headEnabled = false)
+      count shouldBe 0L
+      after shouldBe init
+      reads shouldBe 0
+    }
+
+    "soft delete catches Shape A tail lag (1..5 live, GSI sees 1..3)" in {
+      val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+      val (_, after, _) =
+        runDelete(init, visibleInGsi = Set(1L, 2L, 3L), toSeq = 5L, softDelete = true, headEnabled = false)
+      (1L to 5L).foreach { seq =>
+        withClue(s"seq=$seq") { after(seq) shouldBe SoftCell }
+      }
+    }
+
+    "soft delete catches Shape B interior hole lag (1..5 live, GSI sees 1,2,3,5)" in {
+      val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+      val (_, after, _) =
+        runDelete(init, visibleInGsi = Set(1L, 2L, 3L, 5L), toSeq = 5L, softDelete = true, headEnabled = false)
+      (1L to 5L).foreach { seq =>
+        withClue(s"seq=$seq") { after(seq) shouldBe SoftCell }
+      }
+    }
+
+    "soft delete catches all lagging rows when GSI returns empty" in {
+      val init          = (1L to 3L).map(_ -> (LiveCell: CellState)).toMap
+      val (_, after, _) = runDelete(init, visibleInGsi = Set.empty, toSeq = 3L, softDelete = true, headEnabled = false)
+      (1L to 3L).foreach { seq =>
+        withClue(s"seq=$seq") { after(seq) shouldBe SoftCell }
+      }
+    }
+
+    "hard delete catches Shape A tail lag and places tombstone at true highest (5, not 3)" in {
+      val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+      val (_, after, _) =
+        runDelete(init, visibleInGsi = Set(1L, 2L, 3L), toSeq = 5L, softDelete = false, headEnabled = false)
+      after(5L) shouldBe TombstoneCell
+      (1L to 4L).foreach { seq =>
+        withClue(s"seq=$seq") { after(seq) shouldBe AbsentCell }
+      }
+    }
+
+    "hard delete catches Shape B interior hole lag (4) below visible highest (5)" in {
+      val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+      val (_, after, _) =
+        runDelete(init, visibleInGsi = Set(1L, 2L, 3L, 5L), toSeq = 5L, softDelete = false, headEnabled = false)
+      after(5L) shouldBe TombstoneCell
+      (1L to 4L).foreach { seq =>
+        withClue(s"seq=$seq") { after(seq) shouldBe AbsentCell }
+      }
+    }
+
+    "hard delete preserves lagging body-carrying Soft row (PR #1077 H8 + #1070)" in {
+      val init = Map(1L -> LiveCell, 2L -> LiveCell, 3L -> SoftCell, 4L -> LiveCell)
+      val (_, after, _) =
+        runDelete(init, visibleInGsi = Set(1L, 2L), toSeq = 4L, softDelete = false, headEnabled = false)
+      after(1L) shouldBe AbsentCell
+      after(2L) shouldBe AbsentCell
+      after(3L) shouldBe SoftCell
+      after(4L) shouldBe TombstoneCell
+    }
+
+    "soft and hard delete with Long.MaxValue and head.enabled=false catch lagging tail via forward probe" in {
+      val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+      val (_, afterSoft, _) =
+        runDelete(init, visibleInGsi = Set(1L, 2L, 3L), toSeq = Long.MaxValue, softDelete = true, headEnabled = false)
+      (1L to 5L).foreach(seq => afterSoft(seq) shouldBe SoftCell)
+
+      val (_, afterHard, _) =
+        runDelete(init, visibleInGsi = Set(1L, 2L, 3L), toSeq = Long.MaxValue, softDelete = false, headEnabled = false)
+      afterHard(5L) shouldBe TombstoneCell
+      (1L to 4L).foreach(seq => afterHard(seq) shouldBe AbsentCell)
+    }
+
+    "finite toSeq with toSeq - gsiMax > 64 uses forward probe and stops after consecutive Absent limit" in {
+      val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+      val (_, after, reads) =
+        runDelete(init, visibleInGsi = Set(1L, 2L, 3L), toSeq = 1000L, softDelete = true, headEnabled = false)
+      (1L to 5L).foreach(seq => after(seq) shouldBe SoftCell)
+      // 4 (Live), 5 (Live), 6 (Absent), 7 (Absent) -> 4 strong reads, never scans up to 1000
+      reads shouldBe 4
+    }
+
+    "large soft-deleted prefix stops backward probe in 1 strong read" in {
+      val init =
+        (1L to 1000L).map(_ -> (SoftCell: CellState)).toMap ++
+        (1001L to 1005L).map(_ -> (LiveCell: CellState)).toMap
+      val (_, after, reads) =
+        runDelete(
+          init,
+          visibleInGsi = (1L to 1000L).toSet ++ Set(1001L, 1002L, 1003L, 1004L, 1005L),
+          toSeq = 1005L,
+          softDelete = true,
+          headEnabled = false
+        )
+      (1001L to 1005L).foreach(seq => after(seq) shouldBe SoftCell)
+      // Only 1000 is checked backward -> Soft -> stops immediately
+      reads shouldBe 1
+    }
+
+    "head.enabled=true with Long.MaxValue catches all lagging rows even when GSI is empty across gaps" in {
+      val init = Map(1L -> LiveCell, 2L -> AbsentCell, 3L -> AbsentCell, 4L -> LiveCell)
+      val (_, afterSoft, _) =
+        runDelete(init, visibleInGsi = Set.empty, toSeq = Long.MaxValue, softDelete = true, headEnabled = true)
+      afterSoft(1L) shouldBe SoftCell
+      afterSoft(4L) shouldBe SoftCell
+
+      val (_, afterHard, _) =
+        runDelete(init, visibleInGsi = Set.empty, toSeq = Long.MaxValue, softDelete = false, headEnabled = true)
+      afterHard(1L) shouldBe AbsentCell
+      afterHard(4L) shouldBe TombstoneCell
+    }
+
+    "retries transient Unknown strong reads and succeeds when resolved within limit" in {
+      val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+      val (_, after, _) = runDelete(
+        init,
+        visibleInGsi = Set(1L, 2L, 3L),
+        toSeq = 5L,
+        softDelete = true,
+        headEnabled = false,
+        unknownBudgetBySeq = Map(4L -> 2)
+      )
+      (1L to 5L).foreach(seq => after(seq) shouldBe SoftCell)
+    }
+
+    "fails closed with zero base-table mutations when Unknown persists past retry cap" in {
+      val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+      for (softDelete <- Seq(true, false)) {
+        val driver = new LaggingInMemoryJournalDriver(
+          system,
+          init,
+          visibleInGsi = Set(1L, 2L, 3L),
+          headEnabled = false,
+          unknownBudgetBySeq = Map(4L -> 10)
+        )
+        val dao = buildDao(driver, softDelete = softDelete, headEnabled = false)
+        try {
+          val ex = intercept[IllegalStateException] {
+            Await.result(dao.deleteMessages(pid, SequenceNumber(5L)).runWith(Sink.head), 10.seconds)
+          }
+          ex.getMessage should include("Unknown")
+          driver.snapshotTable shouldBe init
+        } finally {
+          dao.dispose()
+          currentDriverRef.set(null)
+        }
+      }
+    }
+
+    "fails closed with zero base-table mutations when JournalHead strong read fails" in {
+      val init = (1L to 4L).map(_ -> (LiveCell: CellState)).toMap
+      val driver = new LaggingInMemoryJournalDriver(
+        system,
+        init,
+        visibleInGsi = Set(1L, 2L),
+        headEnabled = true,
+        failHeadRead = true
+      )
+      val dao = buildDao(driver, softDelete = false, headEnabled = true)
+      try {
+        intercept[RuntimeException] {
+          Await.result(dao.deleteMessages(pid, SequenceNumber(Long.MaxValue)).runWith(Sink.head), 10.seconds)
+        }
+        driver.snapshotTable shouldBe init
+      } finally {
+        dao.dispose()
+        currentDriverRef.set(null)
+      }
+    }
+
+    "fails closed with zero base-table mutations when strong read budget is exhausted" in {
+      // queryBatchSize = 1 -> maxStrongReads = 64; create 70 lagging interior holes
+      val init = Map(1L -> LiveCell, 75L -> LiveCell) ++ (2L to 74L).map(_ -> (LiveCell: CellState)).toMap
+      val driver = new LaggingInMemoryJournalDriver(
+        system,
+        init,
+        visibleInGsi = Set(1L, 75L),
+        headEnabled = false
+      )
+      val dao = buildDao(driver, softDelete = true, headEnabled = false, queryBatchSize = 1)
+      try {
+        val ex = intercept[IllegalStateException] {
+          Await.result(dao.deleteMessages(pid, SequenceNumber(75L)).runWith(Sink.head), 10.seconds)
+        }
+        ex.getMessage should include("budget")
+        driver.snapshotTable shouldBe init
+        driver.strongReadCount should be <= 64
+      } finally {
+        dao.dispose()
+        currentDriverRef.set(null)
+      }
+    }
+
+    "JournalRowStore.readRowForDeleteStrongly classifies Live, Soft, Tombstone, Absent, legacy copies, and Unknown" in {
+      val adapter = new InMemoryDdbAdapter(
+        Map(
+          JournalTestSupport.schema.table -> Vector(
+            JournalTestSupport.schema.partitionKey,
+            JournalTestSupport.schema.sortKey
+          )
+        )
+      )
+      val legacyResolver = new PartitionKeyResolver with PartitionKeyResolver.LegacyKeys {
+        override def resolve(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): PartitionKey =
+          PartitionKey(s"cur-${persistenceId.asString}")
+        override def resolveLegacy(persistenceId: PersistenceId): Option[PartitionKey] =
+          Some(PartitionKey(s"leg-${persistenceId.asString}"))
+      }
+      val store = new JournalRowStore(
+        schema = JournalTestSupport.schema,
+        partitionKeyResolver = legacyResolver,
+        sortKeyResolver = JournalTestSupport.sortKeyResolver,
+        adapter = adapter,
+        queryBatchSize = 16,
+        consistentRead = false,
+        batchWriteLimit = 25,
+        readBackoffConfig = JournalTestSupport.disabledBackoff,
+        writeBackoffConfig = JournalTestSupport.disabledBackoff,
+        headConfig = None
+      )
+
+      def makeKey(pkey: String, seq: Long): RowKey =
+        RowKey(
+          JournalTestSupport.schema.table,
+          AttributeMap(
+            Vector(
+              JournalTestSupport.schema.partitionKey -> DdbValue.Str(pkey),
+              JournalTestSupport.schema.sortKey      -> DdbValue.Str("%019d".format(seq))
+            )
+          )
+        )
+
+      def putDirect(key: RowKey, row: JournalRow): Unit = {
+        val item = store.rowCodec.encode(row, key)
+        Await.result(
+          adapter.run(Operation.Put(JournalTestSupport.schema.table, item, None)).runWith(Sink.head),
+          5.seconds
+        )
+      }
+
+      val p   = PersistenceId("store-pid-1")
+      val k1c = makeKey(s"cur-${p.asString}", 1L)
+      val k1l = makeKey(s"leg-${p.asString}", 1L)
+      val k2c = makeKey(s"cur-${p.asString}", 2L)
+      val k3c = makeKey(s"cur-${p.asString}", 3L)
+
+      putDirect(k1c, JournalTestSupport.row(p, 1L, "ev-1", deleted = false))
+      putDirect(k1l, JournalTestSupport.row(p, 1L, "ev-1-leg", deleted = true))
+      putDirect(k2c, JournalRow(p, SequenceNumber(2L), deleted = true, Array.emptyByteArray, 0L))
+      // Foreign pid under key 3
+      putDirect(k3c, JournalTestSupport.row(PersistenceId("other-pid"), 3L, "foreign", deleted = false))
+
+      val r1 = Await.result(store.readRowForDeleteStrongly(p, SequenceNumber(1L)).runWith(Sink.head), 5.seconds)
+      r1 match {
+        case DeleteStrongRowResult.Present(rows) =>
+          rows.size shouldBe 2
+          rows.exists { case (row, _) => !row.deleted && row.message.nonEmpty } shouldBe true
+          rows.exists { case (row, _) => row.deleted && row.message.nonEmpty } shouldBe true
+        case other => fail(s"expected Present with 2 rows, got $other")
+      }
+
+      val r2 = Await.result(store.readRowForDeleteStrongly(p, SequenceNumber(2L)).runWith(Sink.head), 5.seconds)
+      r2 match {
+        case DeleteStrongRowResult.Present(rows) =>
+          rows.size shouldBe 1
+          rows.head._1.deleted shouldBe true
+          rows.head._1.message shouldBe empty
+        case other => fail(s"expected Present tombstone, got $other")
+      }
+
+      val r3 = Await.result(store.readRowForDeleteStrongly(p, SequenceNumber(3L)).runWith(Sink.head), 5.seconds)
+      r3 shouldBe DeleteStrongRowResult.Absent
+
+      val r4 = Await.result(store.readRowForDeleteStrongly(p, SequenceNumber(4L)).runWith(Sink.head), 5.seconds)
+      r4 shouldBe DeleteStrongRowResult.Absent
+
+      // If one key fails while the other succeeds, combined result MUST be Unknown (never Present or Absent).
+      val flakyAdapter = new DdbClientAdapter {
+        override def capabilities: CapabilityProfile = adapter.capabilities
+        override def close(): Unit                   = adapter.close()
+        override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] =
+          adapter.queryAll(query)
+        override def run(operation: Operation): Source[OperationResult, NotUsed] =
+          operation match {
+            case Operation.Get(_, key, _) if key == k1l =>
+              Source.failed(new RuntimeException("legacy key read throttled"))
+            case other =>
+              adapter.run(other)
+          }
+      }
+      val flakyStore = new JournalRowStore(
+        schema = JournalTestSupport.schema,
+        partitionKeyResolver = legacyResolver,
+        sortKeyResolver = JournalTestSupport.sortKeyResolver,
+        adapter = flakyAdapter,
+        queryBatchSize = 16,
+        consistentRead = false,
+        batchWriteLimit = 25,
+        readBackoffConfig = JournalTestSupport.disabledBackoff,
+        writeBackoffConfig = JournalTestSupport.disabledBackoff,
+        headConfig = None
+      )
+      val r1Flaky =
+        Await.result(flakyStore.readRowForDeleteStrongly(p, SequenceNumber(1L)).runWith(Sink.head), 5.seconds)
+      r1Flaky shouldBe a[DeleteStrongRowResult.Unknown]
+    }
+
+    "PBT (P1/P3/P5): guaranteed regime (head.enabled=true or toSeq - gsiMax <= 64) satisfies I1, I2, I3, idempotency" in {
+      val cellGen: Gen[CellState] = Gen.oneOf(LiveCell, SoftCell, TombstoneCell, AbsentCell)
+      val caseGen = for {
+        n <- Gen.choose(1, 6)
+        cells <- Gen.listOfN(n, cellGen)
+        visFlags <- Gen.listOfN(n, Gen.oneOf(true, false))
+        softDelete <- Gen.oneOf(true, false)
+        headEnabled <- Gen.oneOf(true, false)
+        toSeq <-
+          if (headEnabled) Gen.oneOf(Gen.choose(1L, n.toLong), Gen.const(Long.MaxValue)) else Gen.choose(1L, n.toLong)
+      } yield (cells, visFlags, softDelete, headEnabled, toSeq)
+
+      val _ = org.scalacheck.Shrink.shrinkAny
+      forAll(caseGen, minSuccessful(60)) { case (cells, visFlags, softDelete, headEnabled, toSeq) =>
+        val init: Map[Long, CellState] =
+          cells.zipWithIndex.map { case (c, idx) => (idx + 1).toLong -> c }.toMap
+        val vis: Set[Long] =
+          visFlags.zipWithIndex.collect { case (true, idx) => (idx + 1).toLong }.toSet
+        val (_, after, _) = runDelete(init, vis, toSeq, softDelete, headEnabled)
+
+        // I1 & I3
+        after.foreach { case (seq, cell) =>
+          if (seq <= toSeq) cell should not be LiveCell
+          if (seq > toSeq) cell shouldBe init(seq)
+          if (init(seq) == SoftCell) cell shouldBe SoftCell
+        }
+        // I2
+        if (!softDelete) {
+          val eligible = init.collect {
+            case (seq, c) if seq <= toSeq && (c == LiveCell || c == TombstoneCell) => seq
+          }
+          if (eligible.isEmpty) {
+            after shouldBe init
+          } else {
+            val h = eligible.max
+            after(h) shouldBe TombstoneCell
+            eligible.filter(_ < h).foreach(s => after(s) shouldBe AbsentCell)
+          }
+        }
+        // P5: idempotency on second deleteMessages
+        val (_, afterSecond, _) = runDelete(after, vis, toSeq, softDelete, headEnabled)
+        afterSecond shouldBe after
+      }
+    }
+
+    "PBT (P2): head.enabled=false with toSeq - gsiMax > 64 (finite 1000 and Long.MaxValue) satisfies I1-dense, I2-dense, I3, I6" in {
+      val cellGen: Gen[CellState] = Gen.oneOf(LiveCell, SoftCell, TombstoneCell, AbsentCell)
+      val caseGen = for {
+        n <- Gen.choose(1, 6)
+        cells <- Gen.listOfN(n, cellGen)
+        visFlags <- Gen.listOfN(n, Gen.oneOf(true, false))
+        softDelete <- Gen.oneOf(true, false)
+        toSeq <- Gen.oneOf(Gen.const(1000L), Gen.const(Long.MaxValue))
+      } yield (cells, visFlags, softDelete, toSeq)
+
+      forAll(caseGen, minSuccessful(60)) { case (cells, visFlags, softDelete, toSeq) =>
+        val init: Map[Long, CellState] =
+          cells.zipWithIndex.map { case (c, idx) => (idx + 1).toLong -> c }.toMap
+        val vis: Set[Long] =
+          visFlags.zipWithIndex.collect { case (true, idx) => (idx + 1).toLong }.toSet
+        val gsiMax = init
+          .collect { case (seq, c) if c != AbsentCell && vis.contains(seq) => seq }
+          .maxOption
+          .getOrElse(0L)
+        val n = cells.size.toLong
+        val hasWideGapForLive = (gsiMax + 1L to n - 1L).exists { a =>
+          init.getOrElse(a, AbsentCell) == AbsentCell &&
+          init.getOrElse(a + 1L, AbsentCell) == AbsentCell &&
+          (a + 2L to n).exists(b => init.getOrElse(b, AbsentCell) == LiveCell)
+        }
+        val hasWideGapForHard = (gsiMax + 1L to n - 1L).exists { a =>
+          init.getOrElse(a, AbsentCell) == AbsentCell &&
+          init.getOrElse(a + 1L, AbsentCell) == AbsentCell &&
+          (a + 2L to n).exists { b =>
+            val c = init.getOrElse(b, AbsentCell)
+            c == LiveCell || c == TombstoneCell
+          }
+        }
+
+        val (_, after, reads) = runDelete(init, vis, toSeq, softDelete, headEnabled = false)
+        // I6: bounded strong reads
+        reads should be <= (4 * 512)
+        // I3: soft body preserved
+        after.foreach { case (seq, cell) =>
+          if (init(seq) == SoftCell) cell shouldBe SoftCell
+        }
+        // I1-dense
+        if (!hasWideGapForLive) {
+          after.values.foreach(_ should not be LiveCell)
+        }
+        // I2-dense
+        if (!softDelete && !hasWideGapForHard) {
+          val eligible = init.collect {
+            case (seq, c) if c == LiveCell || c == TombstoneCell => seq
+          }
+          if (eligible.isEmpty) {
+            after shouldBe init
+          } else {
+            val h = eligible.max
+            after(h) shouldBe TombstoneCell
+            eligible.filter(_ < h).foreach(s => after(s) shouldBe AbsentCell)
+          }
+        }
+      }
+    }
+  }
+}

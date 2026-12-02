@@ -49,7 +49,9 @@
  */
 module delete_gsi_lag {
   pure val N = 5
+  pure val LONG_FINITE = 8
   pure val UNBOUNDED = 99
+  pure val TAIL_EXHAUSTIVE_LIMIT = 3
   pure val CONSECUTIVE_ABSENT_STOP = 2
   pure val MAX_STRONG_READS = 6
   pure val MAX_UNKNOWN_RETRIES = 2
@@ -149,14 +151,15 @@ module delete_gsi_lag {
       val upper = if (tSeq < hSeq) tSeq else hSeq
       val effUpper = if (upper > N) N else upper
       nums.filter(s => s > gMax and s <= effUpper)
-    } else if (tSeq <= N) {
-      nums.filter(s => s > gMax and s <= tSeq)
+    } else if (tSeq - gMax <= TAIL_EXHAUSTIVE_LIMIT) {
+      val effUpper = if (tSeq > N) N else tSeq
+      nums.filter(s => s > gMax and s <= effUpper)
     } else {
       Set()
     }
 
-  pure def needsForwardProbe(v: Ver, hEnabled: bool, tSeq: int): bool =
-    tSeq > N and (not(hEnabled) or v == NoHeadBound)
+  pure def needsForwardProbe(v: Ver, hEnabled: bool, tSeq: int, gMax: int): bool =
+    (tSeq - gMax > TAIL_EXHAUSTIVE_LIMIT) and (not(hEnabled) or v == NoHeadBound)
 
   // All fixed (non-forward-probe) targets not yet checked or pendingUnknown
   pure def staticTargets(
@@ -188,8 +191,8 @@ module delete_gsi_lag {
     staticTargets(v, hEnabled, tSeq, gMin, gMax, gObs, hSeq).exclude(chk).exclude(unk)
 
   // Whether forward probe still has work to do
-  pure def forwardProbeActive(v: Ver, hEnabled: bool, tSeq: int, fDone: bool, fCur: int): bool =
-    needsForwardProbe(v, hEnabled, tSeq) and not(fDone) and fCur <= N
+  pure def forwardProbeActive(v: Ver, hEnabled: bool, tSeq: int, gMax: int, fDone: bool, fCur: int): bool =
+    needsForwardProbe(v, hEnabled, tSeq, gMax) and not(fDone) and fCur <= effectiveTo(tSeq)
 
   // ---- initialization ----
 
@@ -236,14 +239,14 @@ module delete_gsi_lag {
     }
   }
 
-  // Default init: Fixed across all modes, headEnabled, bounded and unbounded toSeq
+  // Default init: Fixed across all modes, headEnabled, bounded (including finite > TAIL_EXHAUSTIVE_LIMIT) and unbounded toSeq
   action init: bool =
-    initWith(Set(Fixed), Set(SoftMode, HardMode), Set(true, false), Set(1, 2, 3, 4, 5, UNBOUNDED))
+    initWith(Set(Fixed), Set(SoftMode, HardMode), Set(true, false), Set(1, 2, 3, 4, 5, LONG_FINITE, UNBOUNDED))
 
-  // Fixed init covering complete-guarantee regime: bounded toSeq OR headEnabled == true
+  // Fixed init covering complete-guarantee regime: headEnabled == true OR toSeq <= TAIL_EXHAUSTIVE_LIMIT (so toSeq - gsiMax <= TAIL_EXHAUSTIVE_LIMIT)
   action initFixedGuaranteed: bool = {
     nondet h = Set(true, false).oneOf()
-    val toOpts = if (h) Set(1, 2, 3, 4, 5, UNBOUNDED) else Set(1, 2, 3, 4, 5)
+    val toOpts = if (h) Set(1, 2, 3, 4, 5, LONG_FINITE, UNBOUNDED) else Set(1, 2, 3)
     initWith(Set(Fixed), Set(SoftMode, HardMode), Set(h), toOpts)
   }
 
@@ -289,7 +292,7 @@ module delete_gsi_lag {
       gsiMax' = gMax,
       fwdCursor' = gMax + 1,
       fwdConsecAbsent' = 0,
-      fwdDone' = (not(needsForwardProbe(ver, headEnabled, toSeq)) or gMax >= N),
+      fwdDone' = (not(needsForwardProbe(ver, headEnabled, toSeq, gMax)) or gMax >= effTo),
       phase' = if (ver == CurrentGsiOnly) ReadyToExecute else GsiDone,
       ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
       initSt' = initSt, st' = st, visible' = visible, failReason' = failReason,
@@ -362,7 +365,7 @@ module delete_gsi_lag {
   action beginProbing: bool = all {
     phase == HeadDone,
     val rem = remainingStatic(ver, headEnabled, toSeq, gsiMin, gsiMax, gsiObserved, headSeq, checked, pendingUnknown)
-    val hasFwd = forwardProbeActive(ver, headEnabled, toSeq, fwdDone, fwdCursor)
+    val hasFwd = forwardProbeActive(ver, headEnabled, toSeq, gsiMax, fwdDone, fwdCursor)
     all {
       phase' = if (rem.size() == 0 and not(hasFwd)) ReadyToExecute else Probing,
       ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
@@ -419,7 +422,7 @@ module delete_gsi_lag {
     all {
       phase == Probing,
       rem.size() == 0,
-      forwardProbeActive(ver, headEnabled, toSeq, fwdDone, fwdCursor),
+      forwardProbeActive(ver, headEnabled, toSeq, gsiMax, fwdDone, fwdCursor),
       not(pendingUnknown.contains(fwdCursor)),
       ver == NoBudgetCap or strongReads < MAX_STRONG_READS,
       nondet isUnknown = (if (flaky) Set(false, true) else Set(false)).oneOf()
@@ -441,7 +444,7 @@ module delete_gsi_lag {
           else pendingUnknown,
         fwdCursor' = if (advanceCursor) s + 1 else s,
         fwdConsecAbsent' = if (advanceCursor) nextConsec else fwdConsecAbsent,
-        fwdDone' = (stopNow or (advanceCursor and s >= N)),
+        fwdDone' = (stopNow or (advanceCursor and s >= effectiveTo(toSeq))),
         caughtTailLag' = (caughtTailLag or foundLive),
         ver' = ver, mode' = mode, headEnabled' = headEnabled, toSeq' = toSeq, flaky' = flaky,
         initSt' = initSt, st' = st, visible' = visible, phase' = phase, failReason' = failReason,
@@ -467,7 +470,7 @@ module delete_gsi_lag {
     val isTail = s > gsiMax
     val isHole = gsiMin > 0 and s > gsiMin and s < gsiMax
     val isPrefix = gsiMin > 1 and s < gsiMin
-    val isFwdCur = forwardProbeActive(ver, headEnabled, toSeq, fwdDone, fwdCursor) and s == fwdCursor
+    val isFwdCur = forwardProbeActive(ver, headEnabled, toSeq, gsiMax, fwdDone, fwdCursor) and s == fwdCursor
     val nextConsec = if (not(stillUnknown) and rowState == Absent) fwdConsecAbsent + 1 else 0
     val stopFwd = isFwdCur and not(stillUnknown) and rowState == Absent and nextConsec >= CONSECUTIVE_ABSENT_STOP
     all {
@@ -479,7 +482,7 @@ module delete_gsi_lag {
       pendingUnknown' = if (stillUnknown) pendingUnknown else pendingUnknown.exclude(Set(s)),
       fwdCursor' = if (isFwdCur and not(stillUnknown)) s + 1 else fwdCursor,
       fwdConsecAbsent' = if (isFwdCur and not(stillUnknown)) nextConsec else fwdConsecAbsent,
-      fwdDone' = if (isFwdCur and not(stillUnknown)) (stopFwd or s >= N) else fwdDone,
+      fwdDone' = if (isFwdCur and not(stillUnknown)) (stopFwd or s >= effectiveTo(toSeq)) else fwdDone,
       caughtTailLag' = (caughtTailLag or (foundLive and isTail)),
       caughtHoleLag' = (caughtHoleLag or (foundLive and isHole)),
       caughtPrefixLag' = (caughtPrefixLag or (foundLive and isPrefix)),
@@ -493,7 +496,7 @@ module delete_gsi_lag {
   // Step 3d: Probing finishes cleanly when all targets resolved and no pendingUnknown
   action finishProbing: bool = {
     val rem = remainingStatic(ver, headEnabled, toSeq, gsiMin, gsiMax, gsiObserved, headSeq, checked, pendingUnknown)
-    val hasFwd = forwardProbeActive(ver, headEnabled, toSeq, fwdDone, fwdCursor)
+    val hasFwd = forwardProbeActive(ver, headEnabled, toSeq, gsiMax, fwdDone, fwdCursor)
     all {
       phase == Probing,
       rem.size() == 0,
@@ -536,7 +539,7 @@ module delete_gsi_lag {
   // Step 3f: Fail cleanly on total strong-read budget cap exhaustion
   action failOnBudgetCap: bool = {
     val rem = remainingStatic(ver, headEnabled, toSeq, gsiMin, gsiMax, gsiObserved, headSeq, checked, pendingUnknown)
-    val hasFwd = forwardProbeActive(ver, headEnabled, toSeq, fwdDone, fwdCursor)
+    val hasFwd = forwardProbeActive(ver, headEnabled, toSeq, gsiMax, fwdDone, fwdCursor)
     all {
       phase == Probing,
       ver != NoBudgetCap,
@@ -617,16 +620,22 @@ module delete_gsi_lag {
     phase == Succeeded implies
       nums.forall(s => (s <= toSeq) implies st.get(s) != Live)
 
-  // I1-dense (for unbounded toSeq with headEnabled == false):
+  // I1-dense (for headEnabled == false and toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT):
   // Holds whenever there is no multi-Absent gap (>= CONSECUTIVE_ABSENT_STOP) separating gsiMax from a hidden Live row.
-  pure def hasWideAbsentGapAfter(m: int -> RowSt, start: int): bool =
+  pure def hasWideAbsentGapAfter(m: int -> RowSt, start: int, upper: int): bool =
     nums.exists(a =>
-      a >= start and a + 1 <= N and m.get(a) == Absent and m.get(a + 1) == Absent
-      and nums.exists(b => b > a + 1 and m.get(b) == Live)
+      a >= start and a + 1 <= upper and m.get(a) == Absent and m.get(a + 1) == Absent
+      and nums.exists(b => b > a + 1 and b <= upper and m.get(b) == Live)
+    )
+
+  pure def hasWideAbsentGapForHardAfter(m: int -> RowSt, start: int, upper: int): bool =
+    nums.exists(a =>
+      a >= start and a + 1 <= upper and m.get(a) == Absent and m.get(a + 1) == Absent
+      and nums.exists(b => b > a + 1 and b <= upper and isEligibleForHard(m.get(b)))
     )
 
   val noLaggingLiveMissedDense: bool =
-    (phase == Succeeded and not(not(headEnabled) and toSeq > N and hasWideAbsentGapAfter(initSt, gsiMax + 1))) implies
+    (phase == Succeeded and not(not(headEnabled) and (toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT) and hasWideAbsentGapAfter(initSt, gsiMax + 1, effectiveTo(toSeq)))) implies
       nums.forall(s => (s <= toSeq) implies st.get(s) != Live)
 
   // I2 (no exclusions on HardMode in guaranteed regime):
@@ -634,6 +643,18 @@ module delete_gsi_lag {
   // the true highest such row H is now Tombstone and every lower eligible row is now Absent.
   val tombstoneAtTrueHighest: bool =
     (phase == Succeeded and mode == HardMode) implies {
+      val initEligible = nums.filter(s => s <= toSeq and isEligibleForHard(initSt.get(s)))
+      if (initEligible.size() == 0) st == initSt
+      else {
+        val trueHigh = maxOfSet(initEligible)
+        st.get(trueHigh) == Tombstone
+          and initEligible.forall(s => (s < trueHigh) implies st.get(s) == Absent)
+      }
+    }
+
+  // I2-dense (for HardMode across all toSeq including headEnabled == false and toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT):
+  val tombstoneAtTrueHighestDense: bool =
+    (phase == Succeeded and mode == HardMode and not(not(headEnabled) and (toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT) and hasWideAbsentGapForHardAfter(initSt, gsiMax + 1, effectiveTo(toSeq)))) implies {
       val initEligible = nums.filter(s => s <= toSeq and isEligibleForHard(initSt.get(s)))
       if (initEligible.size() == 0) st == initSt
       else {
@@ -700,7 +721,10 @@ module delete_gsi_lag {
     phase == Succeeded and headEnabled and toSeq == UNBOUNDED and usedHeadBound and caughtTailLag
 
   val wForwardProbeUsed: bool =
-    phase == Succeeded and not(headEnabled) and toSeq == UNBOUNDED and usedForwardProbe and caughtTailLag
+    phase == Succeeded and not(headEnabled) and (toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT) and usedForwardProbe and caughtTailLag
+
+  val wFiniteForwardProbeUsed: bool =
+    phase == Succeeded and not(headEnabled) and toSeq <= LONG_FINITE and (toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT) and usedForwardProbe and caughtTailLag
 
   val wUnknownRetriedAndRecovered: bool =
     phase == Succeeded and retriedUnknown

@@ -218,27 +218,16 @@ final class WriteJournalDaoImpl(
       persistenceId: PersistenceId,
       toSequenceNr: SequenceNumber
   ): Source[Long, NotUsed] = {
+    if (toSequenceNr.value <= 0L) return Source.single(0L)
     if (!pluginConfig.softDeleted) {
       hardDeleteCapability match {
         case Some(capability) =>
-          // The rows to delete are read through the driver that the factory made, before any wrapper, in one
-          // paginated traversal of the index, together with the base table keys that the index returned for
-          // them (design 5.8 of PPD 2.0.0, stage 4b-1; the lower-delete decision of PR #1077).
-          return capability
-            .getJournalRowsWithKeys(persistenceId, toSequenceNr)
+          return DeleteDiscovery
+            .resolveHardDeleteObserved(pluginContext, journalRowDriver, capability, persistenceId, toSequenceNr)
             .flatMapConcat { observed =>
-              // A body-carrying soft-deleted row is not part of a hard delete and does not make its number
-              // observed; an empty tombstone that an earlier hard delete left is a candidate, so that the
-              // delete converges on the one tombstone of the highest sequence number (design 5.8 of PPD 2.0.0,
-              // M11).
               val rows = observed.filter(keyed => !keyed.deleted || !keyed.carriesBody)
-              if (rows.isEmpty)
-                Source.single(0L)
+              if (rows.isEmpty) Source.single(0L)
               else {
-                // The key set of the chosen highest number is collected from the whole traversal, before
-                // the filter above: a body-carrying soft row of that number can hold the surviving copy of
-                // the event, so its key joins the keys that the strong read and the confirmation plan work
-                // on, while its number stays ineligible on its own (the indexed-soft decision of PR #1077).
                 val highest     = rows.map(_.sequenceNumber.value).max
                 val highestRows = observed.filter(_.sequenceNumber.value == highest)
                 hardDeleteBy(capability, persistenceId, rows, highestRows)
@@ -249,16 +238,11 @@ final class WriteJournalDaoImpl(
     }
     val journalRows = journalRowDriver.getJournalRows(persistenceId, toSequenceNr, deleted = false)
     if (pluginConfig.softDeleted) {
-      journalRows
-        .flatMapConcat { rows =>
-          // A soft delete rewrites existing journal rows. It must not go through the JournalHead path: the journal
-          // condition (the row must not exist yet) would fail, and the head must not move on a delete.
-          putJournalRows(rows.map(_.withDeleted), withHead = false)
-        }.withAttributes(logLevels)
+      DeleteDiscovery
+        .resolveSoftDeleteRows(pluginContext, journalRowDriver, journalRows, persistenceId, toSequenceNr)
+        .flatMapConcat(rows => putJournalRows(rows.map(_.withDeleted), withHead = false))
+        .withAttributes(logLevels)
     } else {
-      // A driver may answer the read with a source that completes without any element (Source.empty) instead of
-      // one empty sequence. The hard delete of an empty range still counts 0 and succeeds, without calling a
-      // delete flow (design 5.8 of PPD 2.0.0, L1).
       journalRows
         .flatMapConcat(rows => deleteBy(persistenceId, rows.map(_.sequenceNumber)))
         .orElse(Source.single(0L))

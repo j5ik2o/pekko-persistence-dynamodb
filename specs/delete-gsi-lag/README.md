@@ -8,7 +8,7 @@
 
 | ファイル | 役割 |
 | :--- | :--- |
-| `delete_gsi_lag.qnt` | 状態機械本体（修正版 `Fixed`、現行不具合再現 `CurrentGsiOnly`、および 6 種の設計ミュータント、不変条件 8 本、witness 15 本） |
+| `delete_gsi_lag.qnt` | 状態機械本体（修正版 `Fixed`、現行不具合再現 `CurrentGsiOnly` + 設計ミュータント 6 種の計 7 ミュータント、不変条件 9 `val`、witness 16 `val`） |
 | `delete_gsi_lag_test.qnt` | 決定論的シナリオテスト 9 本（Shape A 末尾ラグ、Shape B 中間穴ラグ、hard delete tombstone、soft 行保護、`JournalHead` 上限、forward probe、head 読み失敗、現行不具合再現、範囲外不変） |
 | `ci-runs.txt` | `tools/quint-check-specs.sh` が実行する `quint run` 一覧（固定シード・サンプル数・不変条件・witness・負の対照 8 本） |
 
@@ -27,14 +27,15 @@
 
 ## モデルの検査範囲・上限とモデル化しないもの
 
-- **検査ドメイン**: `N = 5`（シーケンス番号 `1..5`）、`UNBOUNDED = 99`（`Long.MaxValue` 相当）、`CONSECUTIVE_ABSENT_STOP = 2`、`MAX_STRONG_READS = 6`、`MAX_UNKNOWN_RETRIES = 2`。
+- **検査ドメイン**: `N = 5`（シーケンス番号 `1..5`）、`LONG_FINITE = 8`（`N` を超える有限 `toSeq`）、`UNBOUNDED = 99`（`Long.MaxValue` 相当）、`TAIL_EXHAUSTIVE_LIMIT = 3`、`CONSECUTIVE_ABSENT_STOP = 2`、`MAX_STRONG_READS = 6`、`MAX_UNKNOWN_RETRIES = 2`。
 - **モデル化しないもの**:
   - 物理キーの複数コピー（current key + legacy key）と `TransactWriteItems` の競合再試行（`specs/hard-delete-highest/` で検証済み）。
+  - `PREFIX_EXHAUSTIVE_LIMIT`（=16）を超える大規模プレフィックスに対する `Soft`/`Tombstone` 即停止最適化（`N = 5 < 16` のため本モデルでは先頭プレフィックスを全件確認する。大規模プレフィックス即停止は Scala の PBT・単体テストで検証する）。
   - 実行中に別ノードから並行書き込みが発生するケース（Pekko Persistence は同一 `persistenceId` の書き込みと削除を直列化する）。
   - 異なる `PartitionKeyResolver` / `SortKeyResolver` 混在による導出不能キー（`docs/known-gaps.md` L24 と同じ前提外）。
-- **`headEnabled == false` かつ `toSeq == UNBOUNDED` の境界**:
-  - `initFixedGuaranteed`（有界 `toSeq` または `headEnabled == true`）では、全 7 不変条件（`noLaggingLiveMissed` を含む）が**除外なし**で成立する。
-  - `headEnabled == false` かつ `toSeq == UNBOUNDED` の場合のみ、`gsiMax` より後に `CONSECUTIVE_ABSENT_STOP` 個以上の連続 `Absent`（シリアライズ拒否等の欠番）を挟んだ先の遅延行は forward probe が手前で停止する（`noLaggingLiveMissedDense` で境界を明示）。
+- **`headEnabled == false` かつ `toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT` の境界**:
+  - `initFixedGuaranteed`（`headEnabled == true` または `toSeq - gsiMax <= TAIL_EXHAUSTIVE_LIMIT`）では、全 7 不変条件（`noLaggingLiveMissed`・`tombstoneAtTrueHighest` を含む）が**除外なし**で成立する。
+  - `headEnabled == false` かつ `toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT`（`Long.MaxValue` に限らず、`toSeq - gsiMax > 64` となる有限 `toSeq` を含む）の場合のみ、`gsiMax` より後に `CONSECUTIVE_ABSENT_STOP` 個以上の連続 `Absent`（シリアライズ拒否等の欠番）を挟んだ先の遅延行は forward probe が手前で停止し得る（`noLaggingLiveMissedDense`・`tombstoneAtTrueHighestDense` で境界を明示し全域検査する）。
 
 ## 検証コマンド
 

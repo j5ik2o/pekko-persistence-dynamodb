@@ -34,6 +34,7 @@ DynamoDB の GSI は結果整合であり、`ConsistentRead = true` を指定で
   - `DeleteStrongRowReads`:
     - `readRowForDeleteStrongly(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): Source[DeleteStrongRowResult, NotUsed]`
     - `highestSequenceNrUpTo(persistenceId: PersistenceId, toSequenceNr: SequenceNumber): Source[Option[Long], NotUsed]`（GSI `sequence-nr <= toSequenceNr`, `deleted = None`, `limit = 1`, `scanForward = false` の 1 RCU クエリ）
+- `DeleteStrongRowReads` を新設し、既存の `StrongRowReads.readRowStrongly` を再利用しない理由: `StrongRowReads.readRowStrongly` は `deleted = true` の行を `Absent` に潰す（リプレイ用途では未削除行の有無だけ分かればよいため）。削除用途では body 付き `Soft` 行・空 `Tombstone`・`Absent` を厳密に区別する必要があり、特に Hard delete で body 付き `Soft` 行を `Absent` と混同すると PR #1077 の H8（soft 行保護）に違反するため、`Present(rows)` としてデコード済み `JournalRow` と物理 `RowKey` を返す専用メソッドとする。
 - `JournalRowStore`（`final class`）に `private[dynamodb]` メソッドとして上記 2 操作を実装する。
 - `V1JournalRowWriteDriver` および `V2JournalRowWriteDriver`（いずれも `final class`、DAX 構成を含む）が `DeleteStrongRowReads` をミックスインし、`store` へ委譲する。
 
@@ -82,16 +83,17 @@ Phase 1 が全対象を確定して完了した場合のみ、既存の書き込
 
 | ID | 名称 | 定義 | 適用範囲（除外方針） |
 | :--- | :--- | :--- | :--- |
-| I1 | `noLaggingLiveMissed` | `deleteMessages(pid, toSeq)` が成功したとき、`1..toSeq` のベーステーブルに `Live` 行が 1 件も残らない。 | **除外なし**: `head.enabled = true`（任意 `toSeq`）および有界 `toSeq`（`toSeq - gsiMax <= TAIL_EXHAUSTIVE_LIMIT`）。※例外境界は下記注記 |
-| I1-dense | `noLaggingLiveMissedDense` | `head.enabled = false` かつ非有界 `toSeq`（`Long.MaxValue`）でも、`gsiMax` より後に `CONSECUTIVE_ABSENT_STOP` 個以上の連続 `Absent` 欠番を挟まない限り、成功時に `Live` 行が 1 件も残らない。 | `head.enabled = false` + 非有界 `toSeq` の全域 |
+| I1 | `noLaggingLiveMissed` | `deleteMessages(pid, toSeq)` が成功したとき、`1..toSeq` のベーステーブルに `Live` 行が 1 件も残らない。 | **除外なし**: `head.enabled = true`（任意 `toSeq`）および `toSeq - gsiMax <= TAIL_EXHAUSTIVE_LIMIT`（既定 64）。※例外境界は下記注記 |
+| I1-dense | `noLaggingLiveMissedDense` | `head.enabled = false` かつ `toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT`（有限 `toSeq`・`Long.MaxValue` 双方を含む）でも、`gsiMax` より後に `CONSECUTIVE_ABSENT_STOP` 個以上の連続 `Absent` 欠番を挟まない限り、成功時に `Live` 行が 1 件も残らない。 | `head.enabled = false` + `toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT` を含む全域 |
 | I2 | `tombstoneAtTrueHighest` | Hard delete（`HardDeleteTombstone` 有効）が成功したとき、`1..toSeq` に適格行（`Live` または `Tombstone`）が存在すればその真の最大番号 `H` が `Tombstone` として残り、`H` 未満の適格行はすべて `Absent` になる。適格行が無ければテーブルは不変。 | **除外なし**（I1 と同範囲の Hard delete 全域） |
+| I2-dense | `tombstoneAtTrueHighestDense` | Hard delete で `head.enabled = false` かつ `toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT` でも、`gsiMax` より後に `CONSECUTIVE_ABSENT_STOP` 個以上の連続 `Absent` 欠番を挟んだ適格行がない限り、真の最大番号 `H` が `Tombstone` として残り下位適格行が全削除される。 | Hard delete 全域（`toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT` を含む） |
 | I3 | `softBodyAndRangePreserved` | 既存の body 付き `Soft` 行は決して削除・tombstone 化されず、`sequenceNr > toSeq` の行は一切変更されない。Soft delete では `Live` 行が `Absent` や `Tombstone` にならない。 | **除外なし**（全経路・全入力） |
 | I4 | `noUnresolvedUnknownOnSuccess` | 成功終了時に `Unknown` のまま未確定なシーケンス番号が 0 件である。 | **除外なし**（全経路・全入力） |
 | I5 | `noMutationOnDiscoveryFailure` | Phase 1（Discovery）が `headReadFailed` / `unknownCap` / `budgetCap` で失敗したとき、ベーステーブルの状態は呼び出し前と完全一致する。 | **除外なし**（全経路・全入力） |
 | I6 | `boundedStrongReads` | 1 回の `deleteMessages` で発行する強い読み取り回数は常に `MAX_STRONG_READS` 以下である。 | **除外なし**（全経路・全入力） |
 | I7 | `boundedUnknownRetries` | 1 回の `deleteMessages` での `Unknown` 再試行回数は常に `MAX_UNKNOWN_RETRIES` 以下である。 | **除外なし**（全経路・全入力） |
 
-**物理的境界の明示（隠さない除外）**: `head.enabled = false` かつ `toSequenceNr = Long.MaxValue` の組み合わせでは、DynamoDB ベーステーブルのパーティションキーが `persistenceId` の範囲検索を持たないため、`gsiMax` より先に `CONSECUTIVE_ABSENT_STOP`（2 件）以上の連続した未書込欠番（シリアライズ拒否等）を挟んだ遅延行を点 `GetItem` だけで無限探索することはできない。この境界を I1-dense として分離し、`head.enabled = true` または有界 `toSequenceNr` の利用で完全に閉じられることを明記する。
+**物理的境界の明示（隠さない除外）**: `head.enabled = false` かつ `toSequenceNr - gsiMax > TAIL_EXHAUSTIVE_LIMIT`（既定 64、`Long.MaxValue` に限らず有限 `toSequenceNr` も含む）の組み合わせでは、DynamoDB ベーステーブルのパーティションキーが `persistenceId` の範囲検索を持たないため、`gsiMax` より先に `CONSECUTIVE_ABSENT_STOP`（2 件）以上の連続した未書込欠番（シリアライズ拒否等）を挟んだ遅延行を点 `GetItem` だけで無限探索することはできない。この境界では Soft delete だけでなく Hard delete でも真の最大番号へ tombstone を置けない場合があり得るため、I1-dense および I2-dense として明示的に分離し、`head.enabled = true` または `toSequenceNr - gsiMax <= TAIL_EXHAUSTIVE_LIMIT` で完全に閉じられることを明記する。
 
 ## 4. PBT（性質ベーステスト）の性質と除外なし方針
 
@@ -100,7 +102,7 @@ Phase 1 が全対象を確定して完了した場合のみ、既存の書き込
 - **除外なし方針**: 生成器から「不都合な入力」（空 GSI、中間穴、連続欠番、既存 `Soft` 行、既存 `Tombstone` 行、`flaky` な `Unknown` 応答、レガシーキー二重コピー、`toSequenceNr = 0 / -1 / Long.MaxValue`）を原則として除外しない。
 - **性質一覧**:
   1. `P1_noLaggingLiveMissed`: 任意のベーステーブル状態（`Live`/`Soft`/`Tombstone`/`Absent` の任意配列）と任意の GSI 遅延マスク、`headEnabled ∈ {true, false}`、有界 `toSeq`（または `headEnabled = true` 時の `Long.MaxValue`）について、成功後に `1..toSeq` の `Live` 行が 0 件であること（I1）。
-  2. `P2_unboundedNoHeadDenseTail`: `headEnabled = false` かつ `toSeq = Long.MaxValue` で、連続 `Absent` が `CONSECUTIVE_ABSENT_STOP` 未満の任意ケースで成功後に `Live` 行が 0 件であること（I1-dense）。また、連続 `Absent >= CONSECUTIVE_ABSENT_STOP` の境界入力では `MAX_STRONG_READS` を超えずに停止し、範囲外・Soft 行を壊さないこと（I3, I6）。
+  2. `P2_unboundedNoHeadDenseTail`: `headEnabled = false` かつ `toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT`（`Long.MaxValue` および `toSeq - gsiMax > 64` となる有限 `toSeq` の双方）で、連続 `Absent` が `CONSECUTIVE_ABSENT_STOP` 未満の任意ケースで成功後に `Live` 行が 0 件であること（I1-dense）および Hard delete で真の最大番号へ `Tombstone` が残ること（I2-dense）。また、連続 `Absent >= CONSECUTIVE_ABSENT_STOP` の境界入力では `MAX_STRONG_READS` を超えずに停止し、範囲外・Soft 行を壊さないこと（I3, I6）。
   3. `P3_hardDeleteTrueHighestTombstone`: Hard delete 成功後、真の最大適格番号に `Tombstone` が残り、下位適格行が全削除され、body 付き `Soft` 行が完全保持されること（I2, I3）。
   4. `P4_failClosedOnFaultOrBudget`: `Unknown` 注入または `MAX_STRONG_READS` 超過時に、未確定のまま成功せず必ず失敗し、かつベーステーブルが 1 バイトも変更されないこと（I4, I5, I6, I7）。
   5. `P5_idempotency`: 同じ `toSequenceNr` で `deleteMessages` を連続 2 回実行しても、2 回目が成功し状態が収束すること。
@@ -156,8 +158,8 @@ Phase 1 が全対象を確定して完了した場合のみ、既存の書き込
 `specs/delete-gsi-lag/delete_gsi_lag.qnt` および `delete_gsi_lag_test.qnt` を `bash tools/quint-check-specs.sh` で検証する。
 
 - 修正設計 `Fixed`（`initFixedGuaranteed`、10,000 サンプル）: 全 7 不変条件（I1, I2, I3, I4, I5, I6, I7）が除外なしで PASS、全 14 witness 到達。
-- 修正設計 `Fixed` 全域（`init`、10,000 サンプル、`headEnabled = false` + `UNBOUNDED` 含む）: `noLaggingLiveMissedDense` および I3〜I7 が PASS、`wForwardProbeUsed` を含む全 witness 到達。
-- 負の対照（ミュータント 8 実行）:
+- 修正設計 `Fixed` 全域（`init`、10,000 サンプル、`headEnabled = false` + `toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT` の有限 `toSeq`・`UNBOUNDED` 双方を含む）: `noLaggingLiveMissedDense`・`tombstoneAtTrueHighestDense` および I3〜I7 が PASS、`wForwardProbeUsed`・`wFiniteForwardProbeUsed` を含む全 witness 到達。
+- 負の対照（ミュータント 7 `Ver`・8 実行）:
   - `CurrentGsiOnly`（現行 #1070 の不具合再現）: `noLaggingLiveMissed` および `tombstoneAtTrueHighest` の双方で `[violation]` + `[State 1]` + exit 1。
   - `UnknownAsAbsent`: `noLaggingLiveMissed` で `[violation]` + `[State 1]` + exit 1。
   - `NoHeadBound`: `noLaggingLiveMissed` で `[violation]` + `[State 1]` + exit 1。
