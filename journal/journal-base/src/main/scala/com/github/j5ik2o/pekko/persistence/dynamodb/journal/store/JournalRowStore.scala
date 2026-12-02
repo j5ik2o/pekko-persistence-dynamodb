@@ -33,6 +33,10 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{
   JournalHeadConfig
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
+  DeleteStrongRowBatchReads,
+  DeleteStrongRowBatchResult,
+  DeleteStrongRowReads,
+  DeleteStrongRowResult,
   KeyedJournalRow,
   PersistenceIdWithSeqNr,
   StrongRowState
@@ -198,6 +202,242 @@ final class JournalRowStore(
       }
   }
 
+  private[dynamodb] def asDeleteStrongRowReads: DeleteStrongRowReads =
+    new DeleteStrongRowReads with DeleteStrongRowBatchReads {
+      override private[dynamodb] def readRowForDeleteStrongly(
+          persistenceId: PersistenceId,
+          sequenceNumber: SequenceNumber
+      ): Source[DeleteStrongRowResult, NotUsed] =
+        JournalRowStore.this.readRowForDeleteStrongly(persistenceId, sequenceNumber)
+
+      override private[dynamodb] def readRowsForDeleteStrongly(
+          persistenceId: PersistenceId,
+          sequenceNumbers: Vector[SequenceNumber]
+      ): Source[DeleteStrongRowBatchResult, NotUsed] =
+        JournalRowStore.this.readRowsForDeleteStrongly(persistenceId, sequenceNumbers)
+
+      override private[dynamodb] def highestSequenceNrUpTo(
+          persistenceId: PersistenceId,
+          toSequenceNr: SequenceNumber
+      ): Source[Option[Long], NotUsed] =
+        JournalRowStore.this.highestSequenceNrUpTo(persistenceId, toSequenceNr)
+
+      override private[dynamodb] def getDeletedSequenceNumbersInRange(
+          persistenceId: PersistenceId,
+          fromSequenceNr: SequenceNumber,
+          toSequenceNr: SequenceNumber
+      ): Source[Set[Long], NotUsed] =
+        JournalRowStore.this.getDeletedSequenceNumbersInRange(persistenceId, fromSequenceNr, toSequenceNr)
+    }
+
+  /** Strongly consistent read of one sequence number for `deleteMessages` lag discovery (#1070). Checks both the
+    * current key and any derivable legacy key; returns all matching decoded rows with their physical keys. If any key
+    * read fails or returns an unclassifiable item, the whole result is `Unknown` so no copy is silently skipped.
+    */
+  private[dynamodb] def readRowForDeleteStrongly(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber
+  ): Source[DeleteStrongRowResult, NotUsed] = {
+    val keys = (keyOf(persistenceId, sequenceNumber) +: legacyKeyOf(persistenceId, sequenceNumber).toVector).distinct
+    Source(keys)
+      .flatMapMerge(
+        keys.size,
+        key =>
+          run(Operation.Get(schema.table, key, consistentRead = true), readBackoffConfig)
+            .map {
+              case OperationResult.Item(item) => classifyDeleteRead(persistenceId, sequenceNumber, key, item)
+              case _                          => DeleteStrongRowResult.Unknown(None)
+            }
+            .recover { case NonFatal(ex) => DeleteStrongRowResult.Unknown(Some(ex)) }
+      )
+      .fold(DeleteStrongRowResult.Absent: DeleteStrongRowResult) { (acc, result) =>
+        (acc, result) match {
+          case (u: DeleteStrongRowResult.Unknown, _) => u
+          case (_, u: DeleteStrongRowResult.Unknown) => u
+          case (DeleteStrongRowResult.Present(a), DeleteStrongRowResult.Present(b)) =>
+            DeleteStrongRowResult.Present(a ++ b)
+          case (p: DeleteStrongRowResult.Present, DeleteStrongRowResult.Absent) => p
+          case (DeleteStrongRowResult.Absent, p: DeleteStrongRowResult.Present) => p
+          case (DeleteStrongRowResult.Absent, DeleteStrongRowResult.Absent)     => DeleteStrongRowResult.Absent
+        }
+      }
+  }
+
+  /** One bounded strong batch round. Unprocessed keys and failed or malformed responses become Unknown; only a key that
+    * was neither returned nor marked unprocessed is conclusively Absent. Retry limits belong to DeleteDiscovery, so
+    * this method deliberately bypasses the store's read-backoff loop and accounts for exactly one adapter call.
+    */
+  private[dynamodb] def readRowsForDeleteStrongly(
+      persistenceId: PersistenceId,
+      sequenceNumbers: Vector[SequenceNumber]
+  ): Source[DeleteStrongRowBatchResult, NotUsed] = {
+    if (
+      sequenceNumbers.isEmpty || sequenceNumbers.size > DeleteStrongRowBatchReads.MaxSequenceNumbers ||
+      sequenceNumbers.map(_.value).distinct.size != sequenceNumbers.size
+    ) {
+      Source.failed(
+        new IllegalArgumentException(
+          s"a delete discovery batch needs 1 to ${DeleteStrongRowBatchReads.MaxSequenceNumbers} distinct sequence numbers"
+        )
+      )
+    } else {
+      val keysBySeq = sequenceNumbers.map { sequenceNumber =>
+        sequenceNumber.value ->
+        (keyOf(persistenceId, sequenceNumber) +: legacyKeyOf(persistenceId, sequenceNumber).toVector).distinct
+          .map(canonicalDeleteKey)
+      }
+      val keys         = keysBySeq.flatMap(_._2).distinct
+      val requestedSet = keys.toSet
+      def unknown(cause: Option[Throwable]): DeleteStrongRowBatchResult =
+        DeleteStrongRowBatchResult(
+          sequenceNumbers.map(_.value -> (DeleteStrongRowResult.Unknown(cause): DeleteStrongRowResult)),
+          requestedSet
+        )
+      val operation = Operation.BatchGet(schema.table, keys, consistentRead = true)
+      val source    = Try(adapter.run(operation)).fold(ex => Source.failed(ex), identity)
+      source
+        .map {
+          case OperationResult.BatchItems(items, unprocessed) =>
+            val keyedItems = items.map(item => schema.tableSpec.keyOf(item).map(key => canonicalDeleteKey(key) -> item))
+            val unprocessedKeys = unprocessed.map(canonicalDeleteKey)
+            val valid =
+              keyedItems.forall(_.isRight) &&
+              keyedItems.flatMap(_.toOption).map(_._1).forall(requestedSet.contains) &&
+              keyedItems.flatMap(_.toOption).map(_._1).distinct.size == items.size &&
+              unprocessedKeys.forall(requestedSet.contains) &&
+              unprocessedKeys.distinct.size == unprocessedKeys.size
+            if (!valid) {
+              unknown(Some(new IllegalStateException("BatchGetItem returned an invalid or duplicate journal key")))
+            } else {
+              val itemsByKey     = keyedItems.flatMap(_.toOption).toMap
+              val unprocessedSet = unprocessedKeys.toSet
+              val results = keysBySeq.map { case (seq, physicalKeys) =>
+                val states = physicalKeys.map { key =>
+                  if (unprocessedSet.contains(key)) {
+                    DeleteStrongRowResult.Unknown(
+                      Some(new IllegalStateException(s"BatchGetItem left journal key $key unprocessed"))
+                    )
+                  } else {
+                    classifyDeleteRead(persistenceId, SequenceNumber(seq), key, itemsByKey.get(key))
+                  }
+                }
+                seq -> combineDeleteReads(states)
+              }
+              DeleteStrongRowBatchResult(results, requestedSet)
+            }
+          case _ => unknown(None)
+        }
+        .recover { case NonFatal(ex) => unknown(Some(ex)) }
+    }
+  }
+
+  private def canonicalDeleteKey(key: RowKey): RowKey = RowKey(key.table, key.values.sorted)
+
+  private def classifyDeleteRead(
+      persistenceId: PersistenceId,
+      sequenceNumber: SequenceNumber,
+      key: RowKey,
+      item: Option[AttributeMap]
+  ): DeleteStrongRowResult =
+    item match {
+      case Some(values) =>
+        val storedId  = values.get(schema.persistenceId).collect { case DdbValue.Str(value) => value }
+        val storedSeq = values.get(schema.sequenceNr).collect { case DdbValue.Num(value) => value.toLong }
+        (storedId, storedSeq) match {
+          case (Some(id), Some(seq)) if id == persistenceId.asString && seq == sequenceNumber.value =>
+            rowCodec.decode(values) match {
+              case Right(row) => DeleteStrongRowResult.Present(Vector(row -> key))
+              case Left(error) =>
+                DeleteStrongRowResult.Unknown(
+                  Some(
+                    new IllegalStateException(
+                      s"cannot decode journal row of $persistenceId at $sequenceNumber: $error"
+                    )
+                  )
+                )
+            }
+          case (Some(_), Some(_)) => DeleteStrongRowResult.Absent
+          case _                  => DeleteStrongRowResult.Unknown(None)
+        }
+      case None => DeleteStrongRowResult.Absent
+    }
+
+  private def combineDeleteReads(results: Vector[DeleteStrongRowResult]): DeleteStrongRowResult =
+    results.collectFirst { case unknown: DeleteStrongRowResult.Unknown => unknown }.getOrElse {
+      val rows = results.flatMap {
+        case DeleteStrongRowResult.Present(values) => values
+        case _                                     => Vector.empty
+      }
+      if (rows.nonEmpty) DeleteStrongRowResult.Present(rows) else DeleteStrongRowResult.Absent
+    }
+
+  /** Highest sequence number visible in the journal rows index up to `toSequenceNr` regardless of `deleted` flag
+    * (1-item reverse GSI query for `deleteMessages` soft-delete anchor discovery, #1070).
+    */
+  private[dynamodb] def highestSequenceNrUpTo(
+      persistenceId: PersistenceId,
+      toSequenceNr: SequenceNumber
+  ): Source[Option[Long], NotUsed] = {
+    val query = Operation.Query(
+      table = schema.table,
+      index = Some(schema.journalRowsIndex),
+      hashKey = schema.persistenceId -> DdbValue.Str(persistenceId.asString),
+      rangeKey = Some(schema.sequenceNr -> SortKeyCondition.Le(DdbValue.Num(BigDecimal(toSequenceNr.value)))),
+      filter = None,
+      limit = Some(1),
+      consistentRead = consistentRead,
+      scanForward = false
+    )
+    run(query, readBackoffConfig).map {
+      case OperationResult.Items(values, _) =>
+        values.headOption
+          .flatMap(_.get(schema.sequenceNr))
+          .collect { case DdbValue.Num(value) => value.toLong }
+      case other =>
+        throw new IllegalStateException(s"unexpected result for a query: $other")
+    }
+  }
+
+  /** Sequence numbers visible in the journal rows index as deleted (`deleted = true`) on every derivable base-table key
+    * within `[fromSequenceNr, toSequenceNr]` (#1070).
+    *
+    * When a persistence id has multiple derivable keys (e.g., current + legacy), a sequence number is included only if
+    * every derivable key for `(persistenceId, seqNr)` was observed as `deleted = true` in the GSI; otherwise
+    * soft-delete discovery strongly reads that sequence number so a lagging `Live` copy on another key is never missed.
+    */
+  private[dynamodb] def getDeletedSequenceNumbersInRange(
+      persistenceId: PersistenceId,
+      fromSequenceNr: SequenceNumber,
+      toSequenceNr: SequenceNumber
+  ): Source[Set[Long], NotUsed] =
+    if (fromSequenceNr.value > toSequenceNr.value) {
+      Source.single(Set.empty[Long])
+    } else {
+      queryPages(readQuery(persistenceId, Some(fromSequenceNr), toSequenceNr, Some(true)), None)
+        .fold(Map.empty[Long, Set[RowKey]]) { (acc, item) =>
+          (
+            item.get(schema.sequenceNr).collect { case DdbValue.Num(value) => value.toLong },
+            schema.tableSpec.keyOf(item).toOption
+          ) match {
+            case (Some(seq), Some(key)) =>
+              acc.updated(seq, acc.getOrElse(seq, Set.empty) + key)
+            case _ =>
+              acc
+          }
+        }
+        .map { deletedKeysBySeq =>
+          deletedKeysBySeq.collect {
+            case (seq, observedKeys) if {
+                  val seqNr = SequenceNumber(seq)
+                  val expectedKeys =
+                    (keyOf(persistenceId, seqNr) +: legacyKeyOf(persistenceId, seqNr).toVector).toSet
+                  expectedKeys.subsetOf(observedKeys)
+                } =>
+              seq
+          }.toSet
+        }
+    }
+
   /** The rows to delete, each with the key of the base table that the journal rows index returned for it (part (i) of
     * the `HardDeleteTombstone` capability, design 5.8 of PPD 2.0.0). The index always projects the keys of the base
     * table, so a row stored under a key that the current resolvers cannot build is still reached.
@@ -260,7 +500,8 @@ final class JournalRowStore(
     val knownKeys: Either[Throwable, Vector[RowKey]] = Try {
       val current = keyOf(persistenceId, sequenceNumber)
       val ordered =
-        (Vector(current) ++ legacyKeyOf(persistenceId, sequenceNumber).toVector ++ keys.toVector).distinct
+        (Vector(current) ++ legacyKeyOf(persistenceId, sequenceNumber).toVector ++ keys.toVector)
+          .distinctBy(key => key.table -> key.values.sorted)
       ordered.foreach { key =>
         if (key.table != schema.table) {
           throw new IllegalArgumentException(

@@ -128,6 +128,10 @@ final class V1ClientAdapter(
       call(client => client.getItemAsync(request), client => client.getItem(request))
         .map(response => V1Responses.item(response.getItem))
 
+    case V1RenderedOperation.BatchGet(request) =>
+      call(client => client.batchGetItemAsync(request), client => client.batchGetItem(request))
+        .map(response => V1Responses.batchGet(request, response))
+
     case V1RenderedOperation.Delete(request) =>
       call(client => client.deleteItemAsync(request), client => client.deleteItem(request))
         .map(_ => OperationResult.Written(1))

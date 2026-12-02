@@ -17,11 +17,13 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1
 
 import com.amazonaws.services.dynamodbv2.model.{
   AttributeValue,
+  BatchGetItemRequest,
   BatchWriteItemRequest,
   ConditionCheck,
   DeleteItemRequest,
   DeleteRequest,
   GetItemRequest,
+  KeysAndAttributes,
   PutItemRequest,
   PutRequest,
   QueryRequest,
@@ -73,6 +75,14 @@ object V1OperationRenderer {
           .withTableName(table.value)
           .withKey(V1AttributeValues.toItem(key))
           .withConsistentRead(Boolean.box(consistentRead))
+      )
+
+    case RenderedOperation.BatchGet(table, keys, consistentRead) =>
+      val attributes = new KeysAndAttributes()
+        .withKeys(keys.map(V1AttributeValues.toItem).asJava)
+        .withConsistentRead(Boolean.box(consistentRead))
+      V1RenderedOperation.BatchGet(
+        new BatchGetItemRequest().withRequestItems(Map(table.value -> attributes).asJava)
       )
 
     case RenderedOperation.Delete(table, key, condition) =>

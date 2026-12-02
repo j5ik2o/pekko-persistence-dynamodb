@@ -435,7 +435,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.quint == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with:
@@ -797,7 +797,7 @@ jobs:
           contains(fromJSON('["success", "skipped"]'), steps.fetch_evaluator.outcome) &&
           steps.check_evaluator.outcome == 'success'
         continue-on-error: ${{ env.QUINT_SEED_ENFORCE != 'true' }}
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           QUINT_FINDINGS: ${{ runner.temp }}/quint-findings
         run: |

@@ -53,6 +53,14 @@ object RenderedOperation {
     override def normalized: RenderedOperation = Get(table, key.sorted, consistentRead)
   }
 
+  private[dynamodb] final case class BatchGet(
+      table: TableName,
+      keys: Vector[AttributeMap],
+      consistentRead: Boolean
+  ) extends RenderedOperation {
+    override def normalized: RenderedOperation = BatchGet(table, keys.map(_.sorted), consistentRead)
+  }
+
   final case class Delete(table: TableName, key: AttributeMap, condition: Option[RenderedExpression])
       extends RenderedOperation {
     override def normalized: RenderedOperation = Delete(table, key.sorted, condition.map(_.normalized))

@@ -25,7 +25,11 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ EncodeError, Operation
 private[dynamodb] object OperationKeys {
 
   def validate(operation: Operation): Either[EncodeError, Unit] = operation match {
-    case Operation.Get(table, key, _)       => check(table, key)
+    case Operation.Get(table, key, _) => check(table, key)
+    case Operation.BatchGet(table, keys, _) =>
+      keys.foldLeft[Either[EncodeError, Unit]](Right(())) { (result, key) =>
+        result.flatMap(_ => check(table, key))
+      }
     case Operation.Delete(table, key, _)    => check(table, key)
     case Operation.Update(table, key, _, _) => check(table, key)
     case Operation.BatchWrite(table, _, deletes) =>

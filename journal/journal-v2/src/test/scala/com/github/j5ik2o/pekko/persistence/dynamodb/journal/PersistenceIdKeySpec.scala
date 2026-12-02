@@ -1469,8 +1469,8 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       val keys     = if (count == 1) Set(occupied) else Set(journalKey(fixed, id, 2), journalKey(before, id, 2))
       keys.size shouldBe count
       val (reads, writes) = trace.span {
-        case _: sdk.GetItemRequest | _: sdk.QueryRequest => true
-        case _                                           => false
+        case _: sdk.GetItemRequest | _: sdk.QueryRequest | _: sdk.BatchGetItemRequest => true
+        case _                                                                        => false
       }
       val strong = reads
         .collect {
@@ -1479,6 +1479,14 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
         }.filter(keys)
       strong.size shouldBe count
       strong.toSet shouldBe keys
+      val discoveryBatches = reads.collect {
+        case r: sdk.BatchGetItemRequest if Option(r.requestItems().get(journalTableName)).exists(_.consistentRead()) =>
+          r.requestItems().get(journalTableName).keys().asScala.map(physicalKey).toVector
+      }
+      discoveryBatches.size shouldBe 1
+      val discoveredHighest = discoveryBatches.flatten.filter(keys)
+      discoveredHighest.size shouldBe count
+      discoveredHighest.toSet shouldBe keys
       if (count == 1) {
         writes.head shouldBe a[sdk.UpdateItemRequest]
         val update = writes.head.asInstanceOf[sdk.UpdateItemRequest]
@@ -1506,7 +1514,13 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       val queries      = hardDeleteCost.getOrElse("Query", 0L)
       queries should be > 0L
       queries should be <= 4L
-      (hardDeleteCost - "Query") shouldBe Map("GetItem" -> count.toLong, confirmation -> 1L)
+      // #1070: one strongly consistent discovery batch covers the GSI-observed rows, followed by `count` GetItem
+      // requests for seq 2 tombstone confirmation.
+      (hardDeleteCost - "Query") shouldBe Map(
+        "BatchGetItem" -> 1L,
+        "GetItem"      -> count.toLong,
+        confirmation   -> 1L
+      )
     }
 
     /** The requests of each operation on `id`: three events, one update, a soft delete of one event, a hard delete of
@@ -1551,8 +1565,9 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       for (twoKeys <- Seq(newRows, oldRows)) {
         twoKeys.extraOver(base)("hardDelete") shouldBe Map(
           "TransactWriteItems" -> 1L,
-          "GetItem"            -> 1L,
-          "UpdateItem"         -> -1L
+          // #1070: discovery remains one BatchGetItem; only tombstone confirmation gains a legacy-key GetItem.
+          "GetItem"    -> 1L,
+          "UpdateItem" -> -1L
         )
       }
       (newRows.extraOver(base) - "hardDelete") shouldBe Map(
@@ -1581,7 +1596,7 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
       val lower     = journalKey(fixed, id, 1)
       val mutations = new java.util.concurrent.ConcurrentLinkedQueue[String]()
       RequestCounter.withRequestHook {
-        case _: sdk.GetItemRequest | _: sdk.QueryRequest => ()
+        case _: sdk.GetItemRequest | _: sdk.QueryRequest | _: sdk.BatchGetItemRequest => ()
         case tx: sdk.TransactWriteItemsRequest =>
           val items = tx.transactItems().asScala
           items.flatMap(i => Option(i.conditionCheck()).map(c => physicalKey(c.key()))) shouldBe Seq(absent)

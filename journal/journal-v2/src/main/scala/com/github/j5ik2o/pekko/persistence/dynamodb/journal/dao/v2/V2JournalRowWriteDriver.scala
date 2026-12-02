@@ -24,15 +24,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb._
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v2.{ V2ClientAdapter, V2OperationRenderer, V2RenderedOperation }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal._
 import com.github.j5ik2o.pekko.persistence.dynamodb.utils.V2ClientUtils
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{
-  HardDeleteTombstone,
-  JournalRowWriteDriver,
-  KeyedJournalRow,
-  OneAttemptLowerDelete,
-  PersistenceIdWithSeqNr,
-  StrongRowReads,
-  StrongRowState
-}
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao._
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head._
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.{ CancellationCodes, JournalRowStore }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.write.WriteRejection
@@ -44,7 +36,6 @@ import software.amazon.awssdk.services.dynamodb.{
 }
 
 import scala.compat.java8.OptionConverters._
-import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ ExecutionContext, Future }
 import scala.jdk.CollectionConverters._
 
@@ -100,6 +91,8 @@ final class V2JournalRowWriteDriver(
     pluginContext,
     new V2ClientAdapter(clientVariant, asyncClient, syncClient, pluginExecutor).forHardDelete
   )
+
+  DeleteStrongRowReads.register(this, store.asDeleteStrongRowReads)
 
   private[dynamodb] def arrangeOneAttemptLowerDelete(): Unit =
     store.lowerDeleteAdapter = Some(oneAttemptLowerDelete)

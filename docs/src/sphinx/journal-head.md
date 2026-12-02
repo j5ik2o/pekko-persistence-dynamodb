@@ -671,6 +671,19 @@ serialization failure keeps that type, and the original exception is its cause.
 DynamoDB Stream of the `JournalHead` table, whichever of soft delete and hard delete is configured, because a head
 that moves on a delete would break the ordering guarantee.
 
+The journal's global secondary index supports eventually consistent reads only, so deletion discovery confirms
+possible index gaps with strongly consistent reads of the base table ([DynamoDB read
+consistency](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html)).
+When `head.enabled = true` but the `JournalHead` item is absent, a tail gap of at most 64 sequence numbers above the
+highest number visible in the index is checked exhaustively. A larger gap fails with `IllegalStateException` before
+any journal row changes; a persistent actor receives `DeleteMessagesFailure`.
+
+This changes the result for a truly empty persistence ID with no head item and no journal rows. A deletion upper bound
+more than 64 above the highest index-visible number previously returned `0L` from the DAO, and
+`DeleteMessagesSuccess` to a persistent actor, without establishing that the tail was empty. It now fails without
+mutation as described above. At a gap of 64 or less, the DAO still returns `0L` after strongly reading every remaining
+sequence number and finding no rows.
+
 With soft delete (the default), the deleted rows stay in the journal, so a new write continues at the last sequence
 number the aggregate had. A hard delete that removes every event of an aggregate empties the journal, and the journal
 no longer knows the last sequence number; the plugin then uses the `sequence-nr` of the `JournalHead` item as the
