@@ -16,8 +16,9 @@ violation delete_gsi_lag.qnt --init initNoUnknownRetryCap --invariant boundedUnk
 violation delete_gsi_lag.qnt --init initHardDeleteGsiHighestOnly --invariant tombstoneAtTrueHighest --max-samples 5000 --max-steps 20 --seed 0x1079
 violation delete_gsi_lag.qnt --init initSkipUnconfirmedAnchor --invariant noLaggingLiveMissed --max-samples 5000 --max-steps 20 --seed 0x107a
 violation delete_gsi_lag.qnt --init initMissingHeadAsZero --invariant noLaggingLiveMissed --max-samples 5000 --max-steps 20 --seed 0x107b
-# Physical copies and bounded BatchGetItem: all 10 invariants in one run, and all 9 witnesses reachable.
-pass delete_gsi_lag_batch.qnt --init init --invariants noLaggingLiveMissed tombstoneAtTrueHighest softBodyPreserved noUnresolvedUnknownOnSuccess noMutationOnDiscoveryFailure boundedBatchSequenceAttempts boundedBatchPhysicalCalls boundedBatchProcessedKeys boundedBatchRetries boundedUnknownRetries --max-samples 10000 --max-steps 20 --seed 0x1080 --witnesses wBatchSucceeded wDualCopyCaught wUnprocessedRetriedAndRecovered wUnknownRetriedAndRecovered wFailedOnUnknownCap wFailedOnSequenceAttemptBudget wFailedOnPhysicalCallBudget wFailedOnProcessedKeyBudget wFailedOnBatchRetryBudget
+# Physical copies and bounded BatchGetItem: all 10 invariants in one run, and all 10 witnesses reachable.
+# Visible-range first attempts and processed keys have range-proportional allowances; probes, requests, and retries stay bounded independently.
+pass delete_gsi_lag_batch.qnt --init init --invariants noLaggingLiveMissed tombstoneAtTrueHighest softBodyPreserved noUnresolvedUnknownOnSuccess noMutationOnDiscoveryFailure boundedBatchSequenceAttempts boundedBatchPhysicalCalls boundedBatchProcessedKeys boundedBatchRetries boundedUnknownRetries --max-samples 10000 --max-steps 20 --seed 0x1080 --witnesses wBatchSucceeded wVisibleRangeBeyondProbeBudget wDualCopyCaught wUnprocessedRetriedAndRecovered wUnknownRetriedAndRecovered wFailedOnUnknownCap wFailedOnSequenceAttemptBudget wFailedOnPhysicalCallBudget wFailedOnProcessedKeyBudget wFailedOnBatchRetryBudget
 # Physical-copy and independent-budget negative controls.
 violation delete_gsi_lag_batch.qnt --init initUnobservedLegacyAsAbsent --invariant noLaggingLiveMissed --max-samples 5000 --max-steps 20 --seed 0x1081
 violation delete_gsi_lag_batch.qnt --init initUnprocessedAsAbsent --invariant noLaggingLiveMissed --max-samples 5000 --max-steps 20 --seed 0x1082
@@ -26,3 +27,4 @@ violation delete_gsi_lag_batch.qnt --init initNoBatchBudgetCaps --invariant boun
 violation delete_gsi_lag_batch.qnt --init initNoBatchBudgetCaps --invariant boundedBatchProcessedKeys --max-samples 5000 --max-steps 20 --seed 0x1085
 violation delete_gsi_lag_batch.qnt --init initNoBatchBudgetCaps --invariant boundedBatchRetries --max-samples 5000 --max-steps 20 --seed 0x1086
 violation delete_gsi_lag_batch.qnt --init initNoBatchBudgetCaps --invariant boundedUnknownRetries --max-samples 5000 --max-steps 20 --seed 0x1087
+violation delete_gsi_lag_batch.qnt --init initHighestRowAbsent --invariant tombstoneAtTrueHighest --max-samples 5000 --max-steps 20 --seed 0x1088

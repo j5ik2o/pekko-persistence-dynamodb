@@ -8,7 +8,8 @@
  * at most two sequence numbers and therefore at most four physical keys.
  *
  * Source correspondence:
- *   - DeleteDiscovery.scala: sequence attempts, API calls, processed keys, and retries
+ *   - DeleteDiscovery.scala: GSI-observed confirmations and missing-row probe targets
+ *   - DeleteDiscoveryBudget.scala: separate confirmation, probe, request, key, and retry budgets
  *   - JournalRowStore.scala: current/legacy keys, per-key classification, unprocessed keys
  *   - delete_gsi_lag_test.qnt: the other discovery regions and JournalHead behavior
  *
@@ -26,7 +27,7 @@ module delete_gsi_lag_batch {
   type Copy = Current | Legacy
   type Key = (int, Copy)
   type Phase = Start | Probing | ReadyToExecute | Succeeded | Failed
-  type Ver = Fixed | UnobservedLegacyAsAbsent | UnprocessedAsAbsent | NoBatchBudgetCaps
+  type Ver = Fixed | UnobservedLegacyAsAbsent | UnprocessedAsAbsent | NoBatchBudgetCaps | HighestRowAbsent
 
   type Store = {
     current: int -> RowSt,
@@ -55,6 +56,8 @@ module delete_gsi_lag_batch {
     discoveredKeys: Set[Key],
     processedKeys: Set[Key],
     retriesBySeq: int -> int,
+    // First attempts on GSI-observed sequences; probe attempts and every retry use sequenceAttempts.
+    visibleRangeAttempts: int,
     sequenceAttempts: int,
     physicalCalls: int,
     batchRetries: int,
@@ -109,6 +112,25 @@ module delete_gsi_lag_batch {
     batch: Set[int]
   ): Set[Key] =
     batch.map(s => requiredKeys(v, hasLegacy, observed, s)).flatten()
+
+  pure def gsiObservedSeqs(observed: Set[Key]): Set[int] = observed.map(k => k._1)
+
+  // A first attempt on an observed sequence has a range-proportional allowance. Missing-row
+  // probes and every retry, including a retry of an observed sequence, share the fixed allowance.
+  pure def visibleFirstAttempts(observed: Set[Key], unknown: Set[int], batch: Set[int]): Set[int] =
+    batch.filter(s => gsiObservedSeqs(observed).contains(s) and not(unknown.contains(s)))
+
+  pure def fixedBudgetAttempts(observed: Set[Key], unknown: Set[int], batch: Set[int]): Set[int] =
+    batch.exclude(visibleFirstAttempts(observed, unknown, batch))
+
+  pure def visibleKeyAllowance(v: Ver, hasLegacy: bool, observed: Set[Key]): Set[Key] =
+    requestedFor(v, hasLegacy, observed, gsiObservedSeqs(observed))
+
+  pure def visibleProcessedKeys(observed: Set[Key], processed: Set[Key]): Set[Key] =
+    processed.filter(k => gsiObservedSeqs(observed).contains(k._1))
+
+  pure def probeProcessedKeys(observed: Set[Key], processed: Set[Key]): Set[Key] =
+    processed.exclude(visibleProcessedKeys(observed, processed))
 
   pure def availableTargets(d: Discovery): Set[int] =
     if (d.unknown.size() > 0) d.unknown else d.pending
@@ -165,6 +187,7 @@ module delete_gsi_lag_batch {
         discoveredKeys: Set(),
         processedKeys: Set(),
         retriesBySeq: nums.mapBy(_ => 0),
+        visibleRangeAttempts: 0,
         sequenceAttempts: 0,
         physicalCalls: 0,
         batchRetries: 0,
@@ -186,6 +209,9 @@ module delete_gsi_lag_batch {
 
   action initNoBatchBudgetCaps: bool =
     initWith(Set(NoBatchBudgetCaps), Set(SoftMode, HardMode))
+
+  action initHighestRowAbsent: bool =
+    initWith(Set(HighestRowAbsent), Set(HardMode))
 
   /** The GSI observes each visible physical copy independently. */
   action gsiQuery: bool = {
@@ -228,6 +254,9 @@ module delete_gsi_lag_batch {
       if (ver == UnprocessedAsAbsent) unknownKeys else unknownKeys.union(unprocessedKeys)
     val confirmedNow = requested.exclude(unknownKeys.union(unprocessedKeys))
     val resolvedNow = requested.exclude(effectivelyUnknown)
+    val visibleNow = visibleFirstAttempts(observedKeys, discovery.unknown, batch)
+    val fixedNow = fixedBudgetAttempts(observedKeys, discovery.unknown, batch)
+    val nextProcessed = discovery.processedKeys.union(requested)
     val nextResolved = discovery.resolvedKeys.union(resolvedNow)
     val resolvedSeqs = batch.filter(s =>
       requiredKeys(ver, legacyEnabled, observedKeys, s).subseteq(nextResolved)
@@ -247,9 +276,13 @@ module delete_gsi_lag_batch {
       unknownKeys.subseteq(requested),
       unprocessedKeys.subseteq(requested),
       faults or (unknownKeys.size() == 0 and unprocessedKeys.size() == 0),
-      ver == NoBatchBudgetCaps or discovery.sequenceAttempts + batch.size() <= limits.sequenceAttempts,
+      ver == NoBatchBudgetCaps or discovery.sequenceAttempts + fixedNow.size() <= limits.sequenceAttempts,
+      ver == NoBatchBudgetCaps or
+        discovery.visibleRangeAttempts + visibleNow.size() <= gsiObservedSeqs(observedKeys).size(),
       ver == NoBatchBudgetCaps or discovery.physicalCalls < limits.physicalCalls,
-      ver == NoBatchBudgetCaps or discovery.processedKeys.union(requested).size() <= limits.processedKeys,
+      ver == NoBatchBudgetCaps or
+        visibleProcessedKeys(observedKeys, nextProcessed).size() <= visibleKeyAllowance(ver, legacyEnabled, observedKeys).size(),
+      ver == NoBatchBudgetCaps or probeProcessedKeys(observedKeys, nextProcessed).size() <= limits.processedKeys,
       ver == NoBatchBudgetCaps or discovery.batchRetries + retrySeqs.size() <= limits.batchRetries,
       ver == NoBatchBudgetCaps or retrySeqs.forall(s => discovery.retriesBySeq.get(s) < limits.unknownRetries),
       discovery' = {
@@ -261,9 +294,10 @@ module delete_gsi_lag_batch {
         discoveredKeys: discovery.discoveredKeys.union(
           confirmedNow.filter(k => stateAt(store, k) != Absent)
         ),
-        processedKeys: discovery.processedKeys.union(requested),
+        processedKeys: nextProcessed,
         retriesBySeq: nextRetries,
-        sequenceAttempts: discovery.sequenceAttempts + batch.size(),
+        visibleRangeAttempts: discovery.visibleRangeAttempts + visibleNow.size(),
+        sequenceAttempts: discovery.sequenceAttempts + fixedNow.size(),
         physicalCalls: discovery.physicalCalls + 1,
         batchRetries: discovery.batchRetries + retrySeqs.size(),
         sawUnprocessedRetry: discovery.sawUnprocessedRetry or retrySeqs.intersect(discovery.unprocessedUnknown).size() > 0,
@@ -332,7 +366,7 @@ module delete_gsi_lag_batch {
     ver != NoBatchBudgetCaps,
     availableTargets(discovery).size() > 0,
     batchChoices(availableTargets(discovery)).forall(b =>
-      discovery.sequenceAttempts + b.size() > limits.sequenceAttempts
+      discovery.sequenceAttempts + fixedBudgetAttempts(observedKeys, discovery.unknown, b).size() > limits.sequenceAttempts
     ),
     phase' = Failed,
     failReason' = "sequenceAttemptBudget",
@@ -369,11 +403,13 @@ module delete_gsi_lag_batch {
 
   action failOnProcessedKeyBudgetWith(batch: Set[int]): bool = {
     val requested = requestedFor(ver, legacyEnabled, observedKeys, batch)
+    val nextProcessed = discovery.processedKeys.union(requested)
     all {
       phase == Probing,
       ver != NoBatchBudgetCaps,
       batchChoices(availableTargets(discovery)).contains(batch),
-      discovery.processedKeys.union(requested).size() > limits.processedKeys,
+      visibleProcessedKeys(observedKeys, nextProcessed).size() > visibleKeyAllowance(ver, legacyEnabled, observedKeys).size() or
+        probeProcessedKeys(observedKeys, nextProcessed).size() > limits.processedKeys,
       phase' = Failed,
       failReason' = "processedKeyBudget",
       discovery' = discovery,
@@ -411,6 +447,25 @@ module delete_gsi_lag_batch {
     store' = store,
     visibility' = visibility,
     observedKeys' = observedKeys,
+  }
+
+  /** Negative control: report success after deleting every copy, including the true highest row. */
+  action succeedWithHighestAbsent: bool = all {
+    phase == ReadyToExecute,
+    ver == HighestRowAbsent,
+    nums.exists(s => isEligibleForHard(initialStore.current.get(s)) or isEligibleForHard(initialStore.legacy.get(s))),
+    store' = { current: nums.mapBy(_ => Absent), legacy: nums.mapBy(_ => Absent) },
+    phase' = Succeeded,
+    failReason' = failReason,
+    ver' = ver,
+    mode' = mode,
+    legacyEnabled' = legacyEnabled,
+    faults' = faults,
+    limits' = limits,
+    initialStore' = initialStore,
+    visibility' = visibility,
+    observedKeys' = observedKeys,
+    discovery' = discovery,
   }
 
   /** Both physical copies of every observed or discovered eligible sequence are executed. */
@@ -479,6 +534,7 @@ module delete_gsi_lag_batch {
     failOnPhysicalCallBudget,
     failOnProcessedKeyBudget,
     failOnBatchRetryBudget,
+    succeedWithHighestAbsent,
     executeDelete,
   }
 
@@ -497,9 +553,9 @@ module delete_gsi_lag_batch {
       else {
         val highest = maxOfSet(eligible)
         eligible.forall(s =>
-          (not(isEligibleForHard(store.current.get(s))) or
+          (not(isEligibleForHard(initialStore.current.get(s))) or
             (if (s == highest) store.current.get(s) == Tombstone else store.current.get(s) == Absent)) and
-          (not(isEligibleForHard(store.legacy.get(s))) or
+          (not(isEligibleForHard(initialStore.legacy.get(s))) or
             (if (s == highest) store.legacy.get(s) == Tombstone else store.legacy.get(s) == Absent))
         )
       }
@@ -525,13 +581,16 @@ module delete_gsi_lag_batch {
     phase == Failed implies store == initialStore
 
   val boundedBatchSequenceAttempts: bool =
-    discovery.sequenceAttempts <= limits.sequenceAttempts
+    discovery.sequenceAttempts <= limits.sequenceAttempts and
+      discovery.visibleRangeAttempts <= gsiObservedSeqs(observedKeys).size()
 
   val boundedBatchPhysicalCalls: bool =
     discovery.physicalCalls <= limits.physicalCalls
 
   val boundedBatchProcessedKeys: bool =
-    discovery.processedKeys.size() <= limits.processedKeys
+    visibleProcessedKeys(observedKeys, discovery.processedKeys).size() <=
+      visibleKeyAllowance(ver, legacyEnabled, observedKeys).size() and
+    probeProcessedKeys(observedKeys, discovery.processedKeys).size() <= limits.processedKeys
 
   val boundedBatchRetries: bool =
     discovery.batchRetries <= limits.batchRetries
@@ -541,6 +600,9 @@ module delete_gsi_lag_batch {
 
   val wBatchSucceeded: bool =
     phase == Succeeded and discovery.physicalCalls > 0
+
+  val wVisibleRangeBeyondProbeBudget: bool =
+    phase == Succeeded and discovery.visibleRangeAttempts > limits.sequenceAttempts
 
   val wDualCopyCaught: bool =
     phase == Succeeded and legacyEnabled and nums.exists(s =>

@@ -45,7 +45,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.internal.{
   HardDeleteTransport
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{ JournalHeadColumnsDefConfig, JournalHeadConfig }
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.PersistenceIdWithSeqNr
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{ DeleteStrongRowResult, PersistenceIdWithSeqNr }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head.{
   JournalHeadAsyncUpdateEventUnsupportedException,
   JournalHeadConcurrentUpdateException,
@@ -1297,6 +1297,90 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
     item.get(schema.message) shouldBe Some(DdbValue.Bin(Vector.empty))
     item.get(schema.tags) shouldBe None
     item.get(schema.writeToken) shouldBe None
+  }
+
+  "a highest-row tombstone deduplicates reversed key-column names by physical identity" in {
+    val reversedSchema = schema.copy(partitionKey = AttributeName("z-key"), sortKey = AttributeName("a-key"))
+    val id             = PersistenceId("reversed-columns")
+    val partition      = PartitionKey(s"k-${id.asString}")
+    def key(seq: Long): RowKey =
+      RowKey(
+        reversedSchema.table,
+        AttributeMap.of(
+          reversedSchema.partitionKey -> DdbValue.Str(partition.asString),
+          reversedSchema.sortKey      -> DdbValue.Str("%019d".format(seq))
+        )
+      )
+    val baseAdapter = new InMemoryDdbAdapter(
+      Map(reversedSchema.table -> Vector(reversedSchema.partitionKey, reversedSchema.sortKey))
+    )
+    def image(key: RowKey): Option[AttributeMap] =
+      run(baseAdapter.run(Operation.Get(reversedSchema.table, key, consistentRead = true))).head match {
+        case OperationResult.Item(item) => item
+        case other                      => fail(s"unexpected Get result $other")
+      }
+
+    val updates = new java.util.concurrent.ConcurrentLinkedQueue[Operation.Update]()
+    val plans   = new java.util.concurrent.ConcurrentLinkedQueue[HardDeletePlan]()
+    val adapter = new DdbClientAdapter with HardDeleteTransport {
+      override def capabilities: CapabilityProfile                                 = baseAdapter.capabilities
+      override def close(): Unit                                                   = baseAdapter.close()
+      override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = baseAdapter.queryAll(query)
+      override def run(operation: Operation): Source[OperationResult, NotUsed] = {
+        operation match {
+          case update: Operation.Update => updates.add(update)
+          case _                        => ()
+        }
+        baseAdapter.run(operation)
+      }
+      override private[dynamodb] def confirm(plan: HardDeletePlan): Source[OperationResult, NotUsed] = {
+        plans.add(plan)
+        baseAdapter.confirm(plan)
+      }
+    }
+    val store = new JournalRowStore(
+      schema = reversedSchema,
+      partitionKeyResolver = new PartitionKeyResolver {
+        override def resolve(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): PartitionKey = partition
+      },
+      sortKeyResolver = sortKeyResolver,
+      adapter = adapter,
+      queryBatchSize = 2,
+      consistentRead = false,
+      batchWriteLimit = 25,
+      readBackoffConfig = disabledBackoff,
+      writeBackoffConfig = disabledBackoff,
+      headConfig = None
+    )
+    run(store.write(Seq(JournalTestSupport.row(id, 1L, "lower"))))
+    run(store.write(Seq(JournalTestSupport.row(id, 2L, "soft", deleted = true))))
+    run(store.write(Seq(JournalTestSupport.row(id, 3L, "highest"))))
+    val lowerBefore = image(key(1L))
+    val softBefore  = image(key(2L))
+
+    val batch = run(store.readRowsForDeleteStrongly(id, Vector(SequenceNumber(3L)))).head
+    val discovered = batch.results match {
+      case Vector((3L, DeleteStrongRowResult.Present(rows))) =>
+        rows.map(_._2) shouldBe Vector(RowKey(reversedSchema.table, key(3L).values.sorted))
+        rows.map(_._2)
+      case other => fail(s"unexpected strong-read result $other")
+    }
+    discovered.head should not be key(3L)
+    RowKey(discovered.head.table, discovered.head.values.sorted) shouldBe
+    RowKey(key(3L).table, key(3L).values.sorted)
+
+    run(store.writeTombstone(id, SequenceNumber(3L), discovered)) shouldBe Vector(())
+
+    plans.size() shouldBe 0
+    updates.size() shouldBe 1
+    updates.peek().key shouldBe key(3L)
+    val retained = image(key(3L)).get
+    retained.get(reversedSchema.persistenceId) shouldBe Some(DdbValue.Str(id.asString))
+    retained.get(reversedSchema.sequenceNr) shouldBe Some(DdbValue.Num(3L))
+    retained.get(reversedSchema.deleted) shouldBe Some(DdbValue.Bool(true))
+    retained.get(reversedSchema.message) shouldBe Some(DdbValue.Bin(Vector.empty))
+    image(key(1L)) shouldBe lowerBefore
+    image(key(2L)) shouldBe softBefore
   }
 
   "a hard delete tombstone" - {

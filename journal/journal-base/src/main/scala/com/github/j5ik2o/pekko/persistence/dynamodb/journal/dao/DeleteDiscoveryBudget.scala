@@ -26,43 +26,55 @@ import scala.concurrent.{ ExecutionContext, Future }
 private[dao] final class DeleteDiscoveryBudget(
     limits: DeleteDiscovery.Limits,
     persistenceId: PersistenceId,
-    toSequenceNr: Long
+    toSequenceNr: Long,
+    observedSeqNrs: Set[Long]
 ) {
-  private var strongReads: Int                = 0
-  private var unknownRetries: Int             = 0
-  private var batchAttempts: Long             = 0L
-  private var batchPhysicalReads: Long        = 0L
-  private var batchRetries: Long              = 0L
-  private var batchProcessedKeys: Set[RowKey] = Set.empty
+  private var strongReads: Int                       = 0
+  private var unknownRetries: Int                    = 0
+  private var batchAttempts: Long                    = 0L
+  private var visibleRangeAttempts: Long             = 0L
+  private var batchPhysicalReads: Long               = 0L
+  private var batchRetries: Long                     = 0L
+  private var batchProcessedKeys: Set[RowKey]        = Set.empty
+  private var visibleRangeProcessedKeys: Set[RowKey] = Set.empty
 
-  private val maxBatchAttempts      = 4L * limits.maxStrongReads.toLong
-  private val maxBatchKeys          = 4L * limits.maxStrongReads.toLong
-  private val maxBatchPhysicalReads = limits.maxStrongReads.toLong * (limits.maxUnknownRetries.toLong + 1L)
-  private val maxBatchRetries       = limits.maxStrongReads.toLong * limits.maxUnknownRetries.toLong
+  private val maxBatchAttempts        = 4L * limits.maxStrongReads.toLong
+  private val maxBatchKeys            = 4L * limits.maxStrongReads.toLong
+  private val maxVisibleRangeAttempts = observedSeqNrs.size.toLong
+  private val maxVisibleRangeKeys     = 2L * observedSeqNrs.size.toLong
+  private val maxBatchPhysicalReads   = limits.maxStrongReads.toLong * (limits.maxUnknownRetries.toLong + 1L)
+  private val maxBatchRetries         = limits.maxStrongReads.toLong * limits.maxUnknownRetries.toLong
 
   private def batchFailure(detail: String): IllegalStateException =
     new IllegalStateException(
       s"deleteMessages($persistenceId, $toSequenceNr): $detail " +
-      s"(batchAttempts=$batchAttempts, batchKeys=${batchProcessedKeys.size}, " +
+      s"(batchAttempts=$batchAttempts, visibleRangeAttempts=$visibleRangeAttempts, " +
+      s"batchKeys=${batchProcessedKeys.size}, visibleRangeKeys=${visibleRangeProcessedKeys.size}, " +
       s"batchPhysicalReads=$batchPhysicalReads, batchRetries=$batchRetries)"
     )
 
   def readBatchStrongly(
       strongReader: DeleteStrongRowBatchReads,
-      seqNrs: Vector[Long]
+      seqNrs: Vector[Long],
+      observedConfirmation: Boolean
   )(implicit ec: ExecutionContext, mat: Materializer): Future[Vector[(JournalRow, RowKey)]] = {
     def attempt(
         pending: Vector[Long],
         retriesBySeq: Map[Long, Int],
-        acc: Vector[(JournalRow, RowKey)]
-    ): Future[Vector[(JournalRow, RowKey)]] =
+        acc: Vector[(JournalRow, RowKey)],
+        isRetry: Boolean
+    ): Future[Vector[(JournalRow, RowKey)]] = {
+      val visibleFirstAttempt = observedConfirmation && !isRetry
       if (pending.isEmpty) Future.successful(acc)
-      else if (batchAttempts + pending.size.toLong > maxBatchAttempts) {
+      else if (visibleFirstAttempt && visibleRangeAttempts + pending.size.toLong > maxVisibleRangeAttempts) {
+        Future.failed(batchFailure(s"exceeded visible-range attempt budget of $maxVisibleRangeAttempts"))
+      } else if (!visibleFirstAttempt && batchAttempts + pending.size.toLong > maxBatchAttempts) {
         Future.failed(batchFailure(s"exceeded batch sequence-attempt budget of $maxBatchAttempts"))
       } else if (batchPhysicalReads >= maxBatchPhysicalReads) {
         Future.failed(batchFailure(s"exceeded batch physical-read budget of $maxBatchPhysicalReads"))
       } else {
-        batchAttempts += pending.size.toLong
+        if (visibleFirstAttempt) visibleRangeAttempts += pending.size.toLong
+        else batchAttempts += pending.size.toLong
         batchPhysicalReads += 1L
         strongReader
           .readRowsForDeleteStrongly(persistenceId, pending.map(SequenceNumber.apply))
@@ -71,11 +83,16 @@ private[dao] final class DeleteDiscoveryBudget(
             if (batch.results.map(_._1) != pending) {
               Future.failed(batchFailure("batch read returned a missing, duplicate, or reordered sequence result"))
             } else {
-              val nextKeys = batchProcessedKeys ++ batch.processedKeys
-              if (nextKeys.size.toLong > maxBatchKeys) {
-                Future.failed(batchFailure(s"exceeded batch physical-key budget of $maxBatchKeys"))
+              val nextKeys =
+                if (observedConfirmation) visibleRangeProcessedKeys ++ batch.processedKeys
+                else batchProcessedKeys ++ batch.processedKeys
+              val maxKeys = if (observedConfirmation) maxVisibleRangeKeys else maxBatchKeys
+              if (nextKeys.size.toLong > maxKeys) {
+                val category = if (observedConfirmation) "visible-range" else "batch"
+                Future.failed(batchFailure(s"exceeded $category physical-key budget of $maxKeys"))
               } else {
-                batchProcessedKeys = nextKeys
+                if (observedConfirmation) visibleRangeProcessedKeys = nextKeys
+                else batchProcessedKeys = nextKeys
                 val bySeq = batch.results.toMap
                 val nextAcc = acc ++ pending.flatMap { seq =>
                   bySeq(seq) match {
@@ -104,14 +121,15 @@ private[dao] final class DeleteDiscoveryBudget(
                       val nextRetries = unknownSeqs.foldLeft(retriesBySeq) { case (retries, seq) =>
                         retries.updated(seq, retries.getOrElse(seq, 0) + 1)
                       }
-                      attempt(unknownSeqs, nextRetries, nextAcc)
+                      attempt(unknownSeqs, nextRetries, nextAcc, isRetry = true)
                   }
                 }
               }
             }
           }
       }
-    attempt(seqNrs, Map.empty, Vector.empty)
+    }
+    attempt(seqNrs, Map.empty, Vector.empty, isRetry = false)
   }
 
   def readStrongly(

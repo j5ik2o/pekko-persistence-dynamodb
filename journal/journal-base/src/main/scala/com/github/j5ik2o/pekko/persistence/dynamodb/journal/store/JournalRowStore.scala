@@ -500,7 +500,8 @@ final class JournalRowStore(
     val knownKeys: Either[Throwable, Vector[RowKey]] = Try {
       val current = keyOf(persistenceId, sequenceNumber)
       val ordered =
-        (Vector(current) ++ legacyKeyOf(persistenceId, sequenceNumber).toVector ++ keys.toVector).distinct
+        (Vector(current) ++ legacyKeyOf(persistenceId, sequenceNumber).toVector ++ keys.toVector)
+          .distinctBy(key => key.table -> key.values.sorted)
       ordered.foreach { key =>
         if (key.table != schema.table) {
           throw new IllegalArgumentException(

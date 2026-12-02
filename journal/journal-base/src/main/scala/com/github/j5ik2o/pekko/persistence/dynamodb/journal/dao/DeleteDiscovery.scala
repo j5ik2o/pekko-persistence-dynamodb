@@ -181,6 +181,7 @@ private[dynamodb] object DeleteDiscovery {
           persistenceId = persistenceId,
           toSequenceNr = toSequenceNr,
           gsiObservedSeqs = gsiObservedSeqs,
+          observedSeqNrs = gsiLiveSeqs ++ (if (gsiHighestAny > 0L) Set(gsiHighestAny) else Set.empty),
           gsiMin = gsiMin,
           gsiMax = gsiMax,
           headEnabled = headEnabled,
@@ -223,6 +224,7 @@ private[dynamodb] object DeleteDiscovery {
         persistenceId = persistenceId,
         toSequenceNr = toSequenceNr,
         gsiObservedSeqs = Set.empty,
+        observedSeqNrs = gsiSeqs,
         gsiMin = gsiMin,
         gsiMax = gsiMax,
         headEnabled = headEnabled,
@@ -252,6 +254,7 @@ private[dynamodb] object DeleteDiscovery {
       persistenceId: PersistenceId,
       toSequenceNr: Long,
       gsiObservedSeqs: Set[Long],
+      observedSeqNrs: Set[Long],
       gsiMin: Long,
       gsiMax: Long,
       headEnabled: Boolean,
@@ -260,7 +263,7 @@ private[dynamodb] object DeleteDiscovery {
       limits: Limits,
       isSoftMode: Boolean
   )(implicit ec: ExecutionContext, mat: Materializer): Future[Vector[(JournalRow, RowKey)]] = {
-    val budget = new DeleteDiscoveryBudget(limits, persistenceId, toSequenceNr)
+    val budget = new DeleteDiscoveryBudget(limits, persistenceId, toSequenceNr, observedSeqNrs)
 
     val headOptFuture: Future[Option[Long]] =
       if (headEnabled) headSequenceNr(persistenceId).runWith(Sink.head)
@@ -269,15 +272,15 @@ private[dynamodb] object DeleteDiscovery {
     headOptFuture.flatMap { headOpt =>
       val acc = Vector.newBuilder[(JournalRow, RowKey)]
 
-      def probeRangeSequential(seqNrs: Iterator[Long]): Future[Unit] =
+      def probeRangeSequential(seqNrs: Iterator[Long], observedConfirmation: Boolean = false): Future[Unit] =
         strongReader match {
           case batchReader: DeleteStrongRowBatchReads =>
             val next = seqNrs.take(DeleteStrongRowBatchReads.MaxSequenceNumbers).toVector
             if (next.isEmpty) Future.successful(())
             else {
-              budget.readBatchStrongly(batchReader, next).flatMap { rows =>
+              budget.readBatchStrongly(batchReader, next, observedConfirmation).flatMap { rows =>
                 acc ++= rows
-                probeRangeSequential(seqNrs)
+                probeRangeSequential(seqNrs, observedConfirmation)
               }
             }
           case _ =>
@@ -286,7 +289,7 @@ private[dynamodb] object DeleteDiscovery {
               val next = seqNrs.next()
               budget.readStrongly(strongReader, next).flatMap { rows =>
                 acc ++= rows
-                probeRangeSequential(seqNrs)
+                probeRangeSequential(seqNrs, observedConfirmation)
               }
             }
         }
@@ -294,7 +297,19 @@ private[dynamodb] object DeleteDiscovery {
       // Region A: interior holes and unconfirmed anchors in [gsiMin, gsiMax] not in gsiObservedSeqs.
       def runInteriorHoles(): Future[Unit] =
         if (gsiMin <= 0L || gsiMax < gsiMin) Future.successful(())
-        else probeRangeSequential(longRangeIterator(gsiMin, gsiMax).filterNot(gsiObservedSeqs.contains))
+        else {
+          probeRangeSequential(
+            longRangeIterator(gsiMin, gsiMax).filter(seq =>
+              !gsiObservedSeqs.contains(seq) && observedSeqNrs.contains(seq)
+            ),
+            observedConfirmation = true
+          ).flatMap { _ =>
+            probeRangeSequential(
+              longRangeIterator(gsiMin, gsiMax)
+                .filter(seq => !gsiObservedSeqs.contains(seq) && !observedSeqNrs.contains(seq))
+            )
+          }
+        }
 
       // Region B: tail above gsiMax up to effective upper bound.
       def runTail(): Future[Unit] =

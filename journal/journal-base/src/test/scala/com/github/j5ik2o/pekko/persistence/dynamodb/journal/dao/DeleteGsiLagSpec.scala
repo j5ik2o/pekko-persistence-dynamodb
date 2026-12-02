@@ -558,6 +558,25 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
     )
   }
 
+  private def currentOnlyStore(adapter: DdbClientAdapter, queryBatchSize: Int = 512): JournalRowStore = {
+    val resolver = new PartitionKeyResolver {
+      override def resolve(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): PartitionKey =
+        PartitionKey(s"cur-${persistenceId.asString}")
+    }
+    new JournalRowStore(
+      schema = JournalTestSupport.schema,
+      partitionKeyResolver = resolver,
+      sortKeyResolver = JournalTestSupport.sortKeyResolver,
+      adapter = adapter,
+      queryBatchSize = queryBatchSize,
+      consistentRead = false,
+      batchWriteLimit = 25,
+      readBackoffConfig = JournalTestSupport.disabledBackoff,
+      writeBackoffConfig = JournalTestSupport.disabledBackoff,
+      headConfig = None
+    )
+  }
+
   private def legacyKey(persistenceId: PersistenceId, sequenceNumber: Long, legacy: Boolean): RowKey =
     RowKey(
       JournalTestSupport.schema.table,
@@ -737,6 +756,94 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
       pointReads.get() shouldBe 0
     }
 
+    for {
+      softDelete <- Seq(true, false)
+      legacyCopy <- Seq(false, true)
+    } {
+      s"batch discovery confirms 1601 GSI-visible rows (softDelete=$softDelete, legacyCopy=$legacyCopy)" in {
+        import system.dispatcher
+        val baseAdapter = newJournalAdapter()
+        val baseStore =
+          if (legacyCopy) legacyStore(baseAdapter) else currentOnlyStore(baseAdapter)
+        val p       = PersistenceId(s"visible-1601-$softDelete-$legacyCopy")
+        val lastSeq = 1601L
+        val expectedKeys = (1L to lastSeq).flatMap { seq =>
+          legacyKey(p, seq, legacy = false) +:
+          (if (legacyCopy) Vector(legacyKey(p, seq, legacy = true)) else Vector.empty)
+        }.toSet
+        (1L to lastSeq).foreach { seq =>
+          seedLegacyRow(baseAdapter, baseStore, p, seq, LiveCell)
+          if (legacyCopy) seedLegacyRow(baseAdapter, baseStore, p, seq, LiveCell, legacy = true)
+        }
+        val batchReads         = new AtomicInteger(0)
+        val nonConsistentReads = new AtomicInteger(0)
+        val mutations          = new AtomicInteger(0)
+        val requestedKeys      = new AtomicReference(Vector.empty[RowKey])
+        val adapter = new DdbClientAdapter {
+          override def capabilities: CapabilityProfile                                 = baseAdapter.capabilities
+          override def close(): Unit                                                   = baseAdapter.close()
+          override def queryAll(query: Operation.Query): Source[AttributeMap, NotUsed] = baseAdapter.queryAll(query)
+          override def run(operation: Operation): Source[OperationResult, NotUsed] = operation match {
+            case batch: Operation.BatchGet =>
+              batchReads.incrementAndGet()
+              if (!batch.consistentRead) nonConsistentReads.incrementAndGet()
+              requestedKeys.synchronized {
+                requestedKeys.set(requestedKeys.get ++ batch.keys)
+              }
+              baseAdapter.run(batch)
+            case _: Operation.Query | _: Operation.Get => baseAdapter.run(operation)
+            case _ =>
+              mutations.incrementAndGet()
+              baseAdapter.run(operation)
+          }
+        }
+        val store = if (legacyCopy) legacyStore(adapter) else currentOnlyStore(adapter)
+        if (softDelete) {
+          val rows = Await.result(
+            DeleteDiscovery
+              .discoverForSoftDelete(
+                persistenceId = p,
+                toSequenceNr = lastSeq,
+                gsiLiveRows = (1L to lastSeq).map(seq => rowFor(p, seq, LiveCell).get),
+                strongReader = store.asDeleteStrongRowReads,
+                headEnabled = false,
+                headSequenceNr = _ => Source.single(None),
+                limits = DeleteDiscovery.Limits.default(100)
+              )
+              .runWith(Sink.head),
+            60.seconds
+          )
+          rows.map(_.sequenceNumber.value) shouldBe (1L to lastSeq).toVector
+          rows.foreach(_.deleted shouldBe false)
+        } else {
+          val observed =
+            Await.result(store.readAllRowsWithKeys(p, SequenceNumber(lastSeq)).runWith(Sink.head), 60.seconds)
+          val rows = Await.result(
+            DeleteDiscovery
+              .discoverForHardDelete(
+                persistenceId = p,
+                toSequenceNr = lastSeq,
+                gsiObserved = observed,
+                strongReader = store.asDeleteStrongRowReads,
+                headEnabled = false,
+                headSequenceNr = _ => Source.single(None),
+                limits = DeleteDiscovery.Limits.default(100)
+              )
+              .runWith(Sink.head),
+            60.seconds
+          )
+          rows.map(_.key) should have size expectedKeys.size.toLong
+          rows.map(_.key).toSet shouldBe expectedKeys
+          rows.map(_.sequenceNumber.value).distinct shouldBe (1L to lastSeq).toVector
+        }
+        batchReads.get() shouldBe 33
+        requestedKeys.get().size shouldBe (if (legacyCopy) 3202 else 1601)
+        requestedKeys.get().toSet shouldBe expectedKeys
+        nonConsistentReads.get() shouldBe 0
+        mutations.get() shouldBe 0
+      }
+    }
+
     "batch discovery covers 100 physical keys and retries an unprocessed legacy key" in {
       import system.dispatcher
       val adapter          = newJournalAdapter()
@@ -890,33 +997,27 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
           }
         }
         val store = legacyStore(adapter)
-        val discovered = if (softDelete) {
-          Await
-            .result(
-              DeleteDiscovery
-                .discoverForSoftDelete(
-                  persistenceId = p,
-                  toSequenceNr = 1L,
-                  gsiLiveRows = Vector(rowFor(p, 1L, LiveCell).get),
-                  strongReader = store.asDeleteStrongRowReads,
-                  headEnabled = false,
-                  headSequenceNr = _ => Source.single(None),
-                  limits = DeleteDiscovery.Limits.default(512)
-                )
-                .runWith(Sink.head),
-              5.seconds
-            ).map(row =>
-              KeyedJournalRow(
-                legacyKey(p, row.sequenceNumber.value, legacy = false),
-                row.sequenceNumber,
-                row.deleted,
-                row.message.nonEmpty
+        if (softDelete) {
+          val discovered = Await.result(
+            DeleteDiscovery
+              .discoverForSoftDelete(
+                persistenceId = p,
+                toSequenceNr = 1L,
+                gsiLiveRows = Vector(rowFor(p, 1L, LiveCell).get),
+                strongReader = store.asDeleteStrongRowReads,
+                headEnabled = false,
+                headSequenceNr = _ => Source.single(None),
+                limits = DeleteDiscovery.Limits.default(512)
               )
-            )
+              .runWith(Sink.head),
+            5.seconds
+          )
+          discovered.map(_.sequenceNumber.value) shouldBe Vector(1L)
+          discovered.map(_.deleted) shouldBe Vector(false)
         } else {
           val observed = Await.result(store.readAllRowsWithKeys(p, SequenceNumber(1L)).runWith(Sink.head), 5.seconds)
           observed.map(_.key) shouldBe Vector(legacyKey(p, 1L, legacy = false))
-          Await.result(
+          val discovered = Await.result(
             DeleteDiscovery
               .discoverForHardDelete(
                 persistenceId = p,
@@ -930,13 +1031,11 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
               .runWith(Sink.head),
             5.seconds
           )
+          discovered.map(_.key).toSet shouldBe Set(legacyKey(p, 1L, legacy = false), hiddenKey)
         }
         withClue(s"softDelete=$softDelete") {
           batchReads.get() shouldBe 1
           batchKeys.get() shouldBe 2
-          if (!softDelete) {
-            discovered.map(_.key).toSet shouldBe Set(legacyKey(p, 1L, legacy = false), hiddenKey)
-          }
         }
       }
     }
@@ -1232,12 +1331,15 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
 
     "batch discovery fails without mutation when a physical-key Unknown persists" in {
       val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
-      for (softDelete <- Seq(true, false)) {
+      for {
+        softDelete <- Seq(true, false)
+        unknownSeq <- Seq(1L, 4L)
+      } {
         val driver = new BatchLaggingInMemoryJournalDriver(
           system,
           init,
           gsiVisible = Set(1L, 2L, 3L),
-          unknownBySeq = Map(4L -> 10)
+          unknownBySeq = Map(unknownSeq -> 10)
         )
         val dao = buildDao(driver, softDelete = softDelete, headEnabled = false)
         try {
@@ -1247,7 +1349,7 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
           ex.getMessage should include("batch")
           ex.getMessage should include("Unknown")
           driver.snapshotTable shouldBe init
-          driver.batchCallCount shouldBe 5
+          driver.batchCallCount shouldBe (if (unknownSeq == 1L) 4 else 5)
         } finally {
           dao.dispose()
           currentDriverRef.set(null)
@@ -1271,7 +1373,7 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
           }
           ex.getMessage should include("batch sequence-attempt budget")
           driver.snapshotTable shouldBe init
-          driver.batchCallCount shouldBe 5
+          driver.batchCallCount shouldBe 6
         } finally {
           dao.dispose()
           currentDriverRef.set(null)

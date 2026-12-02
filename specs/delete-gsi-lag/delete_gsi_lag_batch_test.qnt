@@ -56,6 +56,7 @@ module delete_gsi_lag_batch_test {
         discoveredKeys: Set(),
         processedKeys: Set(),
         retriesBySeq: nums.mapBy(_ => 0),
+        visibleRangeAttempts: 0,
         sequenceAttempts: 0,
         physicalCalls: 0,
         batchRetries: 0,
@@ -174,7 +175,7 @@ module delete_gsi_lag_batch_test {
     setup(
       Fixed, SoftMode, true, true, caps(10, 10, 6, 4, 1),
       rows(Absent, Absent, Absent), rows(Live, Absent, Absent),
-      vis(false, false, false), vis(false, false, false)
+      vis(false, false, false), vis(true, false, false)
     )
       .then(gsiQuery)
       .then(batchReadWith(Set(1), Set((1, Legacy)), Set()))
@@ -197,7 +198,7 @@ module delete_gsi_lag_batch_test {
     setup(
       Fixed, SoftMode, false, false, caps(10, 1, 6, 4, 2),
       rows(Live, Live, Absent), rows(Absent, Absent, Absent),
-      vis(false, false, false), vis(false, false, false)
+      vis(true, true, false), vis(false, false, false)
     )
       .then(gsiQuery)
       .then(batchReadWith(Set(1), Set(), Set()))
@@ -218,12 +219,82 @@ module delete_gsi_lag_batch_test {
     setup(
       Fixed, SoftMode, true, true, caps(10, 10, 6, 1, 2),
       rows(Live, Live, Absent), rows(Absent, Absent, Absent),
-      vis(false, false, false), vis(false, false, false)
+      vis(true, true, false), vis(false, false, false)
     )
       .then(gsiQuery)
       .then(batchReadWith(Set(1, 2), Set((1, Current), (2, Current)), Set()))
       .then(failOnBatchRetryBudget)
       .expect(phase == Failed and failReason == "batchRetryBudget" and noMutationOnDiscoveryFailure)
+
+  /** Visible-range attempts and keys use range-proportional allowances, not the fixed probe allowances. */
+  run visibleRangeBeyondProbeAttemptBudgetTest =
+    setup(
+      Fixed, SoftMode, false, false, caps(1, 10, 1, 4, 2),
+      rows(Live, Live, Live), rows(Absent, Absent, Absent),
+      vis(true, true, true), vis(false, false, false)
+    )
+      .then(gsiQuery)
+      .then(batchReadWith(Set(1), Set(), Set()))
+      .then(batchReadWith(Set(2), Set(), Set()))
+      .then(batchReadWith(Set(3), Set(), Set()))
+      .then(finishProbing)
+      .then(executeDelete)
+      .expect(
+        phase == Succeeded and discovery.visibleRangeAttempts == 3 and discovery.sequenceAttempts == 0 and
+        discovery.processedKeys.size() == 3 and noLaggingLiveMissed and noUnresolvedUnknownOnSuccess and
+        boundedBatchSequenceAttempts and boundedBatchProcessedKeys
+      )
+
+  /** Observed confirmations do not enlarge the fixed allowance available to missing-row probes. */
+  run visibleRangeDoesNotRaiseProbeBudgetTest =
+    setup(
+      Fixed, SoftMode, false, false, caps(1, 10, 3, 4, 2),
+      rows(Live, Live, Live), rows(Absent, Absent, Absent),
+      vis(true, false, false), vis(false, false, false)
+    )
+      .then(gsiQuery)
+      .then(batchReadWith(Set(1), Set(), Set()))
+      .then(batchReadWith(Set(2), Set(), Set()))
+      .then(failOnSequenceAttemptBudget)
+      .expect(
+        phase == Failed and failReason == "sequenceAttemptBudget" and
+        discovery.visibleRangeAttempts == 1 and discovery.sequenceAttempts == 1 and noMutationOnDiscoveryFailure
+      )
+
+  /** A retry of an observed sequence uses the independent retry and fixed-attempt allowances. */
+  run visibleRangeUnknownRetryUsesIndependentBudgetTest =
+    setup(
+      Fixed, SoftMode, false, true, caps(1, 10, 3, 1, 1),
+      rows(Live, Live, Live), rows(Absent, Absent, Absent),
+      vis(true, true, true), vis(false, false, false)
+    )
+      .then(gsiQuery)
+      .then(batchReadWith(Set(1), Set((1, Current)), Set()))
+      .then(batchReadWith(Set(1), Set(), Set()))
+      .then(batchReadWith(Set(2, 3), Set(), Set()))
+      .then(finishProbing)
+      .then(executeDelete)
+      .expect(
+        phase == Succeeded and discovery.visibleRangeAttempts == 3 and discovery.sequenceAttempts == 1 and
+        discovery.batchRetries == 1 and discovery.retriesBySeq.get(1) == 1 and
+        wUnknownRetriedAndRecovered and noUnresolvedUnknownOnSuccess
+      )
+
+  run highestRowAbsentViolatesTombstoneInvariantTest =
+    setup(
+      HighestRowAbsent, HardMode, true, false, openCaps,
+      rows(Live, Live, Live), rows(Live, Live, Live),
+      vis(true, true, true), vis(true, true, true)
+    )
+      .then(gsiQuery)
+      .then(batchReadWith(Set(1, 2), Set(), Set()))
+      .then(batchReadWith(Set(3), Set(), Set()))
+      .then(finishProbing)
+      .then(succeedWithHighestAbsent)
+      .expect(
+        phase == Succeeded and store.current.get(3) == Absent and store.legacy.get(3) == Absent and
+        noLaggingLiveMissed and not(tombstoneAtTrueHighest)
+      )
 
   run unobservedLegacyAsAbsentReproducesBugTest =
     setup(
