@@ -108,6 +108,14 @@ final class StateRowCodecSpec extends AnyFreeSpec with Matchers {
       values.get(schema.tags) shouldBe None
     }
 
+    "treats an empty tag attribute as None on decode" in {
+      val values = codec
+        .encode(row)
+        .updated(schema.tags, DdbValue.Str(""))
+
+      codec.decode(values).map(_.tag) shouldBe Right(None)
+    }
+
     "reports a missing column" in {
       codec.decode(AttributeMap.empty) shouldBe Left(DecodeError.Missing(schema.persistenceId))
     }
