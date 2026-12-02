@@ -124,12 +124,15 @@ object DeleteGsiLagSpec {
       visibleInGsi: Set[Long],
       headEnabled: Boolean,
       failHeadRead: Boolean = false,
-      unknownBudgetBySeq: Map[Long, Int] = Map.empty
+      unknownBudgetBySeq: Map[Long, Int] = Map.empty,
+      visibleInHighestQuery: Option[Set[Long]] = None,
+      extraLiveCopyBySeq: Set[Long] = Set.empty
   ) extends JournalRowWriteDriver
       with HardDeleteTombstone
       with DeleteStrongRowReads {
 
     private val table: mutable.Map[Long, CellState]       = mutable.Map.from(initialState)
+    private val extraLiveCopies: mutable.Set[Long]        = mutable.Set.from(extraLiveCopyBySeq)
     private val remainingUnknowns: mutable.Map[Long, Int] = mutable.Map.from(unknownBudgetBySeq)
     private val strongReadCalls                           = new AtomicInteger(0)
 
@@ -139,13 +142,14 @@ object DeleteGsiLagSpec {
     }
 
     def snapshotTable: Map[Long, CellState] = table.toMap
+    def snapshotExtraLiveCopies: Set[Long]  = extraLiveCopies.toSet
     def strongReadCount: Int                = strongReadCalls.get()
 
     override def dispose(): Unit = ()
 
-    private def gsiEntries(toSeq: Long): Vector[(Long, CellState)] =
+    private def gsiEntries(toSeq: Long, vis: Set[Long] = visibleInGsi): Vector[(Long, CellState)] =
       table.toVector
-        .filter { case (seq, cell) => seq <= toSeq && cell != AbsentCell && visibleInGsi.contains(seq) }
+        .filter { case (seq, cell) => seq <= toSeq && cell != AbsentCell && vis.contains(seq) }
         .sortBy(_._1)
 
     override def getJournalRows(
@@ -209,10 +213,25 @@ object DeleteGsiLagSpec {
         remainingUnknowns.update(seq, rem - 1)
         Source.single(DeleteStrongRowResult.Unknown(Some(new RuntimeException(s"throttled seq=$seq"))))
       } else {
-        val result: DeleteStrongRowResult = table.get(seq).flatMap(rowFor(persistenceId, seq, _)) match {
-          case Some(row) => DeleteStrongRowResult.Present(Vector(row -> keyFor(persistenceId, seq)))
-          case None      => DeleteStrongRowResult.Absent
-        }
+        val primaryRows =
+          table.get(seq).flatMap(rowFor(persistenceId, seq, _)).map(_ -> keyFor(persistenceId, seq)).toVector
+        val extraRows =
+          if (extraLiveCopies.contains(seq)) {
+            val extraKey = RowKey(
+              Table,
+              AttributeMap(
+                Vector(
+                  AttributeName("pkey") -> DdbValue.Str(s"alt-${persistenceId.asString}"),
+                  AttributeName("skey") -> DdbValue.Str("%019d".format(seq))
+                )
+              )
+            )
+            rowFor(persistenceId, seq, LiveCell).map(_ -> extraKey).toVector
+          } else Vector.empty
+        val allRows = primaryRows ++ extraRows
+        val result: DeleteStrongRowResult =
+          if (allRows.isEmpty) DeleteStrongRowResult.Absent
+          else DeleteStrongRowResult.Present(allRows)
         Source.single(result)
       }
     }
@@ -221,8 +240,20 @@ object DeleteGsiLagSpec {
         persistenceId: PersistenceId,
         toSequenceNr: SequenceNumber
     ): Source[Option[Long], NotUsed] = {
-      val maxOpt = gsiEntries(toSequenceNr.value).map(_._1).maxOption
+      val maxOpt = gsiEntries(toSequenceNr.value, visibleInHighestQuery.getOrElse(visibleInGsi)).map(_._1).maxOption
       Source.single(maxOpt)
+    }
+
+    override private[dynamodb] def getDeletedSequenceNumbersInRange(
+        persistenceId: PersistenceId,
+        fromSequenceNr: SequenceNumber,
+        toSequenceNr: SequenceNumber
+    ): Source[Set[Long], NotUsed] = {
+      val seqs = gsiEntries(toSequenceNr.value).collect {
+        case (seq, cell) if seq >= fromSequenceNr.value && (cell == SoftCell || cell == TombstoneCell) =>
+          seq
+      }.toSet
+      Source.single(seqs)
     }
 
     override def singlePutJournalRowFlow: Flow[JournalRow, Long, NotUsed] =
@@ -296,6 +327,7 @@ object DeleteGsiLagSpec {
         sequenceNumber: SequenceNumber,
         keys: Seq[RowKey]
     ): Source[Unit, NotUsed] = {
+      extraLiveCopies.remove(sequenceNumber.value)
       table.get(sequenceNumber.value) match {
         case Some(SoftCell) => () // PR #1077: never overwrite body-carrying soft row
         case _              => table.update(sequenceNumber.value, TombstoneCell)
@@ -329,12 +361,13 @@ object DeleteGsiLagSpec {
         sequenceNumber: SequenceNumber,
         indexedKeys: Seq[RowKey]
     ): Source[Long, NotUsed] = {
+      val removedExtra = extraLiveCopies.remove(sequenceNumber.value)
       table.get(sequenceNumber.value) match {
         case Some(LiveCell) | Some(TombstoneCell) =>
           table.update(sequenceNumber.value, AbsentCell)
-          Source.single(1L)
+          Source.single(if (removedExtra) 2L else 1L)
         case _ =>
-          Source.single(0L)
+          Source.single(if (removedExtra) 1L else 0L)
       }
     }
   }
@@ -483,6 +516,99 @@ final class DeleteGsiLagSpec extends AnyFreeSpec with Matchers with BeforeAndAft
       (1L to 5L).foreach { seq =>
         withClue(s"seq=$seq") { after(seq) shouldBe SoftCell }
       }
+    }
+
+    "soft delete catches live anchor when live GSI query is empty but highestSequenceNrUpTo observes it (split GSI read)" in {
+      val init = (1L to 5L).map(_ -> (LiveCell: CellState)).toMap
+      val driver = new LaggingInMemoryJournalDriver(
+        system,
+        init,
+        visibleInGsi = Set.empty,
+        headEnabled = false,
+        visibleInHighestQuery = Some(Set(5L))
+      )
+      val dao = buildDao(driver, softDelete = true, headEnabled = false)
+      try {
+        Await.result(dao.deleteMessages(pid, SequenceNumber(5L)).runWith(Sink.head), 10.seconds)
+        (1L to 5L).foreach { seq =>
+          withClue(s"seq=$seq") { driver.snapshotTable(seq) shouldBe SoftCell }
+        }
+      } finally {
+        dao.dispose()
+        currentDriverRef.set(null)
+      }
+    }
+
+    "soft delete skips already-deleted GSI rows in wide interior gap without exhausting strong read budget" in {
+      val init: Map[Long, CellState] =
+        Map(1L -> LiveCell, 2051L -> LiveCell) ++ (2L to 2050L).map(_ -> (SoftCell: CellState)).toMap
+      val (_, after, reads) = runDelete(
+        init,
+        visibleInGsi = (1L to 2051L).toSet,
+        toSeq = 2051L,
+        softDelete = true,
+        headEnabled = false
+      )
+      after(1L) shouldBe SoftCell
+      after(2051L) shouldBe SoftCell
+      reads shouldBe 0
+    }
+
+    "hard delete checks soft-only GSI sequence numbers strongly to catch lagging live copies (highest and lower)" in {
+      // Highest position: 1 Live (GSI), 2 Soft (GSI) + lagging Live copy under another derivable key
+      val initHigh = Map(1L -> LiveCell, 2L -> SoftCell)
+      val driverHigh = new LaggingInMemoryJournalDriver(
+        system,
+        initHigh,
+        visibleInGsi = Set(1L, 2L),
+        headEnabled = false,
+        extraLiveCopyBySeq = Set(2L)
+      )
+      val daoHigh = buildDao(driverHigh, softDelete = false, headEnabled = false)
+      try {
+        Await.result(daoHigh.deleteMessages(pid, SequenceNumber(2L)).runWith(Sink.head), 10.seconds)
+        driverHigh.snapshotTable(1L) shouldBe AbsentCell
+        driverHigh.snapshotTable(2L) shouldBe SoftCell // body-carrying soft copy preserved
+        driverHigh.snapshotExtraLiveCopies should not contain 2L
+      } finally {
+        daoHigh.dispose()
+        currentDriverRef.set(null)
+      }
+
+      // Lower position: 1 Live (GSI), 2 Soft (GSI) + lagging Live copy, 3 Live (GSI)
+      val initMid = Map(1L -> LiveCell, 2L -> SoftCell, 3L -> LiveCell)
+      val driverMid = new LaggingInMemoryJournalDriver(
+        system,
+        initMid,
+        visibleInGsi = Set(1L, 2L, 3L),
+        headEnabled = false,
+        extraLiveCopyBySeq = Set(2L)
+      )
+      val daoMid = buildDao(driverMid, softDelete = false, headEnabled = false)
+      try {
+        Await.result(daoMid.deleteMessages(pid, SequenceNumber(3L)).runWith(Sink.head), 10.seconds)
+        driverMid.snapshotTable(1L) shouldBe AbsentCell
+        driverMid.snapshotTable(2L) shouldBe SoftCell
+        driverMid.snapshotTable(3L) shouldBe TombstoneCell
+        driverMid.snapshotExtraLiveCopies should not contain 2L
+      } finally {
+        daoMid.dispose()
+        currentDriverRef.set(null)
+      }
+    }
+
+    "prefix up to 64 exhaustively catches lagging live row 1 across absent gap 2..19 when only 20 is visible" in {
+      val init: Map[Long, CellState] =
+        Map(1L -> LiveCell, 20L -> LiveCell) ++ (2L to 19L).map(_ -> (AbsentCell: CellState)).toMap
+      val (_, after, _) = runDelete(
+        init,
+        visibleInGsi = Set(20L),
+        toSeq = 20L,
+        softDelete = true,
+        headEnabled = true
+      )
+      after(1L) shouldBe SoftCell
+      after(20L) shouldBe SoftCell
     }
 
     "soft delete catches Shape B interior hole lag (1..5 live, GSI sees 1,2,3,5)" in {

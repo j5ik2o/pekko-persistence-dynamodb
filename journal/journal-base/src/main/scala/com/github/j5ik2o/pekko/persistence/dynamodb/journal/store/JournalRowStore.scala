@@ -213,6 +213,13 @@ final class JournalRowStore(
           toSequenceNr: SequenceNumber
       ): Source[Option[Long], NotUsed] =
         JournalRowStore.this.highestSequenceNrUpTo(persistenceId, toSequenceNr)
+
+      override private[dynamodb] def getDeletedSequenceNumbersInRange(
+          persistenceId: PersistenceId,
+          fromSequenceNr: SequenceNumber,
+          toSequenceNr: SequenceNumber
+      ): Source[Set[Long], NotUsed] =
+        JournalRowStore.this.getDeletedSequenceNumbersInRange(persistenceId, fromSequenceNr, toSequenceNr)
     }
 
   /** Strongly consistent read of one sequence number for `deleteMessages` lag discovery (#1070). Checks both the
@@ -297,6 +304,22 @@ final class JournalRowStore(
         throw new IllegalStateException(s"unexpected result for a query: $other")
     }
   }
+
+  /** Sequence numbers visible in the journal rows index as deleted (`deleted = true`) within
+    * `[fromSequenceNr, toSequenceNr]` (#1070).
+    */
+  private[dynamodb] def getDeletedSequenceNumbersInRange(
+      persistenceId: PersistenceId,
+      fromSequenceNr: SequenceNumber,
+      toSequenceNr: SequenceNumber
+  ): Source[Set[Long], NotUsed] =
+    if (fromSequenceNr.value > toSequenceNr.value) {
+      Source.single(Set.empty[Long])
+    } else {
+      queryPages(readQuery(persistenceId, Some(fromSequenceNr), toSequenceNr, Some(true)), None)
+        .mapConcat(_.get(schema.sequenceNr).collect { case DdbValue.Num(value) => value.toLong }.toList)
+        .fold(Set.empty[Long])(_ + _)
+    }
 
   /** The rows to delete, each with the key of the base table that the journal rows index returned for it (part (i) of
     * the `HardDeleteTombstone` capability, design 5.8 of PPD 2.0.0). The index always projects the keys of the base

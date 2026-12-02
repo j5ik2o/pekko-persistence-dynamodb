@@ -8,9 +8,9 @@
 
 | ファイル | 役割 |
 | :--- | :--- |
-| `delete_gsi_lag.qnt` | 状態機械本体（修正版 `Fixed`、現行不具合再現 `CurrentGsiOnly` + 設計ミュータント 6 種の計 7 ミュータント、不変条件 9 `val`、witness 16 `val`） |
-| `delete_gsi_lag_test.qnt` | 決定論的シナリオテスト 9 本（Shape A 末尾ラグ、Shape B 中間穴ラグ、hard delete tombstone、soft 行保護、`JournalHead` 上限、forward probe、head 読み失敗、現行不具合再現、範囲外不変） |
-| `ci-runs.txt` | `tools/quint-check-specs.sh` が実行する `quint run` 一覧（固定シード・サンプル数・不変条件・witness・負の対照 8 本） |
+| `delete_gsi_lag.qnt` | 状態機械本体（修正版 `Fixed`、現行不具合再現 `CurrentGsiOnly` + 設計ミュータント 7 種の計 8 ミュータント、不変条件 9 `val`、witness 17 `val`、SoftMode の分割 GSI 読み取り・中間追いつきモデルを含む） |
+| `delete_gsi_lag_test.qnt` | 決定論的シナリオテスト 11 本（Shape A 末尾ラグ、Shape B 中間穴ラグ、hard delete tombstone、soft 行保護、`JournalHead` 上限、forward probe、head 読み失敗、現行不具合再現、範囲外不変、分割 GSI 読み取りアンカー捕捉、未確認アンカー見落としミュータント再現） |
+| `ci-runs.txt` | `tools/quint-check-specs.sh` が実行する `quint run` 一覧（固定シード・サンプル数・不変条件・witness・負の対照 9 本） |
 
 ## 実物との対応
 
@@ -30,7 +30,7 @@
 - **検査ドメイン**: `N = 5`（シーケンス番号 `1..5`）、`LONG_FINITE = 8`（`N` を超える有限 `toSeq`）、`UNBOUNDED = 99`（`Long.MaxValue` 相当）、`TAIL_EXHAUSTIVE_LIMIT = 3`、`CONSECUTIVE_ABSENT_STOP = 2`、`MAX_STRONG_READS = 6`、`MAX_UNKNOWN_RETRIES = 2`。
 - **モデル化しないもの**:
   - 物理キーの複数コピー（current key + legacy key）と `TransactWriteItems` の競合再試行（`specs/hard-delete-highest/` で検証済み）。
-  - `PREFIX_EXHAUSTIVE_LIMIT`（=16）を超える大規模プレフィックスに対する `Soft`/`Tombstone` 即停止最適化（`N = 5 < 16` のため本モデルでは先頭プレフィックスを全件確認する。大規模プレフィックス即停止は Scala の PBT・単体テストで検証する）。
+  - `PREFIX_EXHAUSTIVE_LIMIT`（=64）を超える大規模プレフィックスに対する `Soft`/`Tombstone`・連続 `Absent` 即停止最適化（`N = 5 < 64` のため本モデルでは先頭プレフィックスを全件確認する。大規模プレフィックス即停止は Scala の単体テストで検証する）。
   - 実行中に別ノードから並行書き込みが発生するケース（Pekko Persistence は同一 `persistenceId` の書き込みと削除を直列化する）。
   - 異なる `PartitionKeyResolver` / `SortKeyResolver` 混在による導出不能キー（`docs/known-gaps.md` L24 と同じ前提外）。
 - **`headEnabled == false` かつ `toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT` の境界**:
@@ -45,4 +45,4 @@ bash tools/quint-check-specs.sh
 
 ## 更新ルール
 
-`WriteJournalDaoImpl`、`JournalRowStore`、`DeleteStrongRowReads` の削除探索ロジック・上限・失敗条件を変更する場合は、先にこの仕様を更新して `bash tools/quint-check-specs.sh` で全不変条件・witness・負の対照を再確認する。
+`WriteJournalDaoImpl`、`DeleteDiscovery`、`JournalRowStore`、`DeleteStrongRowReads` の削除探索ロジック・上限・停止条件・失敗条件を変更する場合は、先にこの仕様を更新して `bash tools/quint-check-specs.sh` で全不変条件・witness・負の対照を再確認する。

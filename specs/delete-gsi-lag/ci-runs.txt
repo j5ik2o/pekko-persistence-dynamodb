@@ -2,7 +2,7 @@
 # One run per line: <pass|violation> <file> <arguments of quint run>. These are random samples, not proofs.
 # 1. Fixed design on the complete-guarantee regime (bounded toSeq OR headEnabled == true):
 #    all 7 invariants with zero exclusions, and all 14 witnesses reachable.
-pass delete_gsi_lag.qnt --init initFixedGuaranteed --invariants noLaggingLiveMissed tombstoneAtTrueHighest softBodyAndRangePreserved noUnresolvedUnknownOnSuccess noMutationOnDiscoveryFailure boundedStrongReads boundedUnknownRetries --max-samples 10000 --max-steps 20 --seed 0x1070 --witnesses wSoftSucceeded wSoftCaughtTailLag wSoftCaughtHoleLag wSoftCaughtPrefixLag wSoftEmptyGsiCaughtLag wHardSucceeded wHardCaughtTailLag wHardCaughtHoleLag wHardPreservedSoft wHeadBoundUsed wUnknownRetriedAndRecovered wFailedOnUnknownCap wFailedOnBudgetCap wFailedOnHeadRead
+pass delete_gsi_lag.qnt --init initFixedGuaranteed --invariants noLaggingLiveMissed tombstoneAtTrueHighest softBodyAndRangePreserved noUnresolvedUnknownOnSuccess noMutationOnDiscoveryFailure boundedStrongReads boundedUnknownRetries --max-samples 10000 --max-steps 20 --seed 0x1070 --witnesses wSoftSucceeded wSoftCaughtTailLag wSoftCaughtHoleLag wSoftCaughtPrefixLag wSoftEmptyGsiCaughtLag wHardSucceeded wHardCaughtTailLag wHardCaughtHoleLag wHardPreservedSoft wHeadBoundUsed wUnknownRetriedAndRecovered wFailedOnUnknownCap wFailedOnBudgetCap wFailedOnHeadRead wSplitGsiReadCaughtAnchor
 # 2. Fixed design across all combinations including headEnabled == false + (toSeq - gsiMax > TAIL_EXHAUSTIVE_LIMIT) forward probe:
 pass delete_gsi_lag.qnt --init init --invariants noLaggingLiveMissedDense tombstoneAtTrueHighestDense softBodyAndRangePreserved noUnresolvedUnknownOnSuccess noMutationOnDiscoveryFailure boundedStrongReads boundedUnknownRetries --max-samples 10000 --max-steps 20 --seed 0x1071 --witnesses wForwardProbeUsed wFiniteForwardProbeUsed wHeadBoundUsed wSoftCaughtTailLag wHardCaughtTailLag wFailedOnUnknownCap wFailedOnBudgetCap
 # 3-10. Negative controls: current bug (#1070) and design mutants must each fail with [violation] + [State 1].
@@ -14,3 +14,4 @@ violation delete_gsi_lag.qnt --init initNoInteriorHoleProbe --invariant noLaggin
 violation delete_gsi_lag.qnt --init initNoBudgetCap --invariant boundedStrongReads --max-samples 5000 --max-steps 20 --seed 0x1077
 violation delete_gsi_lag.qnt --init initNoUnknownRetryCap --invariant boundedUnknownRetries --max-samples 5000 --max-steps 20 --seed 0x1078
 violation delete_gsi_lag.qnt --init initHardDeleteGsiHighestOnly --invariant tombstoneAtTrueHighest --max-samples 5000 --max-steps 20 --seed 0x1079
+violation delete_gsi_lag.qnt --init initSkipUnconfirmedAnchor --invariant noLaggingLiveMissed --max-samples 5000 --max-steps 20 --seed 0x107a

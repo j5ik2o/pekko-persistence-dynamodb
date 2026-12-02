@@ -63,6 +63,16 @@ private[dynamodb] trait DeleteStrongRowReads {
       persistenceId: PersistenceId,
       toSequenceNr: SequenceNumber
   ): Source[Option[Long], NotUsed]
+
+  /** Sequence numbers visible in the journal rows index as already deleted (`deleted = true`) within
+    * `[fromSequenceNr, toSequenceNr]`, so soft-delete discovery does not spend strong-read budget re-checking rows
+    * already known to be deleted in the GSI.
+    */
+  private[dynamodb] def getDeletedSequenceNumbersInRange(
+      persistenceId: PersistenceId,
+      fromSequenceNr: SequenceNumber,
+      toSequenceNr: SequenceNumber
+  ): Source[Set[Long], NotUsed]
 }
 
 private[dynamodb] object DeleteStrongRowReads {

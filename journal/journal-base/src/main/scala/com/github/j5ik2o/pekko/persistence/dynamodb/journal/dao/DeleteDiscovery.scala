@@ -47,7 +47,7 @@ private[dynamodb] object DeleteDiscovery {
         maxStrongReads = math.max(64, 4 * math.max(1, queryBatchSize)),
         maxUnknownRetries = 3,
         tailExhaustiveLimit = 64,
-        prefixExhaustiveLimit = 16,
+        prefixExhaustiveLimit = 64,
         consecutiveAbsentStop = 2
       )
   }
@@ -202,10 +202,22 @@ private[dynamodb] object DeleteDiscovery {
         gsiHighestAny = gsiHighestAnyOpt.getOrElse(0L)
         gsiMax = math.max(if (gsiLiveSeqs.isEmpty) 0L else gsiLiveSeqs.max, gsiHighestAny)
         gsiMin = if (gsiLiveSeqs.isEmpty) gsiMax else gsiLiveSeqs.min
+        // When interior gaps exist in [gsiMin, gsiMax] (e.g. rows already soft-deleted by an earlier partial delete),
+        // fetch deleted sequence numbers in [gsiMin, gsiMax] from the GSI so already-deleted rows do not consume the
+        // strong-read budget (#1070 review). When gsiLiveSeqs is empty and gsiMin == gsiMax == gsiHighestAny, the
+        // unconfirmed anchor is intentionally NOT skipped and is strongly read.
+        hasInteriorGap = gsiMin > 0L && gsiMax > gsiMin && gsiLiveSeqs.size.toLong < (gsiMax - gsiMin + 1L)
+        gsiDeletedInGap <-
+          if (hasInteriorGap)
+            strongReader
+              .getDeletedSequenceNumbersInRange(persistenceId, SequenceNumber(gsiMin), SequenceNumber(gsiMax))
+              .runWith(Sink.head)
+          else Future.successful(Set.empty[Long])
+        gsiObservedSeqs = gsiLiveSeqs ++ gsiDeletedInGap
         discovered <- discoverMissing(
           persistenceId = persistenceId,
           toSequenceNr = toSequenceNr,
-          gsiObservedSeqs = gsiLiveSeqs,
+          gsiObservedSeqs = gsiObservedSeqs,
           gsiMin = gsiMin,
           gsiMax = gsiMax,
           headEnabled = headEnabled,
@@ -241,11 +253,17 @@ private[dynamodb] object DeleteDiscovery {
     val gsiSeqs = gsiObserved.iterator.map(_.sequenceNumber.value).toSet
     val gsiMax  = if (gsiSeqs.isEmpty) 0L else gsiSeqs.max
     val gsiMin  = if (gsiSeqs.isEmpty) 0L else gsiSeqs.min
+    // A sequence number where GSI only observed body-carrying Soft copy(ies) may still have a lagging Live copy under
+    // another derivable key (#1070 review). Exclude soft-only numbers from gsiObservedSeqs so discoverMissing verifies
+    // them strongly under the shared budget while keeping all GSI physical keys in the merged result.
+    val gsiEligibleSeqs = gsiObserved.iterator.collect {
+      case k if !k.deleted || !k.carriesBody => k.sequenceNumber.value
+    }.toSet
     val fut: Future[Seq[KeyedJournalRow]] =
       discoverMissing(
         persistenceId = persistenceId,
         toSequenceNr = toSequenceNr,
-        gsiObservedSeqs = gsiSeqs,
+        gsiObservedSeqs = gsiEligibleSeqs,
         gsiMin = gsiMin,
         gsiMax = gsiMax,
         headEnabled = headEnabled,
@@ -302,9 +320,9 @@ private[dynamodb] object DeleteDiscovery {
           }
         }
 
-      // Region A: interior holes in [gsiMin, gsiMax] not in gsiObservedSeqs.
+      // Region A: interior holes and unconfirmed anchors in [gsiMin, gsiMax] not in gsiObservedSeqs.
       def runInteriorHoles(): Future[Unit] =
-        if (gsiMin <= 0L || gsiMax <= gsiMin) Future.successful(())
+        if (gsiMin <= 0L || gsiMax < gsiMin) Future.successful(())
         else {
           val holeIter = new Iterator[Long] {
             private var cur = gsiMin

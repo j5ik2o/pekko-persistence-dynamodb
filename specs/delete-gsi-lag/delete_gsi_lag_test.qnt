@@ -50,6 +50,7 @@ module delete_gsi_lag_test {
     retriedUnknown' = false,
     usedHeadBound' = false,
     usedForwardProbe' = false,
+    splitGsiCaughtAnchor' = false,
   }
 
   // 1. Issue #1070 Shape A (tail lag: 1..5 live, GSI sees 1..3, 4..5 lag) on SoftMode
@@ -58,6 +59,7 @@ module delete_gsi_lag_test {
     val v0 = mkVis(true, true, true, false, false)
     setup(Fixed, SoftMode, false, 5, false, s0, v0)
       .then(gsiQuery)
+      .then(gsiHighestQuery)
       .then(skipHeadRead)
       .then(beginProbing)
       .then(probeStatic)
@@ -81,6 +83,7 @@ module delete_gsi_lag_test {
     val v0 = mkVis(true, true, true, false, true)
     setup(Fixed, SoftMode, false, 5, false, s0, v0)
       .then(gsiQuery)
+      .then(gsiHighestQuery)
       .then(skipHeadRead)
       .then(beginProbing)
       .then(probeStatic)
@@ -148,6 +151,7 @@ module delete_gsi_lag_test {
     val v0 = mkVis(false, false, false, false, false)
     setup(Fixed, SoftMode, true, UNBOUNDED, false, s0, v0)
       .then(gsiQuery)
+      .then(gsiHighestQuery)
       .then(readHeadOk)
       .then(beginProbing)
       .then(probeStatic)
@@ -172,6 +176,7 @@ module delete_gsi_lag_test {
     val v0 = mkVis(true, true, true, false, false)
     setup(Fixed, SoftMode, false, UNBOUNDED, false, s0, v0)
       .then(gsiQuery)
+      .then(gsiHighestQuery)
       .then(skipHeadRead)
       .then(beginProbing)
       .then(probeForward) // reads 4 -> Live
@@ -238,6 +243,48 @@ module delete_gsi_lag_test {
         assert(softBodyAndRangePreserved),
         assert(st.get(1) == Absent and st.get(2) == Absent and st.get(3) == Tombstone),
         assert(st.get(4) == Live and st.get(5) == Live),
+        step or true,
+      })
+  }
+
+  // 10. Split GSI read: live query returns empty, row 1 catches up before highestSequenceNrUpTo -> strong read catches 1
+  run splitGsiReadCatchesLaggingAnchorTest = {
+    val s0 = mkState(Live, Absent, Absent, Absent, Absent)
+    val v0 = mkVis(false, false, false, false, false)
+    setup(Fixed, SoftMode, false, 1, false, s0, v0)
+      .then(gsiQuery)
+      .then(gsiCatchUpBetweenReads)
+      .then(gsiHighestQuery)
+      .then(skipHeadRead)
+      .then(beginProbing)
+      .then(probeStatic)
+      .then(finishProbing)
+      .then(executeDelete)
+      .then(all {
+        assert(phase == Succeeded),
+        assert(splitGsiCaughtAnchor),
+        assert(noLaggingLiveMissed),
+        assert(st.get(1) == Soft),
+        assert(strongReads == 1),
+        step or true,
+      })
+  }
+
+  // 11. Negative control: SkipUnconfirmedAnchor leaves row 1 Live on split GSI read
+  run skipUnconfirmedAnchorReproducesSplitGsiBugTest = {
+    val s0 = mkState(Live, Absent, Absent, Absent, Absent)
+    val v0 = mkVis(false, false, false, false, false)
+    setup(SkipUnconfirmedAnchor, SoftMode, false, 1, false, s0, v0)
+      .then(gsiQuery)
+      .then(gsiCatchUpBetweenReads)
+      .then(gsiHighestQuery)
+      .then(skipHeadRead)
+      .then(beginProbing)
+      .then(executeDelete)
+      .then(all {
+        assert(phase == Succeeded),
+        assert(st.get(1) == Live),
+        assert(not(noLaggingLiveMissed)),
         step or true,
       })
   }

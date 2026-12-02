@@ -34,6 +34,7 @@ DynamoDB の GSI は結果整合であり、`ConsistentRead = true` を指定で
   - `DeleteStrongRowReads`:
     - `readRowForDeleteStrongly(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): Source[DeleteStrongRowResult, NotUsed]`
     - `highestSequenceNrUpTo(persistenceId: PersistenceId, toSequenceNr: SequenceNumber): Source[Option[Long], NotUsed]`（GSI `sequence-nr <= toSequenceNr`, `deleted = None`, `limit = 1`, `scanForward = false` の 1 RCU クエリ）
+    - `getDeletedSequenceNumbersInRange(persistenceId: PersistenceId, fromSequenceNr: SequenceNumber, toSequenceNr: SequenceNumber): Source[Set[Long], NotUsed]`（Soft delete で `[gsiMin, gsiMax]` に中間穴があるときだけ GSI 上で既に `deleted = true` になっている番号を取得し、強い読み取り予算の枯渇を防ぐ）
 - `DeleteStrongRowReads` を新設し、既存の `StrongRowReads.readRowStrongly` を再利用しない理由: `StrongRowReads.readRowStrongly` は `deleted = true` の行を `Absent` に潰す（リプレイ用途では未削除行の有無だけ分かればよいため）。削除用途では body 付き `Soft` 行・空 `Tombstone`・`Absent` を厳密に区別する必要があり、特に Hard delete で body 付き `Soft` 行を `Absent` と混同すると PR #1077 の H8（soft 行保護）に違反するため、`Present(rows)` としてデコード済み `JournalRow` と物理 `RowKey` を返す専用メソッドとする。
 - `JournalRowStore`（`final class`）に `private[dynamodb]` メソッドとして上記 2 操作を実装する。
 - `V1JournalRowWriteDriver` および `V2JournalRowWriteDriver`（いずれも `final class`、DAX 構成を含む）が `DeleteStrongRowReads` をミックスインし、`store` へ委譲する。
@@ -50,15 +51,15 @@ DynamoDB の GSI は結果整合であり、`ConsistentRead = true` を指定で
    - 確定上限 `knownUpper = min(toSequenceNr, max(gsiMax, headSeq.getOrElse(0L)))`。
 3. **強い読み取りによる欠落補完（3 領域、単一コスト上限で共有）**:
    - すべての強い読み取りは 1 呼び出しあたり単一のカウンタ `strongReads <= MAX_STRONG_READS`（既定 `4 * queryBatchSize` = 2048、`DaoSupport` の `4 * replayBatchSize` と同系）および `unknownRetries <= MAX_UNKNOWN_RETRIES`（既定 3 ラウンド上限、かつ総読み取り上限内）を共有する。
-   - **領域 A（中間穴）**: `gsiMin > 0 && gsiMin < gsiMax` のとき、`[gsiMin, gsiMax]` 内で GSI 結果に含まれない番号を強い読み取りで確認する。
+   - **領域 A（中間穴・未確認アンカー・Hard delete の Soft-only 番号）**: `gsiMin > 0 && gsiMax >= gsiMin` のとき、`[gsiMin, gsiMax]` 内で確認済み集合に含まれない番号を強い読み取りで確認する。Soft delete ではライブ GSI クエリが空で後続の `highestSequenceNrUpTo` だけが返したアンカー番号（`gsiMin == gsiMax`）も未確認として必ず強い読み取りを行い、中間穴がある場合は `getDeletedSequenceNumbersInRange` で既に削除済みの番号を除外する。Hard delete では GSI が本文付き `Soft` コピーのみを返した番号を確認済み集合から外し、別の導出可能キー上の遅延 `Live` コピーを見落とさないようにする。
    - **領域 B（末尾ラグ、`gsiMax < toSequenceNr`）**:
      - `head.enabled = true`: `(gsiMax, knownUpper]` の全番号を強い読み取りで確認する（`JournalHead` が強い上限のため forward probe 不要）。
      - `head.enabled = false` かつ `toSequenceNr - gsiMax <= TAIL_EXHAUSTIVE_LIMIT`（既定 `min(64, MAX_STRONG_READS)`）: `(gsiMax, toSequenceNr]` の全番号を強い読み取りで確認する（欠番を挟んだ末尾ラグも捕捉）。
      - `head.enabled = false` かつ `toSequenceNr - gsiMax > TAIL_EXHAUSTIVE_LIMIT`（例: `toSequenceNr = Long.MaxValue`）: `gsiMax + 1` から昇順に forward probe し、`Present` が続く限り進め、連続 `Absent` が `CONSECUTIVE_ABSENT_STOP`（既定 `2`）に達するか `toSequenceNr` に到達したら停止する。
    - **領域 C（先頭プレフィックス、`gsiMin > 1`）**:
      - `gsiMin - 1` から降順に `1` へ向かって確認する。
-     - `gsiMin - 1 <= PREFIX_EXHAUSTIVE_LIMIT`（既定 `16`）のときは `1` まで全件確認する。
-     - `gsiMin - 1 > PREFIX_EXHAUSTIVE_LIMIT` のときは、Soft delete では `Soft` / `Tombstone` または連続 `CONSECUTIVE_ABSENT_STOP` 回の `Absent` で停止し、Hard delete では `Soft` または連続 `CONSECUTIVE_ABSENT_STOP` 回の `Absent` で停止する（1.x で過去に大量 hard delete 済みの履歴を遡らないため）。
+     - `gsiMin - 1 <= PREFIX_EXHAUSTIVE_LIMIT`（既定 `64`）のときは `1` まで全件確認する。
+     - `gsiMin - 1 > PREFIX_EXHAUSTIVE_LIMIT` のときは、Soft delete では `Soft` / `Tombstone` または連続 `CONSECUTIVE_ABSENT_STOP` 回の `Absent` で停止し、Hard delete では `Soft` または連続 `CONSECUTIVE_ABSENT_STOP` 回の `Absent` で停止する（1.x で過去に大量 hard delete 済みの履歴や大規模ソフト削除履歴を遡らないための有界コスト設計）。
 4. **`Unknown` の扱いとフェイルクローズ**:
    - `Unknown` を返した番号は決して `Absent` とみなさず、上限 `MAX_UNKNOWN_RETRIES` かつ `MAX_STRONG_READS` の範囲で再試行する。
    - 再試行後も `Unknown` が残る場合、または未確認番号を残したまま `MAX_STRONG_READS` に到達した場合は、**Phase 2 を実行せず（ベーステーブルを変更せず）** `IllegalStateException` で失敗させる（`DeleteMessagesFailure`）。
@@ -93,7 +94,7 @@ Phase 1 が全対象を確定して完了した場合のみ、既存の書き込
 | I6 | `boundedStrongReads` | 1 回の `deleteMessages` で発行する強い読み取り回数は常に `MAX_STRONG_READS` 以下である。 | **除外なし**（全経路・全入力） |
 | I7 | `boundedUnknownRetries` | 1 回の `deleteMessages` での `Unknown` 再試行回数は常に `MAX_UNKNOWN_RETRIES` 以下である。 | **除外なし**（全経路・全入力） |
 
-**物理的境界の明示（隠さない除外）**: `head.enabled = false` かつ `toSequenceNr - gsiMax > TAIL_EXHAUSTIVE_LIMIT`（既定 64、`Long.MaxValue` に限らず有限 `toSequenceNr` も含む）の組み合わせでは、DynamoDB ベーステーブルのパーティションキーが `persistenceId` の範囲検索を持たないため、`gsiMax` より先に `CONSECUTIVE_ABSENT_STOP`（2 件）以上の連続した未書込欠番（シリアライズ拒否等）を挟んだ遅延行を点 `GetItem` だけで無限探索することはできない。この境界では Soft delete だけでなく Hard delete でも真の最大番号へ tombstone を置けない場合があり得るため、I1-dense および I2-dense として明示的に分離し、`head.enabled = true` または `toSequenceNr - gsiMax <= TAIL_EXHAUSTIVE_LIMIT` で完全に閉じられることを明記する。
+**物理的境界の明示（隠さない除外）**: `head.enabled = false` かつ `toSequenceNr - gsiMax > TAIL_EXHAUSTIVE_LIMIT`（既定 64、`Long.MaxValue` に限らず有限 `toSequenceNr` も含む）の組み合わせでは、DynamoDB ベーステーブルのパーティションキーが `persistenceId` の範囲検索を持たないため、`gsiMax` より先に `CONSECUTIVE_ABSENT_STOP`（2 件）以上の連続した未書込欠番（シリアライズ拒否等）を挟んだ遅延行を点 `GetItem` だけで無限探索することはできない。また先頭側でも `gsiMin - 1 > PREFIX_EXHAUSTIVE_LIMIT`（既定 64）の場合、1.x の大量 hard delete 済み履歴や大規模ソフト削除履歴を全件遡らないため、途中の `Soft`/`Tombstone` または連続 `CONSECUTIVE_ABSENT_STOP` 回の `Absent` で探索を打ち切る有界設計としている。これらの境界では Soft delete だけでなく Hard delete でも真の最大番号へ tombstone を置けない場合があり得るため、I1-dense および I2-dense・`docs/known-gaps.md` に明示する。
 
 ## 4. PBT（性質ベーステスト）の性質と除外なし方針
 
