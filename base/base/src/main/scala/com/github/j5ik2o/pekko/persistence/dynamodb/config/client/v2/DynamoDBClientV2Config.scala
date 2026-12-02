@@ -25,6 +25,7 @@ import net.ceedubs.ficus.Ficus._
 import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ ClassCheckUtils, LoggingSupport }
 import com.typesafe.config.{ Config, ConfigFactory }
 
+import java.util.Locale
 import scala.collection.immutable._
 import scala.concurrent.duration.FiniteDuration
 
@@ -104,7 +105,8 @@ object DynamoDBClientV2Config extends LoggingSupport {
             validateClientClasses
           )
       },
-      retryMode = config.getAs[String](CommonConfigKeys.retryModeKey).map(s => RetryMode.withName(s.toUpperCase)),
+      retryMode =
+        config.getAs[String](CommonConfigKeys.retryModeKey).map(s => RetryMode.withName(s.toUpperCase(Locale.ROOT))),
       executionInterceptorsProviderClassName = {
         val className = config.as[String](executionInterceptorProviderClassNameKey)
         ClassCheckUtils.requireClassByName(
