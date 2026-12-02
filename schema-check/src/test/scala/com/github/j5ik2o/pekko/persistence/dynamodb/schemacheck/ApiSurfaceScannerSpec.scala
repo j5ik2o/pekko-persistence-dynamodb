@@ -276,6 +276,24 @@ final class ApiSurfaceScannerSpec extends AnyFreeSpec with Matchers {
     )
   }
 
+  "annotations with nested parentheses or a parenthesis in a literal still expose the declaration" in {
+    val declarations = scan("""class Nested {
+      |  @Mark(((1))) protected def nestedParens: Int = 1
+      |  @Mark('x') protected def charArgument: Int = 2
+      |  @Mark(')') protected def closingParenInChar: Int = 3
+      |  @Mark((")"), '(', (1)) protected def mixedArguments: Int = 4
+      |  @Mark((1)) private def hiddenByNested: Int = 5
+      |}
+      |""".stripMargin)
+    declarations.map(d => (d.owner, d.header)) should contain theSameElementsAs Vector(
+      ""       -> "class Nested",
+      "Nested" -> "@Mark(((1))) protected def nestedParens: Int",
+      "Nested" -> "@Mark('x') protected def charArgument: Int",
+      "Nested" -> "@Mark(')') protected def closingParenInChar: Int",
+      "Nested" -> """@Mark((")"), '(', (1)) protected def mixedArguments: Int"""
+    )
+  }
+
   "the repository surface records unqualified protected members of DockerControllerHelperUtil" in {
     val declarations = PublicApiSurface.of(Repo.locate().root)
     val members      = declarations.filter(_.owner == "DockerControllerHelperUtil").map(_.header)
