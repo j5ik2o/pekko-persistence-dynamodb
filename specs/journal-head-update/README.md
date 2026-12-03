@@ -2,12 +2,12 @@
 
 The model follows one event at sequence number 2. A journal row and its head event change together on commit. A competing writer can replace the head revision before the first transaction checks its condition. The store must reread the head and use its current revision for the next condition.
 
-The fixtures use -1 for a missing revision and -2 for the stored decimal 1.5. The other numbers are exact DynamoDB integers. Sequence-number regressions, malformed event lists and the 400 KiB size limit have separate store tests.
+The fixtures use -1 for a missing revision and -2 for the stored decimal 1.5. The other numbers are exact DynamoDB integers. The traces include a newer head with a reset revision, a head that moved backwards, an invalid reread, and an absent target event at the maximum revision. Separate store tests cover malformed event lists and the 400 KiB size limit.
 
-To regenerate the seven ITF traces replayed by `JournalRowStoreSpec`, run this from the repository root with the Quint version in `package-lock.json`.
+To regenerate the eleven ITF traces replayed by `JournalRowStoreSpec`, run this from the repository root with the Quint version in `package-lock.json`.
 
 ```sh
-for scenario in missing zero lastAllowed atLimit malformed retried backwards; do
+for scenario in missing zero lastAllowed atLimit malformed retried backwards outside headMovesBack newHead badReread; do
   quint run specs/journal-head-update/headUpdate.qnt --backend typescript \
     --init "$scenario" --invariant safe --max-steps 5 --seed 0x1090 \
     --out-itf "journal/journal-base/src/test/resources/head-update/$scenario.itf.json"

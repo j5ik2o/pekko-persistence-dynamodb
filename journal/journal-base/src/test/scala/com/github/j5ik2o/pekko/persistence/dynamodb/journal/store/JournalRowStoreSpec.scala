@@ -987,10 +987,20 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
   "replay the head update ITF traces against the transaction store" in {
     val revision                         = AttributeName("revision")
     def numeric(value: Long): BigDecimal = if (value == -2L) BigDecimal("1.5") else BigDecimal(value)
-    def storedHead(value: Long): AttributeMap =
-      if (value == -1L) headItem() else headItem().updated(revision, DdbValue.Num(numeric(value)))
 
-    val scenarios = Seq("missing", "zero", "lastAllowed", "atLimit", "malformed", "retried", "backwards")
+    val scenarios = Seq(
+      "missing",
+      "zero",
+      "lastAllowed",
+      "atLimit",
+      "malformed",
+      "retried",
+      "backwards",
+      "outside",
+      "headMovesBack",
+      "newHead",
+      "badReread"
+    )
     scenarios.foreach { name =>
       withClue(s"$name: ") {
         val trace  = com.typesafe.config.ConfigFactory.parseResources(s"head-update/$name.itf.json")
@@ -999,9 +1009,16 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
         val last   = states.last
         def number(state: com.typesafe.config.Config, field: String): Long =
           state.getConfig(field).getString("\"#bigint\"").toLong
-        val initial      = number(first, "initial")
-        val conditions   = last.getConfigList("sent").asScala.map(_.getString("\"#bigint\"").toLong)
-        val transactions = scala.collection.mutable.ArrayBuffer.empty[Operation.TransactWrite]
+        def storedHead(value: Long, headNr: Long, eventBody: String): AttributeMap = {
+          val events =
+            Vector(headEvent(1, "old1")) ++ Option.when(first.getBoolean("hasEvent"))(headEvent(2, eventBody))
+          val item = headItem(sequenceNr = headNr, events = events)
+          if (value == -1L) item else item.updated(revision, DdbValue.Num(numeric(value)))
+        }
+        val initial            = number(first, "initial")
+        val sequenceConditions = last.getConfigList("sentHeads").asScala.map(_.getString("\"#bigint\"").toLong)
+        val conditions         = last.getConfigList("sent").asScala.map(_.getString("\"#bigint\"").toLong)
+        val transactions       = scala.collection.mutable.ArrayBuffer.empty[Operation.TransactWrite]
         val fixture = newFixture(
           headConfig = Some(headModeConfig),
           wrap = memory =>
@@ -1013,7 +1030,7 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
                 operation match {
                   case tx: Operation.TransactWrite =>
                     if (transactions.isEmpty && first.getBoolean("conflict"))
-                      memory.seed(headTableName, storedHead(number(first, "next")))
+                      memory.seed(headTableName, storedHead(number(first, "next"), number(first, "nextHead"), "old2"))
                     transactions += tx
                   case _ => ()
                 }
@@ -1021,18 +1038,23 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
               }
             }
         )
-        fixture.adapter.seed(headTableName, storedHead(initial))
+        fixture.adapter.seed(headTableName, storedHead(initial, number(first, "initialHead"), "old2"))
         run(fixture.store.write(Seq(JournalTestSupport.row(persistenceId, 2L, "old2"))))
         val result = Await
           .ready(
             fixture.store.update(JournalTestSupport.row(persistenceId, 2L, "new2")).runWith(Sink.head),
             30.seconds
           ).value.get
-        if (last.getString("phase") == "done") result.isSuccess shouldBe true
-        else result.failed.get shouldBe an[IllegalStateException]
+        last.getString("phase") match {
+          case "done"    => result.isSuccess shouldBe true
+          case "outside" => result.failed.get shouldBe a[JournalHeadAsyncUpdateEventUnsupportedException]
+          case "refused" => result.failed.get shouldBe an[IllegalStateException]
+          case phase     => fail(s"non-terminal ITF phase $phase")
+        }
 
         transactions.size shouldBe conditions.size
-        transactions.zip(conditions).foreach { case (tx, expected) =>
+        sequenceConditions.size shouldBe conditions.size
+        transactions.zip(conditions.zip(sequenceConditions)).foreach { case (tx, (expected, expectedHeadNr)) =>
           val Vector(_: TransactItem.Update, put: TransactItem.Put) = tx.items
           val revisionCondition =
             if (expected == -1L) Condition.AttributeNotExists(revision)
@@ -1045,16 +1067,17 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
           put.condition shouldBe Some(
             Condition.And(
               Condition
-                .Compare(Operand.Column(schema.sequenceNr), CompareOp.Eq, Operand.Literal(DdbValue.Num(BigDecimal(2)))),
+                .Compare(
+                  Operand.Column(schema.sequenceNr),
+                  CompareOp.Eq,
+                  Operand.Literal(DdbValue.Num(BigDecimal(expectedHeadNr)))
+                ),
               revisionCondition
             )
           )
         }
         val key = RowKey(headTableName, AttributeMap.of(schema.persistenceId -> DdbValue.Str(persistenceId.asString)))
-        val expectedHead = storedHead(number(last, "stored")).updated(
-          AttributeName("events"),
-          DdbValue.L(Vector(headEvent(1, "old1"), headEvent(2, last.getString("event"))))
-        )
+        val expectedHead = storedHead(number(last, "stored"), number(last, "head"), last.getString("event"))
         val Vector(OperationResult.Item(Some(actualHead))) =
           run(fixture.adapter.run(Operation.Get(headTableName, key, consistentRead = true)))
         actualHead.sorted shouldBe expectedHead.sorted
@@ -1084,6 +1107,27 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
       failure shouldBe an[IllegalStateException]
       failure.getMessage should include(name)
       adapter.transactions shouldBe empty
+    }
+  }
+
+  "parse exact non-negative head and event numbers independently of whether revision can be advanced" in {
+    val names = ObservedHead.Names(
+      schema.sequenceNr,
+      AttributeName("events"),
+      AttributeName("revision"),
+      "sequence-nr",
+      "message"
+    )
+    Seq("0", "1", "2.0", Long.MaxValue.toString).foreach { input =>
+      val value = DdbValue.Num(BigDecimal(input))
+      val item =
+        headItem(events = Vector(DdbValue.M(Vector("sequence-nr" -> value, "message" -> DdbValue.Bin(Vector.empty)))))
+          .updated(schema.sequenceNr, value).updated(names.revision, value)
+      val parsed   = ObservedHead.parse(item, names).toOption.get
+      val expected = BigDecimal(input).toLongExact
+      parsed.sequenceNr.value shouldBe expected
+      parsed.events.head.sequenceNr.value shouldBe expected
+      parsed.revision.map(_.value) shouldBe Some(expected)
     }
   }
 
