@@ -51,6 +51,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head.{
   JournalHeadMissingException,
   JournalHeadRow,
   JournalHeadRowUpdateRejectedException,
+  JournalRowSize,
   JournalRowUpdateRejection
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.schema.{ JournalKeyCodec, JournalRowCodec, JournalSchema }
@@ -1699,8 +1700,8 @@ final class JournalRowStore(
       if (key.table == schema.table && PersistenceIdKeyParts.fitsDynamoDB(pk, sk)) {
         val partitionKey = PartitionKey(pk)
         val sortKey      = SortKey(sk)
-        if (countWriteToken) DynamoDBItemSizeCalculator.journalItemSize(row, journalColumns, partitionKey, sortKey)
-        else DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(row, journalColumns, partitionKey, sortKey)
+        if (countWriteToken) JournalRowSize.withWriteToken(row, journalColumns, partitionKey, sortKey)
+        else JournalRowSize.withoutWriteToken(row, journalColumns, partitionKey, sortKey)
       } else {
         // Internal keys outside the journal schema keep the original size arithmetic, including absent columns.
         if (countWriteToken) DynamoDBItemSizeCalculator.journalItemSize(row, journalColumns, pk, sk)

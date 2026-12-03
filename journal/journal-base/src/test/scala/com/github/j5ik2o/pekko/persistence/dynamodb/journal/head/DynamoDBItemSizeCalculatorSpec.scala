@@ -124,6 +124,13 @@ final class DynamoDBItemSizeCalculatorSpec extends AnyWordSpec with Matchers {
 
   "DynamoDBItemSizeCalculator" should {
 
+    "keep uncast Java null calls bound to the String methods" in {
+      val calls = compatibility.JournalSizeJavaCalls.nullKeyCalls(journalRow(1, 1), journalColumns)
+      calls.foreach { call =>
+        intercept[NullPointerException](call.getAsInt())
+      }
+    }
+
     "count the same UTF-8 key bytes through both APIs at the journal item limit" in {
       for {
         deleted <- Seq(false, true)
@@ -134,9 +141,9 @@ final class DynamoDBItemSizeCalculatorSpec extends AnyWordSpec with Matchers {
         val row  = journalRow(1, 1, Some(tags)).copy(persistenceId = PersistenceId("i"), deleted = deleted)
         val typed =
           if (countToken)
-            DynamoDBItemSizeCalculator.journalItemSize(row, journalColumns, PartitionKey(pk), SortKey(sk))
+            JournalRowSize.withWriteToken(row, journalColumns, PartitionKey(pk), SortKey(sk))
           else
-            DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(
+            JournalRowSize.withoutWriteToken(
               row,
               journalColumns,
               PartitionKey(pk),
@@ -167,7 +174,7 @@ final class DynamoDBItemSizeCalculatorSpec extends AnyWordSpec with Matchers {
         DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(row, journalColumns, p, s) shouldBe bytes
         DynamoDBItemSizeCalculator.journalItemSize(row, journalColumns, p, s) shouldBe bytes + 27
       }
-      DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(
+      JournalRowSize.withoutWriteToken(
         row,
         journalColumns,
         PartitionKey(pk),

@@ -20,7 +20,8 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.head.{
   DynamoDBItemSizeCalculator,
   JournalHeadEvent,
   JournalHeadLimits,
-  JournalHeadRow
+  JournalHeadRow,
+  JournalRowSize
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{ JournalRow, PartitionKeyResolver, SortKeyResolver }
 
@@ -151,9 +152,9 @@ object JournalWritePlan {
       val sortKey      = sortKeyResolver.resolve(row.persistenceId, row.sequenceNumber)
       val size =
         if (countWriteToken)
-          DynamoDBItemSizeCalculator.journalItemSize(row, journalColumnsDefConfig, partitionKey, sortKey)
+          JournalRowSize.withWriteToken(row, journalColumnsDefConfig, partitionKey, sortKey)
         else
-          DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(
+          JournalRowSize.withoutWriteToken(
             row,
             journalColumnsDefConfig,
             partitionKey,

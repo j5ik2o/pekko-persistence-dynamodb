@@ -2213,7 +2213,7 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
     )
     val pad = "p" * 1000
     def sizeOf(message: String, partitionKey: String) =
-      com.github.j5ik2o.pekko.persistence.dynamodb.journal.head.DynamoDBItemSizeCalculator.journalItemSize(
+      com.github.j5ik2o.pekko.persistence.dynamodb.journal.head.JournalRowSize.withWriteToken(
         JournalTestSupport.row(accountX, 2L, message, ordering = 2L),
         columns,
         PartitionKey(partitionKey),

@@ -69,22 +69,6 @@ object DynamoDBItemSizeCalculator {
   ): Int =
     itemSize(row, columnsDefConfig, partitionKey, sortKey, countWriteToken = false)
 
-  private[dynamodb] def journalItemSize(
-      row: JournalRow,
-      columnsDefConfig: JournalColumnsDefConfig,
-      partitionKey: PartitionKey,
-      sortKey: SortKey
-  ): Int =
-    itemSize(row, columnsDefConfig, partitionKey.asString, sortKey.asString, countWriteToken = true)
-
-  private[dynamodb] def journalItemSizeWithoutWriteToken(
-      row: JournalRow,
-      columnsDefConfig: JournalColumnsDefConfig,
-      partitionKey: PartitionKey,
-      sortKey: SortKey
-  ): Int =
-    itemSize(row, columnsDefConfig, partitionKey.asString, sortKey.asString, countWriteToken = false)
-
   private def itemSize(
       row: JournalRow,
       columnsDefConfig: JournalColumnsDefConfig,
@@ -125,4 +109,28 @@ object DynamoDBItemSizeCalculator {
 
   private def attributeSize(name: String, valueSize: Int): Int = stringSize(name) + valueSize
 
+}
+
+// Keep typed keys on a separate owner so Java can still resolve the public methods with null literals.
+private[dynamodb] object JournalRowSize {
+  def withWriteToken(
+      row: JournalRow,
+      columnsDefConfig: JournalColumnsDefConfig,
+      partitionKey: PartitionKey,
+      sortKey: SortKey
+  ): Int =
+    DynamoDBItemSizeCalculator.journalItemSize(row, columnsDefConfig, partitionKey.asString, sortKey.asString)
+
+  def withoutWriteToken(
+      row: JournalRow,
+      columnsDefConfig: JournalColumnsDefConfig,
+      partitionKey: PartitionKey,
+      sortKey: SortKey
+  ): Int =
+    DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(
+      row,
+      columnsDefConfig,
+      partitionKey.asString,
+      sortKey.asString
+    )
 }
