@@ -370,12 +370,16 @@ private[dynamodb] trait DockerAssignedPort extends DockerControllerHelperUtil {
     catch {
       case scala.util.control.NonFatal(cleanupError) =>
         error.addSuppressed(cleanupError)
+      case cleanupError: InterruptedException =>
+        if (cleanupError ne error) error.addSuppressed(cleanupError)
     }
     if (controller.isDockerClientAutoClose) {
       try controller.dockerClient.close()
       catch {
         case scala.util.control.NonFatal(cleanupError) =>
           error.addSuppressed(cleanupError)
+        case cleanupError: InterruptedException =>
+          if (cleanupError ne error) error.addSuppressed(cleanupError)
       }
     }
   }

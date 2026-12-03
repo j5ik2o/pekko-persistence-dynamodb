@@ -16,6 +16,7 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.utils
 
 import com.github.dockerjava.api.DockerClient
+import com.github.dockerjava.api.DockerClientDelegate
 import com.github.dockerjava.api.command.{
   CreateContainerCmd,
   CreateContainerResponse,
@@ -509,6 +510,84 @@ class DockerPortBindingResolverSpec extends AnyFreeSpec with Matchers {
           Thread.interrupted()
           helper.closeTransport()
         }
+      }
+    }
+
+    "preserves the original wait exception and still closes the client when removal is interrupted" in {
+      val original     = new InterruptedException("wait interrupted")
+      val secondary    = new InterruptedException("remove interrupted")
+      var ownerCloses  = 0
+      val ownerClient  = trackingClient(() => ownerCloses += 1)
+      val helperClient = trackingClient(() => ())
+
+      val fakeController = new FakeDynamoDBLocalController(
+        ownerClient = ownerClient,
+        onRemove = () => throw secondary,
+        onInspect = () => throw original
+      )
+
+      val helper = new FakeDockerAssignedPort(helperClient, fakeController)
+      try {
+        val error = intercept[InterruptedException](helper.dynamoDBPort)
+        error should be theSameInstanceAs original
+        error.getSuppressed.map(_.getMessage).toList shouldBe List("remove interrupted")
+        ownerCloses shouldBe 1
+        Thread.currentThread().isInterrupted shouldBe true
+      } finally {
+        Thread.interrupted()
+        helper.closeTransport()
+      }
+    }
+
+    "preserves the original wait exception when the owned client close is also interrupted" in {
+      val original       = new InterruptedException("wait interrupted")
+      val closeInterrupt = new InterruptedException("close interrupted")
+      var ownerCloses    = 0
+      val ownerClient = new DockerClientDelegate {
+        override def close(): Unit = { ownerCloses += 1; throw closeInterrupt }
+      }
+      val helperClient = trackingClient(() => ())
+
+      val fakeController = new FakeDynamoDBLocalController(
+        ownerClient = ownerClient,
+        onRemove = () => (),
+        onInspect = () => throw original
+      )
+
+      val helper = new FakeDockerAssignedPort(helperClient, fakeController)
+      try {
+        val error = intercept[InterruptedException](helper.dynamoDBPort)
+        error should be theSameInstanceAs original
+        error.getSuppressed.map(_.getMessage).toList shouldBe List("close interrupted")
+        ownerCloses shouldBe 1
+        Thread.currentThread().isInterrupted shouldBe true
+      } finally {
+        Thread.interrupted()
+        helper.closeTransport()
+      }
+    }
+
+    "does not self-suppress when removal raises the same InterruptedException instance" in {
+      val original     = new InterruptedException("wait interrupted")
+      var ownerCloses  = 0
+      val ownerClient  = trackingClient(() => ownerCloses += 1)
+      val helperClient = trackingClient(() => ())
+
+      val fakeController = new FakeDynamoDBLocalController(
+        ownerClient = ownerClient,
+        onRemove = () => throw original,
+        onInspect = () => throw original
+      )
+
+      val helper = new FakeDockerAssignedPort(helperClient, fakeController)
+      try {
+        val error = intercept[InterruptedException](helper.dynamoDBPort)
+        error should be theSameInstanceAs original
+        error.getSuppressed shouldBe empty
+        ownerCloses shouldBe 1
+      } finally {
+        Thread.interrupted()
+        helper.closeTransport()
       }
     }
 
