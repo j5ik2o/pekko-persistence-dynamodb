@@ -58,10 +58,17 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.write.WriteRejection
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{
   JournalPluginContext,
   JournalRow,
+  PartitionKey,
   PartitionKeyResolver,
+  SortKey,
   SortKeyResolver
 }
-import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.{
+  PersistenceId,
+  PersistenceIdKeyParts,
+  Revision,
+  SequenceNumber
+}
 import com.typesafe.config.{ ConfigFactory, ConfigValueFactory }
 
 import java.nio.ByteBuffer
@@ -1686,21 +1693,19 @@ final class JournalRowStore(
   ): Option[WriteRejection.JournalRowTooLarge] = {
     def keyPart(name: AttributeName): String =
       key.values.get(name).collect { case DdbValue.Str(value) => value }.getOrElse("")
+    val pk = keyPart(schema.partitionKey)
+    val sk = keyPart(schema.sortKey)
     val size =
-      if (countWriteToken)
-        DynamoDBItemSizeCalculator.journalItemSize(
-          row,
-          journalColumns,
-          keyPart(schema.partitionKey),
-          keyPart(schema.sortKey)
-        )
-      else
-        DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(
-          row,
-          journalColumns,
-          keyPart(schema.partitionKey),
-          keyPart(schema.sortKey)
-        )
+      if (key.table == schema.table && PersistenceIdKeyParts.fitsDynamoDB(pk, sk)) {
+        val partitionKey = PartitionKey(pk)
+        val sortKey      = SortKey(sk)
+        if (countWriteToken) DynamoDBItemSizeCalculator.journalItemSize(row, journalColumns, partitionKey, sortKey)
+        else DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(row, journalColumns, partitionKey, sortKey)
+      } else {
+        // Internal keys outside the journal schema keep the original size arithmetic, including absent columns.
+        if (countWriteToken) DynamoDBItemSizeCalculator.journalItemSize(row, journalColumns, pk, sk)
+        else DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(row, journalColumns, pk, sk)
+      }
     if (size > JournalHeadLimits.MaxItemSizeBytes)
       Some(
         WriteRejection.JournalRowTooLarge(
@@ -1737,7 +1742,7 @@ final class JournalRowStore(
             illegalState(s"the JournalHead item is malformed: $detail")
           case Right(observed) if previous.exists(observed.isBehind) =>
             illegalState(
-              s"the JournalHead item went backwards from (${previous.get.sequenceNr}, ${previous.get.revisionOrZero}) to (${observed.sequenceNr}, ${observed.revisionOrZero})"
+              s"the JournalHead item went backwards from (${previous.get.sequenceNr.value}, ${previous.get.revisionOrZero.value}) to (${observed.sequenceNr.value}, ${observed.revisionOrZero.value})"
             )
           case Right(observed) =>
             replaceHeadEvent(head, observed, row) match {
@@ -1873,22 +1878,28 @@ final class JournalRowStore(
       row: JournalRow
   ): Either[Throwable, (Condition, AttributeMap)] = {
     val persistenceId = row.persistenceId.asString
-    val target        = BigDecimal(row.sequenceNumber.value)
+    val target        = row.sequenceNumber
     if (!observed.events.exists(_.sequenceNr == target)) {
       Left(new JournalHeadAsyncUpdateEventUnsupportedException(persistenceId, row.sequenceNumber.value))
+    } else if (observed.revisionOrZero == Revision.MaxValue) {
+      Left(
+        new IllegalStateException(
+          s"persistenceId=[$persistenceId]: cannot update the event at sequence number ${target.value} because the JournalHead revision has reached ${Revision.MaxValue.value}"
+        )
+      )
     } else {
       val replaced = observed.events.map(event =>
         if (event.sequenceNr == target) event.withMessage(head.names.eventMessage, row.message.toVector) else event
       )
-      val newRevision = observed.revisionOrZero + 1
+      val newRevision = Revision(observed.revisionOrZero.value + 1L)
       val headRow = JournalHeadRow(
         row.persistenceId,
-        SequenceNumber(observed.sequenceNr.toLong),
-        replaced.map(event => JournalHeadEvent(SequenceNumber(event.sequenceNr.toLong), event.message.toArray))
+        observed.sequenceNr,
+        replaced.map(event => JournalHeadEvent(event.sequenceNr, event.message.toArray))
       )
       val headSize = DynamoDBItemSizeCalculator.journalHeadItemSize(headRow, head.columns) +
         DynamoDBItemSizeCalculator.stringSize(head.revision.value) +
-        DynamoDBItemSizeCalculator.numberSize(newRevision.toLong)
+        DynamoDBItemSizeCalculator.numberSize(newRevision.value)
       if (headSize > JournalHeadLimits.MaxItemSizeBytes) {
         Left(
           WriteRejection
@@ -1899,10 +1910,14 @@ final class JournalRowStore(
           Condition.Compare(
             Operand.Column(head.sequenceNr),
             CompareOp.Eq,
-            Operand.Literal(DdbValue.Num(observed.sequenceNr))
+            Operand.Literal(DdbValue.Num(BigDecimal(observed.sequenceNr.value)))
           ),
           observed.revision.fold[Condition](Condition.AttributeNotExists(head.revision))(revision =>
-            Condition.Compare(Operand.Column(head.revision), CompareOp.Eq, Operand.Literal(DdbValue.Num(revision)))
+            Condition.Compare(
+              Operand.Column(head.revision),
+              CompareOp.Eq,
+              Operand.Literal(DdbValue.Num(BigDecimal(revision.value)))
+            )
           )
         )
         Right(
@@ -1910,7 +1925,7 @@ final class JournalRowStore(
             unchanged,
             observed.item
               .updated(head.events, DdbValue.L(replaced.map(_.toValue)))
-              .updated(head.revision, DdbValue.Num(newRevision))
+              .updated(head.revision, DdbValue.Num(BigDecimal(newRevision.value)))
           )
         )
       }

@@ -147,8 +147,8 @@ object JournalWritePlan {
       countWriteToken: Boolean
   ): Seq[(JournalRow, Int)] =
     rows.map { row =>
-      val partitionKey = partitionKeyResolver.resolve(row.persistenceId, row.sequenceNumber).asString
-      val sortKey      = sortKeyResolver.resolve(row.persistenceId, row.sequenceNumber).asString
+      val partitionKey = partitionKeyResolver.resolve(row.persistenceId, row.sequenceNumber)
+      val sortKey      = sortKeyResolver.resolve(row.persistenceId, row.sequenceNumber)
       val size =
         if (countWriteToken)
           DynamoDBItemSizeCalculator.journalItemSize(row, journalColumnsDefConfig, partitionKey, sortKey)

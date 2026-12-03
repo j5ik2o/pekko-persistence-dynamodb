@@ -1,0 +1,4 @@
+pass headUpdate.qnt --invariant safe --witnesses success refused --max-samples 100 --max-steps 5 --seed 0x1090
+violation headUpdate.qnt --init malformed --step truncate --invariant safe --max-samples 1 --max-steps 4 --seed 0x1090
+violation headUpdate.qnt --init atLimit --step overflow --invariant safe --max-samples 1 --max-steps 4 --seed 0x1090
+violation headUpdate.qnt --init retried --step stale --invariant safe --max-samples 1 --max-steps 5 --seed 0x1090

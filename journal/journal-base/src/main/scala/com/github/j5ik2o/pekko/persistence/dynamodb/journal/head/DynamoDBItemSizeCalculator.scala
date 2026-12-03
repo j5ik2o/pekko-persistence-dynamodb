@@ -15,7 +15,7 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal.head
 
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.JournalRow
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{ JournalRow, PartitionKey, SortKey }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{
   JournalColumnsDefConfig,
   JournalHeadColumnsDefConfig
@@ -68,6 +68,22 @@ object DynamoDBItemSizeCalculator {
       sortKey: String
   ): Int =
     itemSize(row, columnsDefConfig, partitionKey, sortKey, countWriteToken = false)
+
+  private[dynamodb] def journalItemSize(
+      row: JournalRow,
+      columnsDefConfig: JournalColumnsDefConfig,
+      partitionKey: PartitionKey,
+      sortKey: SortKey
+  ): Int =
+    itemSize(row, columnsDefConfig, partitionKey.asString, sortKey.asString, countWriteToken = true)
+
+  private[dynamodb] def journalItemSizeWithoutWriteToken(
+      row: JournalRow,
+      columnsDefConfig: JournalColumnsDefConfig,
+      partitionKey: PartitionKey,
+      sortKey: SortKey
+  ): Int =
+    itemSize(row, columnsDefConfig, partitionKey.asString, sortKey.asString, countWriteToken = false)
 
   private def itemSize(
       row: JournalRow,
