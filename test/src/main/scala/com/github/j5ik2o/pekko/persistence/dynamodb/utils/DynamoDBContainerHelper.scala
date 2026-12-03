@@ -360,17 +360,18 @@ private[dynamodb] trait DockerAssignedPort extends DockerControllerHelperUtil {
         throw error
       case error: InterruptedException =>
         cleanupFailedStart(error)
-        Thread.currentThread().interrupt()
         throw error
     }
   }
 
   private def cleanupFailedStart(error: Throwable): Unit = {
+    var interrupted = error.isInstanceOf[InterruptedException]
     try controller.removeContainer(_.withForce(true))
     catch {
       case scala.util.control.NonFatal(cleanupError) =>
         error.addSuppressed(cleanupError)
       case cleanupError: InterruptedException =>
+        interrupted = true
         if (cleanupError ne error) error.addSuppressed(cleanupError)
     }
     if (controller.isDockerClientAutoClose) {
@@ -379,9 +380,11 @@ private[dynamodb] trait DockerAssignedPort extends DockerControllerHelperUtil {
         case scala.util.control.NonFatal(cleanupError) =>
           error.addSuppressed(cleanupError)
         case cleanupError: InterruptedException =>
+          interrupted = true
           if (cleanupError ne error) error.addSuppressed(cleanupError)
       }
     }
+    if (interrupted) Thread.currentThread().interrupt()
   }
 }
 

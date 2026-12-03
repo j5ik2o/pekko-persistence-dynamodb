@@ -591,6 +591,60 @@ class DockerPortBindingResolverSpec extends AnyFreeSpec with Matchers {
       }
     }
 
+    "restores the interrupt status when removal is interrupted after an ordinary wait failure" in {
+      val original     = new IllegalStateException("ordinary wait failure")
+      val secondary    = new InterruptedException("remove interrupted")
+      var ownerCloses  = 0
+      val ownerClient  = trackingClient(() => ownerCloses += 1)
+      val helperClient = trackingClient(() => ())
+
+      val fakeController = new FakeDynamoDBLocalController(
+        ownerClient = ownerClient,
+        onRemove = () => throw secondary,
+        onInspect = () => throw original
+      )
+
+      val helper = new FakeDockerAssignedPort(helperClient, fakeController)
+      try {
+        val error = intercept[IllegalStateException](helper.dynamoDBPort)
+        error should be theSameInstanceAs original
+        error.getSuppressed.map(_.getMessage).toList shouldBe List("remove interrupted")
+        ownerCloses shouldBe 1
+        Thread.currentThread().isInterrupted shouldBe true
+      } finally {
+        Thread.interrupted()
+        helper.closeTransport()
+      }
+    }
+
+    "restores the interrupt status when the owned client close is interrupted after an ordinary wait failure" in {
+      val original       = new IllegalStateException("ordinary wait failure")
+      val closeInterrupt = new InterruptedException("close interrupted")
+      var ownerCloses    = 0
+      val ownerClient = new DockerClientDelegate {
+        override def close(): Unit = { ownerCloses += 1; throw closeInterrupt }
+      }
+      val helperClient = trackingClient(() => ())
+
+      val fakeController = new FakeDynamoDBLocalController(
+        ownerClient = ownerClient,
+        onRemove = () => (),
+        onInspect = () => throw original
+      )
+
+      val helper = new FakeDockerAssignedPort(helperClient, fakeController)
+      try {
+        val error = intercept[IllegalStateException](helper.dynamoDBPort)
+        error should be theSameInstanceAs original
+        error.getSuppressed.map(_.getMessage).toList shouldBe List("close interrupted")
+        ownerCloses shouldBe 1
+        Thread.currentThread().isInterrupted shouldBe true
+      } finally {
+        Thread.interrupted()
+        helper.closeTransport()
+      }
+    }
+
     "preserves the original exception and keeps cleaning up when container removal fails" in {
       var ownerCloses    = 0
       val ownerClient    = trackingClient(() => ownerCloses += 1)
@@ -620,6 +674,7 @@ class DockerPortBindingResolverSpec extends AnyFreeSpec with Matchers {
         error.getMessage should include("container-exited-cleanup-failure")
         error.getSuppressed.map(_.getMessage) should contain("synthetic removal failure")
         ownerCloses shouldBe 1
+        Thread.currentThread().isInterrupted shouldBe false
       } finally helper.closeTransport()
     }
   }
