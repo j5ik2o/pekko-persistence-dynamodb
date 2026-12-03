@@ -358,6 +358,10 @@ private[dynamodb] trait DockerAssignedPort extends DockerControllerHelperUtil {
       case scala.util.control.NonFatal(error) =>
         cleanupFailedStart(error)
         throw error
+      case error: InterruptedException =>
+        cleanupFailedStart(error)
+        Thread.currentThread().interrupt()
+        throw error
     }
   }
 

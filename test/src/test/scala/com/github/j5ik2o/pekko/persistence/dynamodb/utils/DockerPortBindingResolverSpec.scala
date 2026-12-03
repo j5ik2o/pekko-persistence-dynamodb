@@ -34,6 +34,8 @@ import org.scalatest.matchers.should.Matchers
 
 import java.lang.reflect.{ InvocationHandler, Method, Proxy }
 import java.util.{ Collections, Map => JMap }
+import java.util.concurrent.{ CountDownLatch, TimeUnit }
+import java.util.concurrent.atomic.{ AtomicBoolean, AtomicReference }
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration._
 
@@ -420,6 +422,127 @@ class DockerPortBindingResolverSpec extends AnyFreeSpec with Matchers {
         ownerCloses shouldBe 1
       } finally helper.closeTransport()
     }
+
+    "cleans up and restores the interrupt status when the binding wait is interrupted" in {
+      var ownerCloses  = 0
+      var removed      = false
+      val ownerClient  = trackingClient(() => ownerCloses += 1)
+      val helperClient = trackingClient(() => ())
+
+      val portsWithNull = new Ports()
+      portsWithNull.bind(DynamoDbPort, null)
+      val notReadyResponse = inspectResponse(
+        id = "container-interrupted",
+        ports = portsWithNull,
+        status = Some("running"),
+        running = Some(true)
+      )
+
+      val inspected = new CountDownLatch(1)
+      val fakeController = new FakeDynamoDBLocalController(
+        ownerClient = ownerClient,
+        onRemove = () => removed = true,
+        onInspect = () => {
+          inspected.countDown()
+          notReadyResponse
+        }
+      )
+
+      val helper      = new FakeDockerAssignedPort(helperClient, fakeController)
+      val thrown      = new AtomicReference[Throwable]()
+      val interrupted = new AtomicBoolean(false)
+      val worker = new Thread(new Runnable {
+        override def run(): Unit =
+          try helper.dynamoDBPort
+          catch {
+            case error: Throwable =>
+              thrown.set(error)
+              interrupted.set(Thread.currentThread().isInterrupted)
+          } finally {
+            Thread.interrupted()
+          }
+      })
+
+      try {
+        worker.start()
+        inspected.await(5, TimeUnit.SECONDS) shouldBe true
+        worker.interrupt()
+        worker.join(5000L)
+        worker.isAlive shouldBe false
+
+        thrown.get() shouldBe a[InterruptedException]
+        removed shouldBe true
+        ownerCloses shouldBe 1
+        interrupted.get() shouldBe true
+      } finally {
+        worker.interrupt()
+        worker.join(1000L)
+        helper.closeTransport()
+      }
+    }
+
+    "rethrows the same InterruptedException and honors ownership when cleanup fails during an interrupted wait" in {
+      val interruptError = new InterruptedException("synthetic interrupt")
+      val removalFailure = new IllegalStateException("synthetic removal failure")
+
+      Vector(true, false).foreach { autoClose =>
+        var ownerCloses  = 0
+        var helperCloses = 0
+        val ownerClient  = trackingClient(() => ownerCloses += 1)
+        val helperClient = trackingClient(() => helperCloses += 1)
+
+        val fakeController = new FakeDynamoDBLocalController(
+          ownerClient = ownerClient,
+          onRemove = () => throw removalFailure,
+          onInspect = () => throw interruptError,
+          autoClose = autoClose
+        )
+
+        val helper = new FakeDockerAssignedPort(helperClient, fakeController)
+        try {
+          val error = intercept[InterruptedException](helper.dynamoDBPort)
+          error should be theSameInstanceAs interruptError
+          error.getSuppressed.map(_.getMessage) should contain("synthetic removal failure")
+          if (autoClose) ownerCloses shouldBe 1 else ownerCloses shouldBe 0
+          helperCloses shouldBe 0
+        } finally {
+          Thread.interrupted()
+          helper.closeTransport()
+        }
+      }
+    }
+
+    "preserves the original exception and keeps cleaning up when container removal fails" in {
+      var ownerCloses    = 0
+      val ownerClient    = trackingClient(() => ownerCloses += 1)
+      val helperClient   = trackingClient(() => ())
+      val removalFailure = new IllegalStateException("synthetic removal failure")
+
+      val portsWithNull = new Ports()
+      portsWithNull.bind(DynamoDbPort, null)
+      val exitedResponse = inspectResponse(
+        id = "container-exited-cleanup-failure",
+        ports = portsWithNull,
+        status = Some("exited"),
+        running = Some(false),
+        oomKilled = Some(true),
+        exitCode = Some(137L)
+      )
+
+      val fakeController = new FakeDynamoDBLocalController(
+        ownerClient = ownerClient,
+        onRemove = () => throw removalFailure,
+        onInspect = () => exitedResponse
+      )
+
+      val helper = new FakeDockerAssignedPort(helperClient, fakeController)
+      try {
+        val error = intercept[IllegalStateException](helper.dynamoDBPort)
+        error.getMessage should include("container-exited-cleanup-failure")
+        error.getSuppressed.map(_.getMessage) should contain("synthetic removal failure")
+        ownerCloses shouldBe 1
+      } finally helper.closeTransport()
+    }
   }
 
   private def boundPorts(exposedPort: ExposedPort, hostPort: Int): Ports = {
@@ -460,8 +583,9 @@ class DockerPortBindingResolverSpec extends AnyFreeSpec with Matchers {
   private final class FakeDynamoDBLocalController(
       ownerClient: DockerClient,
       onRemove: () => Unit,
-      onInspect: () => InspectContainerResponse
-  ) extends DynamoDBLocalController(ownerClient, isDockerClientAutoClose = true)(0) {
+      onInspect: () => InspectContainerResponse,
+      autoClose: Boolean = true
+  ) extends DynamoDBLocalController(ownerClient, isDockerClientAutoClose = autoClose)(0) {
     private var currentId: Option[String] = None
 
     override def containerId: Option[String]                                 = currentId
