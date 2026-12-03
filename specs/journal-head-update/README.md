@@ -15,3 +15,5 @@ done
 ```
 
 The replay reads the initial observation, the external write, the expected conditions of every transaction attempt, the terminal outcome and the final journal and head images from each trace. The three negative controls in `ci-runs.txt` allow a malformed revision, increment the maximum revision, or condition a retry on the previous observation.
+
+The overflow mutant uses the TypeScript evaluator so that it can represent the deliberately invalid result `Long.MaxValue + 1`. The Rust evaluator stops on that arithmetic overflow before it can test the invariant.
