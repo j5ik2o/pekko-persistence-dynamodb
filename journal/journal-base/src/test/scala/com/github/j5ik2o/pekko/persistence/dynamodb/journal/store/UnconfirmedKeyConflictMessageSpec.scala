@@ -26,7 +26,12 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{
   OperationResult
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.schema.JournalTestSupport
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{ PartitionKey, PartitionKeyResolver }
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{
+  PartitionKey,
+  PartitionKeyResolver,
+  SortKey,
+  SortKeyResolver
+}
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.freespec.AnyFreeSpec
@@ -91,6 +96,13 @@ final class UnconfirmedKeyConflictMessageSpec extends AnyFreeSpec with Matchers 
       PartitionKey("shared")
   }
 
+  /** Ignores the sequence number so different sequence numbers of the same persistence id collide on one key (#1063).
+    */
+  private val constantSortKey: SortKeyResolver = new SortKeyResolver {
+    override def resolve(persistenceId: PersistenceId, sequenceNumber: SequenceNumber): SortKey =
+      SortKey("constant")
+  }
+
   /** Answers every GetItem as `read` says, and passes every other request to the table. */
   private final class ReadingAfterRefusal(delegate: InMemoryDdbAdapter, read: ReadAfterRefusal, failure: Throwable)
       extends DdbClientAdapter {
@@ -107,11 +119,14 @@ final class UnconfirmedKeyConflictMessageSpec extends AnyFreeSpec with Matchers 
     override def close(): Unit = ()
   }
 
-  private def storeOver(adapter: DdbClientAdapter): JournalRowStore =
+  private def storeOver(
+      adapter: DdbClientAdapter,
+      sortResolver: SortKeyResolver = sortKeyResolver
+  ): JournalRowStore =
     new JournalRowStore(
       schema = schema,
       partitionKeyResolver = sharedPartitionKey,
-      sortKeyResolver = sortKeyResolver,
+      sortKeyResolver = sortResolver,
       adapter = adapter,
       queryBatchSize = 2,
       consistentRead = false,
@@ -165,8 +180,34 @@ final class UnconfirmedKeyConflictMessageSpec extends AnyFreeSpec with Matchers 
     "says that two ids resolve to the same key when the read after the refusal finds the row of another id" in {
       val conflict = conflictOf(ReadAfterRefusal.TheOtherRow)
       conflict.conflictingPersistenceId shouldBe Some(idB.asString)
-      messageOf(conflict) should include(sameKeyClaim)
+      conflict.getCause shouldBe null
+      messageOf(conflict) should include("The two ids resolve to the same key")
+      messageOf(conflict) should include("issues/1009")
       messageOf(conflict) should include(s"persistenceId=[${idB.asString}]")
+    }
+
+    "says that another sequence number of the same persistence id holds the key when a custom SortKeyResolver collides (#1063)" in {
+      val table = new InMemoryDdbAdapter(Map(schema.table -> Vector(schema.partitionKey, schema.sortKey)))
+      val store = storeOver(table, constantSortKey)
+      Await.result(store.write(Seq(row(idA, 1L, "a1"))).runWith(Sink.ignore), 10.seconds)
+
+      val refused = Await.result(
+        store.write(Seq(row(idA, 2L, "a2"))).runWith(Sink.ignore).failed,
+        10.seconds
+      )
+
+      refused shouldBe a[JournalRowStoreException.KeyConflict]
+      val conflict = refused.asInstanceOf[JournalRowStoreException.KeyConflict]
+      conflict.persistenceId shouldBe idA.asString
+      conflict.sequenceNr shouldBe 2L
+      conflict.conflictingPersistenceId shouldBe Some(idA.asString)
+      conflict.getCause shouldBe null
+      val message = messageOf(conflict)
+      message should not include "The two ids resolve to the same key"
+      message should not include "issues/1009"
+      message should include("sequence number 2 was not written")
+      message should include("same persistenceId at another sequence number")
+      message should include("SortKeyResolver")
     }
 
     "says that the row after the refusal could not be confirmed when the read finds no row" in {
