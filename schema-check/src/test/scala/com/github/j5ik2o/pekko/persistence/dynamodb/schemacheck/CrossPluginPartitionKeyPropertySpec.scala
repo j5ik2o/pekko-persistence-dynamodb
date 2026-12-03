@@ -207,6 +207,21 @@ final class CrossPluginPartitionKeyPropertySpec
     )
   }
 
+  "Physical key constructors preserve legal strings and reject invalid UTF-8 byte lengths" in {
+    def check(maxBytes: Int)(construct: String => String): Unit = {
+      val exact = "é" * (maxBytes / 2)
+      Seq(" ", exact).foreach(value => construct(value) shouldBe value)
+      Seq(null, "", exact + "a").foreach(value => intercept[IllegalArgumentException](construct(value)))
+    }
+
+    check(2048)(value => journal.PartitionKey(value).asString)
+    check(2048)(value => snapshot.PartitionKey(value).asString)
+    check(2048)(value => state.PartitionKey(value).asString)
+    check(1024)(value => journal.SortKey(value).asString)
+    check(1024)(value => snapshot.SortKey(value).asString)
+    check(1024)(value => state.SortKey(value).asString)
+  }
+
   "Cross-plugin PlainTextPersistenceIdBased consistency" - {
     "P6: Journal, Snapshot, and State produce the exact same partition key for any persistenceId, separator, and shardCount" in {
       val root = ConfigFactory.load()

@@ -197,7 +197,7 @@ final class StateKeyResolverPropertySpec
   }
 
   "State PlainText resolvers (#1009, #1020)" - {
-    "P3: PlainTextPersistenceIdBased + default SortKeyResolver$PersistenceIdBased never throw and are injective for any separator" in {
+    "P3: legal state keys are injective for any separator and an oversized persistence id cannot be used as a sort key" in {
       val sortKeyResolver = new SortKeyResolver.PersistenceIdBased
       forAll(separatorGen, shardCountGen) { (separator, shardCount) =>
         val pairGen = for {
@@ -212,12 +212,20 @@ final class StateKeyResolverPropertySpec
           val pkey2 = PartitionKeyResolver
             .persistenceIdBased(pid2, PersistenceIdKeyParts.split(pid2, separator).map(_._1), shardCount)
             .asString
-          val skey1 = sortKeyResolver.resolve(pid1).asString
-          val skey2 = sortKeyResolver.resolve(pid2).asString
-
-          if (pid1 != pid2) {
-            (pkey1, skey1) should not be (pkey2, skey2)
+          def sortKey(pid: PersistenceId): Option[String] = {
+            if (pid.asString.getBytes(StandardCharsets.UTF_8).length > PersistenceIdKeyParts.MaxSortKeyBytes) {
+              intercept[IllegalArgumentException](sortKeyResolver.resolve(pid))
+              None
+            } else {
+              val key = sortKeyResolver.resolve(pid).asString
+              key shouldBe pid.asString
+              Some(key)
+            }
           }
+          val skey1 = sortKey(pid1)
+          val skey2 = sortKey(pid2)
+          if (pid1 != pid2 && skey1.isDefined && skey2.isDefined)
+            (pkey1, skey1) should not be (pkey2, skey2)
         }
       }
     }

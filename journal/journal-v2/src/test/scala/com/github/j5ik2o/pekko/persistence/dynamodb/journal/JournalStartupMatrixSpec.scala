@@ -143,6 +143,24 @@ final class JournalStartupMatrixSpec extends AnyFreeSpec with Matchers with Befo
       case other               => fail(s"this spec covers the v2 variants, not $other")
     }
 
+  "the PlainText resolvers return only legacy candidates that fit the physical key limits" in {
+    val ctx                      = context(ClientVersion.V2)
+    val partition                = new PartitionKeyResolver.PlainTextPersistenceIdBased(ctx)
+    val sort                     = new SortKeyResolver.PlainTextPersistenceIdWithSeqNr(ctx)
+    val seq                      = SequenceNumber(1)
+    val oldPartition             = new PartitionKeyResolver.PersistenceIdBased(ctx)
+    val oldSort                  = new SortKeyResolver.PersistenceIdWithSeqNr(ctx)
+    val sample                   = PersistenceId("p-b")
+    def fill(bytes: Int): String = "é" * (bytes / 2) + "x" * (bytes % 2)
+    val prefix                   = fill(2048 - oldPartition.resolve(sample, seq).asString.getBytes("UTF-8").length + 1)
+    val body                     = fill(1024 - oldSort.resolve(sample, seq).asString.getBytes("UTF-8").length + 1)
+    val exact                    = PersistenceId(s"$prefix-$body")
+    partition.resolveLegacy(exact) shouldBe Some(oldPartition.resolve(exact, seq))
+    sort.resolveLegacy(exact, seq) shouldBe Some(oldSort.resolve(exact, seq))
+    partition.resolveLegacy(PersistenceId(s"${prefix}x-$body")) shouldBe None
+    sort.resolveLegacy(PersistenceId(s"$prefix-${body}x"), seq) shouldBe None
+  }
+
   "the journal plugin starts for v2" in {
     val pluginContext = context(ClientVersion.V2)
     pluginContext.pluginConfig.v2JournalRowWriteDriverFactoryClassName shouldBe testDriverFactoryClassName

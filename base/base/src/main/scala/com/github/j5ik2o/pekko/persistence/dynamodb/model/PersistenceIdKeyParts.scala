@@ -98,10 +98,21 @@ private[dynamodb] object PersistenceIdKeyParts {
     if (id.contains(separator)) Try(id.split(separator)(index)).toOption.map(Some(_)) else Some(None)
   }
 
+  def legacyPartitionKey(prefix: Option[String], shard: String): String =
+    prefix.fold(shard)(name => "%s-%s".format(name, shard))
+
+  def checkedKey(value: String, maxBytes: Int): Either[String, String] = {
+    if (value == null || value.isEmpty) Left(s"physical key must have 1..$maxBytes UTF-8 bytes")
+    else {
+      val bytes = utf8Length(value)
+      if (bytes <= maxBytes) Right(value)
+      else Left(s"physical key has $bytes UTF-8 bytes, expected 1..$maxBytes")
+    }
+  }
+
   /** DynamoDB accepts the key, so a row can be stored under it. A legacy key that is too long never held a row. */
   def fitsDynamoDB(partitionKey: String, sortKey: String): Boolean =
-    partitionKey.getBytes(StandardCharsets.UTF_8).length <= MaxPartitionKeyBytes &&
-    sortKey.getBytes(StandardCharsets.UTF_8).length <= MaxSortKeyBytes
+    checkedKey(partitionKey, MaxPartitionKeyBytes).isRight && checkedKey(sortKey, MaxSortKeyBytes).isRight
 
   private def utf8Length(text: String): Int = text.getBytes(StandardCharsets.UTF_8).length
 

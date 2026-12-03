@@ -23,6 +23,10 @@ import java.security.MessageDigest
 import java.text.DecimalFormat
 
 final case class PartitionKey(private val value: String) {
+  PersistenceIdKeyParts
+    .checkedKey(value, PersistenceIdKeyParts.MaxPartitionKeyBytes).left.foreach(reason =>
+      throw new IllegalArgumentException(reason)
+    )
   def asString: String = value
 }
 
@@ -77,7 +81,7 @@ object PartitionKeyResolver {
   ): PartitionKey =
     PartitionKey(PersistenceIdKeyParts.partitionKey(prefix, shardOf(persistenceId, shardCount)))
 
-  /** The partition key of `PersistenceIdBased`, which has no length bound. */
+  /** The partition key of `PersistenceIdBased`, using the original, unhashed prefix. */
   private[state] def legacyPersistenceIdBased(
       persistenceId: PersistenceId,
       prefix: Option[String],
