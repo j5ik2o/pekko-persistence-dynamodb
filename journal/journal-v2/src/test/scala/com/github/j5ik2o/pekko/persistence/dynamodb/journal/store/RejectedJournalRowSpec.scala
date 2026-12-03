@@ -144,7 +144,9 @@ object RejectedJournalRowSpec extends DockerAssignedPort {
       retriedBySdk: Set[Long] = Set.empty,
       lostDeleteResponses: Int = 0,
       lostDeleteKeys: Set[RowKey] = Set.empty,
-      deleteAttempts: Map[RowKey, Int] = Map.empty
+      deleteAttempts: Map[RowKey, Int] = Map.empty,
+      lostExceptions: Map[Long, ResponseLost] = Map.empty,
+      deleteOutcomes: Map[RowKey, DeleteOutcome] = Map.empty
   )
 
   /** The response to a request of the row `sequenceNr` (none for a DeleteItem) was lost after DynamoDB applied it. */
@@ -152,6 +154,26 @@ object RejectedJournalRowSpec extends DockerAssignedPort {
       extends RuntimeException(s"the response was lost: $detail")
 
   final class ReadFailed(detail: String) extends RuntimeException(s"the read failed: $detail")
+
+  /** The final outcome of a DeleteItem for a key, after any resend by the write backoff: the response came back, or it
+    * was lost with the `ResponseLost` the adapter surfaced. A successful resend overwrites a lost first response, so
+    * the outcome is what the undo of the key observed in the end.
+    */
+  sealed trait DeleteOutcome {
+    def isLost: Boolean
+  }
+  object DeleteOutcome {
+
+    /** DynamoDB applied the DeleteItem and its response came back. */
+    case object Returned extends DeleteOutcome {
+      def isLost: Boolean = false
+    }
+
+    /** DynamoDB applied the DeleteItem and its response was lost; `exc` is the instance the adapter surfaced. */
+    final case class Lost(exc: ResponseLost) extends DeleteOutcome {
+      def isLost: Boolean = true
+    }
+  }
 }
 
 /** Issue #1026: a new event is written with `attribute_not_exists(pkey)`, and each row that the condition rejected is
@@ -245,10 +267,12 @@ final class RejectedJournalRowSpec
       loseDeletes: Boolean = false,
       loseEvery: Set[(String, Long)] = Set.empty
   ) extends DdbClientAdapter {
-    private val lost        = ConcurrentHashMap.newKeySet[(String, Long)]()
-    private val sentTwice   = ConcurrentHashMap.newKeySet[(String, Long)]()
-    private val lostDeletes = ConcurrentHashMap.newKeySet[RowKey]()
-    private val deletesSent = new ConcurrentHashMap[RowKey, AtomicInteger]()
+    private val lost             = ConcurrentHashMap.newKeySet[(String, Long)]()
+    private val sentTwice        = ConcurrentHashMap.newKeySet[(String, Long)]()
+    private val lostDeletes      = ConcurrentHashMap.newKeySet[RowKey]()
+    private val deletesSent      = new ConcurrentHashMap[RowKey, AtomicInteger]()
+    private val lostResponsesMap = new ConcurrentHashMap[Long, ResponseLost]()
+    private val deleteOutcomeMap = new ConcurrentHashMap[RowKey, DeleteOutcome]()
 
     private def setOf[A](values: java.util.Set[A]): Set[A] = {
       val builder = Set.newBuilder[A]
@@ -262,10 +286,26 @@ final class RejectedJournalRowSpec
 
     def lostDeleteResponses: Set[RowKey] = setOf(lostDeletes)
 
+    /** The last `ResponseLost` instance the adapter surfaced for the row, keyed by sequence number. With `LoseEvery`
+      * the write backoff retries and loses again, so the last instance is the one the store reports as the row's cause.
+      */
+    def lostExceptions: Map[Long, ResponseLost] = {
+      val builder = Map.newBuilder[Long, ResponseLost]
+      lostResponsesMap.forEach((seq, exc) => builder += seq -> exc)
+      builder.result()
+    }
+
     /** How many times each key was sent a DeleteItem, a resend by the write backoff included. */
     def deleteAttempts: Map[RowKey, Int] = {
       val builder = Map.newBuilder[RowKey, Int]
       deletesSent.forEach((key, count) => builder += key -> count.get())
+      builder.result()
+    }
+
+    /** The final outcome of the DeleteItem of each key: the last response that came back or was lost. */
+    def deleteOutcomes: Map[RowKey, DeleteOutcome] = {
+      val builder = Map.newBuilder[RowKey, DeleteOutcome]
+      deleteOutcomeMap.forEach((key, outcome) => builder += key -> outcome)
       builder.result()
     }
 
@@ -283,16 +323,29 @@ final class RejectedJournalRowSpec
       operation match {
         case Operation.Get(_, key, _) if unreadable(key) =>
           Source.failed(new ReadFailed(key.toString))
-        case Operation.Delete(_, key, _) if loseDeletes && lostDeletes.add(key) =>
-          direct.run(operation).flatMapConcat(result => Source.failed(new ResponseLost(None, s"delete $key $result")))
+        case Operation.Delete(_, key, _) =>
+          if (loseDeletes && lostDeletes.add(key)) {
+            direct.run(operation).flatMapConcat { result =>
+              val exc = new ResponseLost(None, s"delete $key $result")
+              deleteOutcomeMap.put(key, DeleteOutcome.Lost(exc))
+              Source.failed(exc)
+            }
+          } else {
+            direct.run(operation).map { result =>
+              deleteOutcomeMap.put(key, DeleteOutcome.Returned)
+              result
+            }
+          }
         case _ =>
           (twice, putItemOf(operation).flatMap(eventOf).filter(loseEvery.contains)) match {
             case (Some(event), _) if sentTwice.add(event) =>
               direct.run(operation).flatMapConcat(_ => direct.run(operation))
             case (_, Some(event)) =>
-              direct
-                .run(operation)
-                .flatMapConcat(result => Source.failed(new ResponseLost(Some(event._2), s"every $event $result")))
+              direct.run(operation).flatMapConcat { result =>
+                val exc = new ResponseLost(Some(event._2), s"every $event $result")
+                lostResponsesMap.put(event._2, exc)
+                Source.failed(exc)
+              }
             case _ => runPut(operation, target)
           }
       }
@@ -301,8 +354,11 @@ final class RejectedJournalRowSpec
     private def runPut(operation: Operation, target: Option[(String, Long)]): Source[OperationResult, NotUsed] = {
       target match {
         case Some(event) if lost.add(event) =>
-          direct
-            .run(operation).flatMapConcat(result => Source.failed(new ResponseLost(Some(event._2), s"$event $result")))
+          direct.run(operation).flatMapConcat { result =>
+            val exc = new ResponseLost(Some(event._2), s"$event $result")
+            lostResponsesMap.put(event._2, exc)
+            Source.failed(exc)
+          }
         case _ =>
           direct.run(operation)
       }
@@ -501,7 +557,9 @@ final class RejectedJournalRowSpec
       retriedBySdk = adapter.retriedBySdk.map(_._2),
       lostDeleteResponses = adapter.lostDeleteResponses.size,
       lostDeleteKeys = adapter.lostDeleteResponses,
-      deleteAttempts = adapter.deleteAttempts
+      deleteAttempts = adapter.deleteAttempts,
+      lostExceptions = adapter.lostExceptions,
+      deleteOutcomes = adapter.deleteOutcomes
     )
   }
 
@@ -951,18 +1009,116 @@ final class RejectedJournalRowSpec
               val duplicates = answered.filter(seq => isOtherWrite(faultOf(seq).state))
               val conflicts  = answered.filter(seq => isOtherId(faultOf(seq).state))
               if (duplicates.nonEmpty || conflicts.nonEmpty) expectRefusal(played, duplicates.toSet, conflicts)
-              else
+              else {
+                // #1059: a single unanswered row whose undo succeeds reports the lost `ResponseLost` itself; more than
+                // one unanswered row, or an undo whose delete ultimately fails, wraps the lowest lost response so the
+                // reused exception instances are never mutated. The wrapper's cause is the same instance as the lowest
+                // lost response, and its suppressed causes are the other lost responses and the failed undo deletes.
+                val undoFailed    = played.deleteOutcomes.values.exists(_.isLost)
+                val expectWrapped = unanswered.size > 1 || undoFailed
                 played.result match {
-                  // #1059: with more than one unanswered row (or a lost undo) the lowest lost response is wrapped so the
-                  // reused exception instances are never mutated; a single unanswered row stays the `ResponseLost` itself.
-                  case Failure(lost: ResponseLost) => lost.sequenceNr shouldBe Some(unanswered.min)
-                  case Failure(wrapped)
-                      if wrapped.getCause.isInstanceOf[ResponseLost] && wrapped.getSuppressed.nonEmpty =>
-                    wrapped.getCause.asInstanceOf[ResponseLost].sequenceNr shouldBe Some(unanswered.min)
+                  case Failure(lost: ResponseLost) =>
+                    expectWrapped shouldBe false
+                    lost.sequenceNr shouldBe Some(unanswered.min)
+                    lost.getSuppressed shouldBe empty
+                    lost should be theSameInstanceAs played.lostExceptions(unanswered.min)
+                  case Failure(wrapped) if wrapped.getCause.isInstanceOf[ResponseLost] =>
+                    expectWrapped shouldBe true
+                    val cause = wrapped.getCause.asInstanceOf[ResponseLost]
+                    cause.sequenceNr shouldBe Some(unanswered.min)
+                    cause.getSuppressed shouldBe empty
+                    cause should be theSameInstanceAs played.lostExceptions(unanswered.min)
+                    val others = suppressed(wrapped)
+                    others should not be empty
+                    others.forall(_ ne cause) shouldBe true
+                    others.distinct.size shouldBe others.size
+                    // A DeleteItem whose response was lost in the end is the undo failure the store suppressed, and it
+                    // is the same instance the adapter surfaced.
+                    val failedUndo = played.deleteOutcomes.collect { case (_, DeleteOutcome.Lost(exc)) => exc }
+                    failedUndo.foreach(exc => others.exists(_ eq exc) shouldBe true)
                   case other => fail(s"expected the lost response of ${unanswered.min}, got $other")
                 }
+              }
             }
           }
+      }
+    }
+
+    /** A deterministic check of the #1059 wrapping: the lost `ResponseLost` is reported as itself when the undo
+      * succeeds and no other row lost its response, and is wrapped (reference-identical as the cause) otherwise. Each
+      * of these fails when the store wraps a single lost response with a successful undo, or returns the lost response
+      * directly when another row lost its response or the undo delete failed. The single-row cases also tell apart the
+      * undo of a DeleteItem that succeeds on the first try, one whose first response is lost and retried, and one that
+      * fails in the end, by the number of DeleteItems and the final outcome the adapter recorded.
+      */
+    "report the lost response itself, reference-identical, when the undo delete succeeds on the first try" in {
+      val writeCase = scenario(RowCase(KeyState.Empty, PutFault.LoseEvery))
+      val played    = play(writeCase, loseDeletes = false, writeBackoffEnabled = true)
+      val key       = keyOf(played.persistenceId, 1L)
+      played.deleteAttempts(key) shouldBe 1
+      played.deleteOutcomes(key) shouldBe DeleteOutcome.Returned
+      played.result match {
+        case Failure(lost: ResponseLost) =>
+          lost.sequenceNr shouldBe Some(1L)
+          lost.getSuppressed shouldBe empty
+          lost should be theSameInstanceAs played.lostExceptions(1L)
+        case other => fail(s"expected the direct lost response of 1, got $other")
+      }
+    }
+
+    "report the lost response itself when the undo delete loses its first response and the retry succeeds" in {
+      val writeCase = scenario(RowCase(KeyState.Empty, PutFault.LoseEvery))
+      val played    = play(writeCase, loseDeletes = true, writeBackoffEnabled = true)
+      val key       = keyOf(played.persistenceId, 1L)
+      played.deleteAttempts(key) shouldBe 2
+      played.deleteOutcomes(key) shouldBe DeleteOutcome.Returned
+      played.result match {
+        case Failure(lost: ResponseLost) =>
+          lost.sequenceNr shouldBe Some(1L)
+          lost.getSuppressed shouldBe empty
+          lost should be theSameInstanceAs played.lostExceptions(1L)
+        case other => fail(s"expected the direct lost response of 1, got $other")
+      }
+    }
+
+    "wrap the lowest lost response, reference-identical as the cause, for more than one unanswered row" in {
+      val writeCase = scenario(
+        RowCase(KeyState.Empty, PutFault.LoseEvery),
+        RowCase(KeyState.Empty, PutFault.LoseEvery)
+      )
+      val played = play(writeCase, loseDeletes = false, writeBackoffEnabled = true)
+      played.result match {
+        case Failure(wrapped) if wrapped.getCause.isInstanceOf[ResponseLost] =>
+          val cause = wrapped.getCause.asInstanceOf[ResponseLost]
+          cause.sequenceNr shouldBe Some(1L)
+          cause.getSuppressed shouldBe empty
+          cause should be theSameInstanceAs played.lostExceptions(1L)
+          suppressed(wrapped) should have size 1
+          suppressed(wrapped).head should be theSameInstanceAs played.lostExceptions(2L)
+        case other => fail(s"expected the wrapped lost response of 1, got $other")
+      }
+    }
+
+    "wrap the lowest lost response with the failed undo delete when the undo of one unanswered row fails" in {
+      val writeCase = scenario(RowCase(KeyState.Empty, PutFault.LoseEvery))
+      val played    = play(writeCase, loseDeletes = true, writeBackoffEnabled = false)
+      val key       = keyOf(played.persistenceId, 1L)
+      played.deleteAttempts(key) shouldBe 1
+      played.deleteOutcomes(key) shouldBe a[DeleteOutcome.Lost]
+      val deleteExc = played.deleteOutcomes(key).asInstanceOf[DeleteOutcome.Lost].exc
+      played.result match {
+        case Failure(wrapped) if wrapped.getCause.isInstanceOf[ResponseLost] =>
+          val cause = wrapped.getCause.asInstanceOf[ResponseLost]
+          cause.sequenceNr shouldBe Some(1L)
+          cause.getSuppressed shouldBe empty
+          cause should be theSameInstanceAs played.lostExceptions(1L)
+          // the failed undo delete is a lost response without a sequence number, and the same instance the adapter
+          // surfaced
+          suppressed(wrapped) should have size 1
+          val deleteLost = suppressed(wrapped).head.asInstanceOf[ResponseLost]
+          deleteLost.sequenceNr shouldBe None
+          deleteLost should be theSameInstanceAs deleteExc
+        case other => fail(s"expected the wrapped lost response of 1 with a failed undo, got $other")
       }
     }
   }
