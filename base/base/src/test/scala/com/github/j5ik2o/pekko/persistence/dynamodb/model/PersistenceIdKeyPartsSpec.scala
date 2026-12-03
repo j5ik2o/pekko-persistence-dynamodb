@@ -142,6 +142,10 @@ final class PersistenceIdKeyPartsSpec extends AnyFreeSpec with Matchers {
   "fitsDynamoDB" - {
 
     "accepts keys up to the DynamoDB limits in UTF-8 bytes" in {
+      Seq(null, "").foreach { invalid =>
+        PersistenceIdKeyParts.fitsDynamoDB(invalid, "s") shouldBe false
+        PersistenceIdKeyParts.fitsDynamoDB("p", invalid) shouldBe false
+      }
       PersistenceIdKeyParts.fitsDynamoDB("p" * 2048, "s" * 1024) shouldBe true
       PersistenceIdKeyParts.fitsDynamoDB("p" * 2049, "s") shouldBe false
       PersistenceIdKeyParts.fitsDynamoDB("p", "é" * 513) shouldBe false

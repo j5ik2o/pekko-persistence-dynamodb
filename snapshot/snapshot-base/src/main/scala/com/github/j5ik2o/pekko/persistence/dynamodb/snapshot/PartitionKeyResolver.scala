@@ -23,6 +23,10 @@ import java.security.MessageDigest
 import java.text.DecimalFormat
 
 final case class PartitionKey(private val value: String) {
+  PersistenceIdKeyParts
+    .checkedKey(value, PersistenceIdKeyParts.MaxPartitionKeyBytes).left.foreach(reason =>
+      throw new IllegalArgumentException(reason)
+    )
   def asString: String = value
 }
 
@@ -88,18 +92,13 @@ object PartitionKeyResolver {
   ): PartitionKey =
     PartitionKey(PersistenceIdKeyParts.partitionKey(prefix, shardOf(persistenceId, shardCount)))
 
-  /** The partition key of `PersistenceIdBased`, the format of 1.3.0, which has no bound. */
+  /** The partition key of `PersistenceIdBased`, the format of 1.3.0 (unhashed). */
   private[snapshot] def legacyPersistenceIdBased(
       persistenceId: PersistenceId,
       prefix: Option[String],
       shardCount: Int
-  ): PartitionKey = {
-    val shard = shardOf(persistenceId, shardCount)
-    prefix match {
-      case Some(modelName) => PartitionKey("%s-%s".format(modelName, shard))
-      case None            => PartitionKey(shard) // fallback
-    }
-  }
+  ): PartitionKey =
+    PartitionKey(PersistenceIdKeyParts.legacyPartitionKey(prefix, shardOf(persistenceId, shardCount)))
 
   /** A partition key resolver, other than `PlainTextPersistenceIdBased`, that can also give the key that releases up to
     * 1.3.0 gave an id. Tests use it; the default resolver is recognized by its class.
@@ -139,7 +138,11 @@ object PartitionKeyResolver {
       else
         PersistenceIdKeyParts
           .legacyPrefix(persistenceId, separator)
-          .map(legacyPersistenceIdBased(persistenceId, _, pluginConfig.shardCount))
+          .map(prefix =>
+            PersistenceIdKeyParts.legacyPartitionKey(prefix, shardOf(persistenceId, pluginConfig.shardCount))
+          )
+          .flatMap(raw => PersistenceIdKeyParts.checkedKey(raw, PersistenceIdKeyParts.MaxPartitionKeyBytes).toOption)
+          .map(PartitionKey.apply)
 
   }
 

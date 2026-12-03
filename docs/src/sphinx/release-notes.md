@@ -11,6 +11,20 @@ gh release create v1.5.0 --target <SHA> --generate-notes
 
 Replace `v1.5.0` and `<SHA>` with the approved version and commit. If `git ls-remote` exits with a status other than 0, stop: a failed lookup also prints no rows. If it exits with 0 and returns no rows, continue. For a lightweight tag, compare the SHA on its row with `<SHA>`; for an annotated tag, compare the SHA on the `^{}` row. Continue only on a match; otherwise stop. `--target` selects the commit only when `gh release create` creates a missing tag. Confirm that the `publish` workflow succeeds. Tag pushes publish the artifacts to Maven Central automatically. After the new version is on Maven Central, set `mimaPreviousVersion` in `build.sbt` to that version in a pull request, and remove the `mimaBinaryIssueFilters` entries for changes that the new version contains. MiMa in CI compares each published module with that version, so do not set it before the artifacts resolve.
 
+## Unreleased
+
+### Physical key validation
+
+Version 2.0.0 allowed callers to construct journal, snapshot, and durable state
+`PartitionKey` and `SortKey` values from null, an empty string, or an oversized
+string. These inputs now throw `IllegalArgumentException` at construction,
+including through `copy`. The limit applies to the final key in UTF-8 bytes:
+2,048 for a partition key and 1,024 for a sort key. Every previously legal key
+retains its exact value, including keys at either limit.
+
+`PersistenceIdKeyParts.checkedKey` and `PersistenceIdKeyParts.legacyPartitionKey`
+are JVM implementation details callable from Java. They are outside the supported public API.
+
 ## 2.0.0
 
 ```{admonition} Pekko 2.0.0, Java 17+, Scala 2.13 / 3, and SLF4J 2.0.x

@@ -19,6 +19,10 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, Persi
 import net.ceedubs.ficus.Ficus._
 
 final case class SortKey(value: String) {
+  PersistenceIdKeyParts
+    .checkedKey(value, PersistenceIdKeyParts.MaxSortKeyBytes).left.foreach(reason =>
+      throw new IllegalArgumentException(reason)
+    )
   def asString: String = value
 }
 
@@ -130,7 +134,9 @@ object SortKeyResolver {
       else
         PersistenceIdKeyParts
           .legacyBody(persistenceId, separator)
-          .map(body => SortKey("%s-%019d".format(body.getOrElse(persistenceId.asString), sequenceNumber.value)))
+          .map(body => "%s-%019d".format(body.getOrElse(persistenceId.asString), sequenceNumber.value))
+          .flatMap(raw => PersistenceIdKeyParts.checkedKey(raw, PersistenceIdKeyParts.MaxSortKeyBytes).toOption)
+          .map(SortKey.apply)
 
   }
 

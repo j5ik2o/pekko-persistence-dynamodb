@@ -1640,13 +1640,30 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
 
   "the default configuration, and the 1.3.0 class names set explicitly," should {
 
-    "keep the keys of 1.3.0, and fail where 1.3.0 failed, with the same exception" in {
+    "keep legal 1.3.0 keys and parser failures, and reject oversized physical keys" in {
       def outcome(key: => (String, String)): Either[Class[_], (String, String)] =
         scala.util.Try(key).toEither.left.map(_.getClass)
+      def expected(id: String, separator: String, shardCount: Int): Either[Class[_], (String, String)] =
+        outcome((BeforeKeyFix.partitionKey(id, separator, shardCount), BeforeKeyFix.sortKey(id, 7, separator)))
+          .flatMap { case (pk, sk) =>
+            if (pk.getBytes("UTF-8").length <= 2048 && sk.getBytes("UTF-8").length <= 1024) Right(pk -> sk)
+            else Left(classOf[IllegalArgumentException])
+          }
+
       val alphabet = Seq("a", "b", "-", "|", ".")
       val ids = (1 to 3).flatMap(n =>
         Seq.fill(n)(alphabet).foldLeft(Seq(""))((acc, cs) => acc.flatMap(a => cs.map(a + _)))
-      ) ++ Seq("Order-", "shopping-cart-1", "UserAccount|33", "Order.1", s"Order-item-${"x" * 1010}")
+      ) ++ Seq(
+        "Order-",
+        "shopping-cart-1",
+        "UserAccount|33",
+        "Order.1",
+        s"Order-item-${"x" * 1010}",
+        "é" * 502,
+        "é" * 502 + "a",
+        "A" * 2007 + "-B",
+        "A" * 2008 + "-B"
+      )
       for {
         separator <- Seq("-", "|", ".")
         mode <- Seq(
@@ -1656,12 +1673,7 @@ j5ik2o.dynamo-db-journal.dynamo-db-client.v1.client-configuration.max-error-retr
       } {
         ids.foreach { id =>
           withClue(s"journal id=[$id] separator=[$separator]: ") {
-            outcome(journalKey(mode, id, 7)) shouldBe outcome(
-              (
-                BeforeKeyFix.partitionKey(id, separator, context(mode).pluginConfig.shardCount),
-                BeforeKeyFix.sortKey(id, 7, separator)
-              )
-            )
+            outcome(journalKey(mode, id, 7)) shouldBe expected(id, separator, context(mode).pluginConfig.shardCount)
           }
         }
       }

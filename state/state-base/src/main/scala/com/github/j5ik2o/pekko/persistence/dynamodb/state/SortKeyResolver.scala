@@ -15,9 +15,13 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.state
 
-import com.github.j5ik2o.pekko.persistence.dynamodb.model.PersistenceId
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, PersistenceIdKeyParts }
 
 final case class SortKey(value: String) {
+  PersistenceIdKeyParts
+    .checkedKey(value, PersistenceIdKeyParts.MaxSortKeyBytes).left.foreach(reason =>
+      throw new IllegalArgumentException(reason)
+    )
   def asString: String = value
 }
 
