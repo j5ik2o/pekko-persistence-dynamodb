@@ -60,6 +60,8 @@ import sys
 import tempfile
 import unittest
 
+from pr_ci_text_edit import TEXT_EDIT, normalized
+
 try:
     import yaml
     HAVE_PYYAML = True
@@ -348,11 +350,11 @@ class QuintSeedJobCase(unittest.TestCase):
 class QuintSeedJobShapeTests(QuintSeedJobCase):
     """R-7: the job, its env and the order of its steps."""
 
-    def test_runs_after_changes_every_time_with_read_access_only(self):
+    def test_runs_after_changes_except_cancellation_and_text_edits_with_read_access_only(self):
         needs = self.job.get("needs")
         self.assertEqual([needs] if isinstance(needs, str) else needs, ["changes"])
         self.assertEqual(self.job.get("name"), "quint-seed")
-        self.assertEqual(self.job.get("if"), "${{ !cancelled() }}")
+        self.assertEqual(normalized(self.job["if"]), "${{ !cancelled() && !(" + TEXT_EDIT + ") }}")
         self.assertEqual(self.job.get("permissions"), {"contents": "read"})
         limit = self.job.get("timeout-minutes")
         self.assertTrue(whole_minutes(limit), f"the job's timeout-minutes must be a whole number of at least 1, "
