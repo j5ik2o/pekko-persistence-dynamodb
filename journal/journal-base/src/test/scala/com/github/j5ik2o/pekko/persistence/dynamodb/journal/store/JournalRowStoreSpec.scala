@@ -636,7 +636,8 @@ final class JournalRowStoreSpec extends AnyFreeSpec with Matchers with BeforeAnd
       10.seconds
     )
 
-    failure shouldBe an[IllegalStateException]
+    failure.getCause shouldBe an[IllegalStateException]
+    failure.getCause.getSuppressed shouldBe empty
     val puts = adapter.puts
     puts should have size 3
     // Every restart resends the same request, with the write-token made once before the first send.

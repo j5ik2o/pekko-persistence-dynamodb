@@ -1279,10 +1279,9 @@ final class JournalRowStore(
                 }
                 settle(settled) match {
                   case Right(count) => Source.single(count)
-                  case Left((error, undo)) =>
+                  case Left((failureRoot, undo)) =>
                     undoWrites(undo).flatMapConcat { undoFailures =>
-                      addSuppressedDistinct(error, undoFailures)
-                      Source.failed(error)
+                      Source.failed(finalizeFailure(failureRoot, undoFailures))
                     }
                 }
               }
@@ -1292,33 +1291,33 @@ final class JournalRowStore(
   }
 
   /** Decides a write from the settled outcome of every row (design (a-3b), settle S1 to S3). The write succeeds exactly
-    * when every row is `Written` or `AlreadyWritten`. Otherwise the result is the failure to report and the rows to
-    * undo: the rows of this write that may be under their key, which are the `deleted = false` rows that are `Written`,
-    * `AlreadyWritten`, `Failed` (a request that DynamoDB applied can still report a failure), or `Unread` (a refused
-    * row whose key could not be read, which may hold the row of this write). A row whose key is known to hold another
-    * row, or no row, is not undone, and a rewrite by a soft delete is never undone.
+    * when every row is `Written` or `AlreadyWritten`. Otherwise the result is the failure root to report and the rows
+    * to undo: the rows of this write that may be under their key, which are the `deleted = false` rows that are
+    * `Written`, `AlreadyWritten`, `Failed` (a request that DynamoDB applied can still report a failure), or `Unread` (a
+    * refused row whose key could not be read, which may hold the row of this write). A row whose key is known to hold
+    * another row, or no row, is not undone, and a rewrite by a soft delete is never undone.
     *
     * The failure is a `DuplicateJournalEventsException` of every `SameEvent` row when there is one, else the
     * `KeyConflict` of the refused row with the lowest sequence number, else the cause of the `Failed` row with the
-    * lowest sequence number. Whichever failure is returned, the causes of the `Failed` rows and the failed reads of the
-    * `Unread` rows are suppressed in it, so a refusal does not hide that another row of the write failed too.
+    * lowest sequence number. `finalizeFailure` attaches the causes of the other `Failed` rows, the failed reads of the
+    * `Unread` rows, and any undo failures as suppressed exceptions; for an externally-owned failure cause, it wraps the
+    * cause in a fresh exception when suppressed causes are present so reused exception instances are never mutated.
     */
-  private def settle(settled: Vector[SettledRow]): Either[(Throwable, Vector[WriteEntry]), Long] = {
+  private def settle(settled: Vector[SettledRow]): Either[(JournalRowStore.FailureRoot, Vector[WriteEntry]), Long] = {
     val sameEvents = settled.collect { case SettledRow.SameEvent(entry) => entry }
     val conflicts  = settled.collect { case row @ SettledRow.Conflicted(_, _) => row }
     val failed     = settled.collect { case SettledRow.Failed(entry, cause) => entry -> cause }
     if (sameEvents.isEmpty && conflicts.isEmpty && failed.isEmpty) {
       Right(settled.size.toLong)
     } else {
-      val otherCauses: Seq[Throwable] = failed.map(_._2) ++ conflicts.flatMap(_.conflict.readFailure)
-      val error: Throwable =
+      val otherCauses: Vector[Throwable] = failed.map(_._2) ++ conflicts.flatMap(_.conflict.readFailure)
+      val failureRoot: JournalRowStore.FailureRoot =
         if (sameEvents.nonEmpty) {
           val duplicate = new DuplicateJournalEventsException(
             sameEvents.head.row.persistenceId.asString,
             sameEvents.map(_.row.sequenceNumber.value)
           )
-          addSuppressedDistinct(duplicate, otherCauses)
-          duplicate
+          JournalRowStore.FailureRoot.Owned(duplicate, otherCauses)
         } else if (conflicts.nonEmpty) {
           val lowest = conflicts.minBy(_.entry.row.sequenceNumber.value)
           val failure = new JournalRowStoreException.KeyConflict(
@@ -1329,12 +1328,10 @@ final class JournalRowStore(
           )
           // `KeyConflict` fixes its cause to null, so the failure of a GetItem that could not read a key is attached
           // with `addSuppressed` instead (design (a-3b), S3).
-          addSuppressedDistinct(failure, otherCauses)
-          failure
+          JournalRowStore.FailureRoot.Owned(failure, otherCauses)
         } else {
           val lowestCause = failed.minBy(_._1.row.sequenceNumber.value)._2
-          addSuppressedDistinct(lowestCause, failed.map(_._2))
-          lowestCause
+          JournalRowStore.FailureRoot.External(lowestCause, failed.map(_._2))
         }
       val undo = settled.collect {
         case SettledRow.Written(entry) if !entry.row.deleted        => entry
@@ -1344,18 +1341,47 @@ final class JournalRowStore(
             if !entry.row.deleted && conflict.conflictingPersistenceId.isEmpty && conflict.readFailure.isDefined =>
           entry
       }
-      Left(error -> undo)
+      Left(failureRoot -> undo)
     }
   }
 
-  /** Attaches every distinct failure to `error` with `addSuppressed`, leaving out `error` itself and any failure that
-    * is already attached: a failure cannot suppress itself, and the same instance can be the cause of more than one row
+  /** Builds the final failure to report after undo completes. Freshly-created store exceptions receive suppressed
+    * causes directly. Externally-owned failure causes are never mutated: when there are no distinct suppressed causes
+    * to attach, the original cause is returned unchanged; otherwise a fresh wrapper holds `cause` as its cause and
+    * carries the suppressed failures.
+    */
+  private def finalizeFailure(
+      failureRoot: JournalRowStore.FailureRoot,
+      undoFailures: Vector[Throwable]
+  ): Throwable =
+    failureRoot match {
+      case JournalRowStore.FailureRoot.Owned(error, otherCauses) =>
+        distinctSuppressed(error, otherCauses ++ undoFailures).foreach(error.addSuppressed)
+        error
+      case JournalRowStore.FailureRoot.External(cause, otherCauses) =>
+        val toAttach = distinctSuppressed(cause, otherCauses ++ undoFailures)
+        if (toAttach.isEmpty) {
+          cause
+        } else {
+          val wrapper = new JournalRowStore.WriteFailureWithSuppressed(cause)
+          toAttach.foreach(wrapper.addSuppressed)
+          wrapper
+        }
+    }
+
+  /** Collects every distinct failure in `failures`, excluding `primary` itself and reference-equal duplicates while
+    * preserving order: a failure cannot suppress itself, and the same instance can be the cause of more than one row
     * (design (a-3b), S3).
     */
-  private def addSuppressedDistinct(error: Throwable, failures: Seq[Throwable]): Unit =
+  private def distinctSuppressed(primary: Throwable, failures: Seq[Throwable]): Vector[Throwable] = {
+    val unique = scala.collection.mutable.ArrayBuffer.empty[Throwable]
     failures.foreach { failure =>
-      if ((failure ne error) && !error.getSuppressed.exists(_ eq failure)) error.addSuppressed(failure)
+      if ((failure ne primary) && !unique.exists(_ eq failure)) {
+        unique += failure
+      }
     }
+    unique.toVector
+  }
 
   /** The condition of one PutItem of `writeRows`. A new event is written only into an empty key
     * (`attribute_not_exists(pkey)`, the condition of the JournalHead path), so a stale view of the highest sequence
@@ -2089,6 +2115,21 @@ final class JournalRowStore(
 }
 
 object JournalRowStore {
+
+  private sealed trait FailureRoot {
+    def suppressed: Vector[Throwable]
+  }
+
+  private object FailureRoot {
+    final case class Owned(error: Throwable, suppressed: Vector[Throwable]) extends FailureRoot
+    final case class External(cause: Throwable, suppressed: Vector[Throwable]) extends FailureRoot
+  }
+
+  private final class WriteFailureWithSuppressed(cause: Throwable)
+      extends RuntimeException(
+        s"journal write failed: ${Option(cause.getMessage).getOrElse(cause.getClass.getName)}",
+        cause
+      )
 
   /** The number of rejected rounds that keeping the highest tombstone and deleting its copies may use before the delete
     * fails (design 5.8, rule M11.5 of PPD 2.0.0).

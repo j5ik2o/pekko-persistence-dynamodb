@@ -79,12 +79,12 @@ final class SuppressedWriteCausesSpec extends AnyFreeSpec with Matchers with Bef
       PartitionKey("shared")
   }
 
-  /** Fails the PutItem of each sequence number in `putFails`, the GetItem of each one in `readFails`, and the
-    * DeleteItem of each one in `deleteFails`.
+  /** Fails the PutItem of each sequence number in `putFailures` with its mapped throwable, the GetItem of each one in
+    * `readFails`, and the DeleteItem of each one in `deleteFails`.
     */
   private final class FailingAdapter(
       delegate: InMemoryDdbAdapter,
-      putFails: Set[Long],
+      putFailures: Map[Long, () => Throwable],
       readFails: Set[Long],
       deleteFails: Set[Long] = Set.empty
   ) extends DdbClientAdapter {
@@ -93,8 +93,8 @@ final class SuppressedWriteCausesSpec extends AnyFreeSpec with Matchers with Bef
     override def run(operation: Operation): Source[OperationResult, NotUsed] = operation match {
       case put: Operation.Put =>
         put.item.get(schema.sequenceNr).collect { case DdbValue.Num(value) => value.toLong } match {
-          case Some(seq) if putFails(seq) => Source.failed(new PutNotApplied(seq))
-          case _                          => delegate.run(put)
+          case Some(seq) if putFailures.contains(seq) => Source.failed(putFailures(seq)())
+          case _                                      => delegate.run(put)
         }
       case get: Operation.Get =>
         readFails.find(seq => keyOf(seq) == get.key) match {
@@ -149,7 +149,33 @@ final class SuppressedWriteCausesSpec extends AnyFreeSpec with Matchers with Bef
       Await.result(storeOver(table).write(Seq(row(id, seq, s"another-write-$seq"))).runWith(Sink.ignore), 10.seconds)
     }
     Await.result(
-      storeOver(new FailingAdapter(table, putFails, readFails, deleteFails))
+      storeOver(
+        new FailingAdapter(
+          table,
+          putFails.map(seq => seq -> (() => new PutNotApplied(seq))).toMap,
+          readFails,
+          deleteFails
+        )
+      )
+        .write(sequenceNrs.map(seq => row(idA, seq, s"a$seq")))
+        .runWith(Sink.ignore)
+        .failed,
+      10.seconds
+    )
+  }
+
+  private def failureWithCustomPuts(
+      seeded: Seq[(PersistenceId, Long)],
+      putFailures: Map[Long, () => Throwable],
+      deleteFails: Set[Long] = Set.empty,
+      sequenceNrs: Seq[Long]
+  ): Throwable = {
+    val table = new InMemoryDdbAdapter(Map(schema.table -> Vector(schema.partitionKey, schema.sortKey)))
+    seeded.foreach { case (id, seq) =>
+      Await.result(storeOver(table).write(Seq(row(id, seq, s"another-write-$seq"))).runWith(Sink.ignore), 10.seconds)
+    }
+    Await.result(
+      storeOver(new FailingAdapter(table, putFailures, Set.empty, deleteFails))
         .write(sequenceNrs.map(seq => row(idA, seq, s"a$seq")))
         .runWith(Sink.ignore)
         .failed,
@@ -333,11 +359,142 @@ final class SuppressedWriteCausesSpec extends AnyFreeSpec with Matchers with Bef
         deleteFails = Set(4L),
         sequenceNrs = 1L to 5L
       )
-      failure match {
-        case put: PutNotApplied => put.sequenceNr shouldBe 2L
-        case other              => fail(s"expected the failure of the PutItem of 2, got $other")
+      failure.getCause match {
+        case put: PutNotApplied =>
+          put.sequenceNr shouldBe 2L
+          put.getSuppressed shouldBe empty
+        case other => fail(s"expected the failure of the PutItem of 2 as cause, got $other")
       }
       expectSuppressedExactly(failure, Set("PutItem" -> 3L, "PutItem" -> 5L), undoFailures = Set("DeleteItem" -> 4L))
+    }
+  }
+
+  // --- reused failure exceptions (#1059) ---------------------------------------------------------------------------
+
+  "a write that fails with a reused exception instance" - {
+
+    "does not mutate the reused exception or leak other-row failures across writes" in {
+      val shared = new PutNotApplied(1L)
+
+      val failure1 = failureWithCustomPuts(
+        seeded = Seq.empty,
+        putFailures = Map(1L -> (() => shared), 2L -> (() => new PutNotApplied(2L))),
+        sequenceNrs = Seq(1L, 2L)
+      )
+      (failure1.getCause eq shared) shouldBe true
+      expectSuppressedExactly(failure1, Set("PutItem" -> 2L))
+      shared.getSuppressed shouldBe empty
+
+      val failure2 = failureWithCustomPuts(
+        seeded = Seq.empty,
+        putFailures = Map(1L -> (() => shared)),
+        sequenceNrs = Seq(1L)
+      )
+      (failure2 eq shared) shouldBe true
+      failure2.getSuppressed shouldBe empty
+
+      val failure3 = failureWithCustomPuts(
+        seeded = Seq.empty,
+        putFailures = Map(1L -> (() => shared), 2L -> (() => new PutNotApplied(3L))),
+        sequenceNrs = Seq(1L, 2L)
+      )
+      (failure3.getCause eq shared) shouldBe true
+      expectSuppressedExactly(failure3, Set("PutItem" -> 3L))
+      shared.getSuppressed shouldBe empty
+    }
+
+    "does not mutate the reused exception or leak undo failures across writes" in {
+      val shared = new PutNotApplied(1L)
+
+      val failure1 = failureWithCustomPuts(
+        seeded = Seq.empty,
+        putFailures = Map(1L -> (() => shared)),
+        deleteFails = Set(1L),
+        sequenceNrs = Seq(1L)
+      )
+      (failure1.getCause eq shared) shouldBe true
+      expectSuppressedExactly(failure1, Set.empty, undoFailures = Set("DeleteItem" -> 1L))
+      shared.getSuppressed shouldBe empty
+
+      val failure2 = failureWithCustomPuts(
+        seeded = Seq.empty,
+        putFailures = Map(1L -> (() => shared)),
+        deleteFails = Set.empty,
+        sequenceNrs = Seq(1L)
+      )
+      (failure2 eq shared) shouldBe true
+      failure2.getSuppressed shouldBe empty
+    }
+
+    "returns the reused exception unwrapped when every failed row shares it and undo succeeds" in {
+      val shared = new PutNotApplied(1L)
+
+      val failure = failureWithCustomPuts(
+        seeded = Seq.empty,
+        putFailures = Map(1L -> (() => shared), 2L -> (() => shared)),
+        sequenceNrs = Seq(1L, 2L)
+      )
+      (failure eq shared) shouldBe true
+      shared.getSuppressed shouldBe empty
+    }
+
+    "preserves DuplicateJournalEventsException and KeyConflict without mutating a reused suppressed exception" in {
+      val shared = new PutNotApplied(2L)
+
+      val dup1 = failureWithCustomPuts(
+        seeded = Seq(idA -> 1L),
+        putFailures = Map(2L -> (() => shared)),
+        deleteFails = Set(3L),
+        sequenceNrs = Seq(1L, 2L, 3L)
+      )
+      dup1 shouldBe a[DuplicateJournalEventsException]
+      expectSuppressedExactly(dup1, Set("PutItem" -> 2L), undoFailures = Set("DeleteItem" -> 3L))
+      shared.getSuppressed shouldBe empty
+
+      val dup2 = failureWithCustomPuts(
+        seeded = Seq(idA -> 1L),
+        putFailures = Map(2L -> (() => shared)),
+        deleteFails = Set.empty,
+        sequenceNrs = Seq(1L, 2L, 3L)
+      )
+      dup2 shouldBe a[DuplicateJournalEventsException]
+      (dup2 ne dup1) shouldBe true
+      expectSuppressedExactly(dup2, Set("PutItem" -> 2L))
+      shared.getSuppressed shouldBe empty
+
+      val conflict1 = failureWithCustomPuts(
+        seeded = Seq(idB -> 1L),
+        putFailures = Map(2L -> (() => shared)),
+        deleteFails = Set(3L),
+        sequenceNrs = Seq(1L, 2L, 3L)
+      )
+      conflict1 shouldBe a[JournalRowStoreException.KeyConflict]
+      expectSuppressedExactly(conflict1, Set("PutItem" -> 2L), undoFailures = Set("DeleteItem" -> 3L))
+      shared.getSuppressed shouldBe empty
+
+      val conflict2 = failureWithCustomPuts(
+        seeded = Seq(idB -> 1L),
+        putFailures = Map(2L -> (() => shared)),
+        deleteFails = Set.empty,
+        sequenceNrs = Seq(1L, 2L, 3L)
+      )
+      conflict2 shouldBe a[JournalRowStoreException.KeyConflict]
+      (conflict2 ne conflict1) shouldBe true
+      expectSuppressedExactly(conflict2, Set("PutItem" -> 2L))
+      shared.getSuppressed shouldBe empty
+    }
+
+    "retains suppressed causes even when the reused exception has suppression disabled" in {
+      val shared = new RuntimeException("no-suppression", null, false, false) {}
+
+      val failure = failureWithCustomPuts(
+        seeded = Seq.empty,
+        putFailures = Map(1L -> (() => shared), 2L -> (() => new PutNotApplied(2L))),
+        sequenceNrs = Seq(1L, 2L)
+      )
+      (failure.getCause eq shared) shouldBe true
+      expectSuppressedExactly(failure, Set("PutItem" -> 2L))
+      shared.getSuppressed shouldBe empty
     }
   }
 }
