@@ -953,7 +953,12 @@ final class RejectedJournalRowSpec
               if (duplicates.nonEmpty || conflicts.nonEmpty) expectRefusal(played, duplicates.toSet, conflicts)
               else
                 played.result match {
+                  // #1059: with more than one unanswered row (or a lost undo) the lowest lost response is wrapped so the
+                  // reused exception instances are never mutated; a single unanswered row stays the `ResponseLost` itself.
                   case Failure(lost: ResponseLost) => lost.sequenceNr shouldBe Some(unanswered.min)
+                  case Failure(wrapped)
+                      if wrapped.getCause.isInstanceOf[ResponseLost] && wrapped.getSuppressed.nonEmpty =>
+                    wrapped.getCause.asInstanceOf[ResponseLost].sequenceNr shouldBe Some(unanswered.min)
                   case other => fail(s"expected the lost response of ${unanswered.min}, got $other")
                 }
             }
