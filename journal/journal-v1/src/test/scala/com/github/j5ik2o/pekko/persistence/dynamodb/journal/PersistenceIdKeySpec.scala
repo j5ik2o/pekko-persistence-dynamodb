@@ -20,7 +20,8 @@ import org.apache.pekko.Done
 import org.apache.pekko.persistence._
 import org.apache.pekko.stream.scaladsl.{ Sink, Source }
 import org.apache.pekko.testkit.TestProbe
-import com.amazonaws.services.dynamodbv2.{ model => sdk }
+import com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration
+import com.amazonaws.services.dynamodbv2.{ model => sdk, AmazonDynamoDB, AmazonDynamoDBClientBuilder }
 import com.amazonaws.services.dynamodbv2.model.{
   AttributeValue,
   DeleteItemRequest,
@@ -29,11 +30,19 @@ import com.amazonaws.services.dynamodbv2.model.{
   ScanRequest
 }
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.{ ClientType, ClientVersion }
+import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.JournalPluginConfig
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.{ JournalRowWriteDriver, PersistenceIdWithSeqNr }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.JournalRowStoreException
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
-import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ ConfigHelper, DockerAssignedPort, DynamoDBContainerHelper }
+import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{
+  ConfigHelper,
+  DockerAssignedPort,
+  DynamoDBContainerHelper,
+  V1ClientBuilderUtils,
+  V1DaxSyncClientFactory,
+  V1SyncClientFactory
+}
 import com.typesafe.config.{ Config, ConfigFactory }
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -46,10 +55,20 @@ import scala.jdk.CollectionConverters._
 
 object PersistenceIdKeySpec extends DockerAssignedPort {
 
-  // Exercise the product DAX driver factory with an observable Local transport.
-  final class LocalDaxClient(ctx: com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext)
-      extends com.github.j5ik2o.pekko.persistence.dynamodb.utils.V1SyncClientFactory.Default(ctx)
-      with com.github.j5ik2o.pekko.persistence.dynamodb.utils.V1DaxSyncClientFactory
+  final class LocalJournalClient(ctx: PluginContext) extends V1DaxSyncClientFactory with V1SyncClientFactory {
+    override def create: AmazonDynamoDB = {
+      val configured = V1ClientBuilderUtils.setupSync(ctx)
+      AmazonDynamoDBClientBuilder
+        .standard()
+        .withEndpointConfiguration(
+          new EndpointConfiguration(s"http://localhost:$dynamoDBPort/", dynamoDBRegion.getName)
+        )
+        .withClientConfiguration(configured.getClientConfiguration)
+        .withCredentials(configured.getCredentials)
+        .withRequestHandlers(configured.getRequestHandlers.asScala.toSeq: _*)
+        .build()
+    }
+  }
 
   final case class PersistAll(payloads: immutable.Seq[String])
   final case class DeleteTo(sequenceNr: Long)
@@ -224,7 +243,8 @@ final class PersistenceIdKeySpec extends AnyWordSpec with Matchers with DynamoDB
              |""".stripMargin
     val daxConfig = if (mode.dax) s"""
       |j5ik2o.dynamo-db-journal.dynamo-db-client.client-version = v1-dax
-      |j5ik2o.dynamo-db-journal.v1-dax-sync-client-factory-class-name = "${classOf[LocalDaxClient].getName}"
+      |j5ik2o.dynamo-db-journal.v1-dax-sync-client-factory-class-name = "${classOf[LocalJournalClient].getName}"
+      |j5ik2o.dynamo-db-journal.v1-sync-client-factory-class-name = "${classOf[LocalJournalClient].getName}"
       |""".stripMargin else ""
     ConfigFactory
       .parseString(
