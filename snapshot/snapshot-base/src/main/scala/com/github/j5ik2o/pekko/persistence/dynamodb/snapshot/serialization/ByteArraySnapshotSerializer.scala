@@ -82,10 +82,10 @@ final class ByteArraySnapshotSerializer(
       serializer <- serializerAsync
       serialized <- toBinaryAsync(serializer, Snapshot(snapshot))
     } yield SnapshotRow(
-      PersistenceId(metadata.persistenceId),
-      SequenceNumber(metadata.sequenceNr),
-      metadata.timestamp,
-      serialized
+      persistenceId = PersistenceId(metadata.persistenceId),
+      sequenceNumber = SequenceNumber(metadata.sequenceNr),
+      created = metadata.timestamp,
+      snapshot = serialized
     )
 
     val traced = traceReporter.fold(future)(_.traceSnapshotStoreSerializeSnapshot(context)(future))
@@ -108,8 +108,11 @@ final class ByteArraySnapshotSerializer(
       serializer <- serializerAsync
       deserialized <- fromBinaryAsync(serializer, snapshotRow.snapshot)
     } yield {
-      val snapshotMetadata =
-        SnapshotMetadata(snapshotRow.persistenceId.asString, snapshotRow.sequenceNumber.value, snapshotRow.created)
+      val snapshotMetadata = SnapshotMetadata(
+        persistenceId = snapshotRow.persistenceId.asString,
+        sequenceNr = snapshotRow.sequenceNumber.value,
+        timestamp = snapshotRow.created
+      )
       (snapshotMetadata, deserialized.data)
     }
     val traced = traceReporter.fold(future)(_.traceSnapshotStoreDeserializeSnapshot(context)(future))
