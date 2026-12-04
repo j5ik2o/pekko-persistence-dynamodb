@@ -16,6 +16,7 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.utils
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.v2.AwsCredentialsProviderProvider
+import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.{ ClientVersion, DynamoDBClientConfig }
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.v2.{ AsyncClientConfig, SyncClientConfig }
 import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
 import software.amazon.awssdk.auth.credentials.{ AwsBasicCredentials, StaticCredentialsProvider }
@@ -34,6 +35,19 @@ import java.net.URI
 import java.util.function.Consumer
 
 object V2ClientBuilderUtils {
+
+  private def directEndpoint(config: DynamoDBClientConfig): Option[URI] = config.endpoint.flatMap { value =>
+    if (config.clientVersion != ClientVersion.V2Dax) Some(URI.create(value))
+    else {
+      val endpoint = scala.util.Try(URI.create(value)).toOption.filter { uri =>
+        ("http".equalsIgnoreCase(uri.getScheme) || "https".equalsIgnoreCase(uri.getScheme)) && uri.getHost != null
+      }
+      if (endpoint.isEmpty)
+        org.slf4j.LoggerFactory
+          .getLogger(getClass).warn("Ignoring a non-HTTP DynamoDB endpoint for direct DAX journal queries")
+      endpoint
+    }
+  }
 
   def setupSync(
       pluginContext: PluginContext
@@ -89,9 +103,7 @@ object V2ClientBuilderUtils {
           builder.credentialsProvider(cp)
         }
     }
-    pluginConfig.clientConfig.endpoint.foreach { ep =>
-      builder.endpointOverride(URI.create(ep))
-    }
+    directEndpoint(pluginConfig.clientConfig).foreach(builder.endpointOverride)
     pluginConfig.clientConfig.region.foreach { r =>
       builder.region(Region.of(r))
     }
@@ -129,9 +141,7 @@ object V2ClientBuilderUtils {
           builder.credentialsProvider(cp)
         }
     }
-    pluginConfig.clientConfig.endpoint.foreach { ep =>
-      builder.endpointOverride(URI.create(ep))
-    }
+    directEndpoint(pluginConfig.clientConfig).foreach(builder.endpointOverride)
     pluginConfig.clientConfig.region.foreach { r =>
       builder.region(Region.of(r))
     }

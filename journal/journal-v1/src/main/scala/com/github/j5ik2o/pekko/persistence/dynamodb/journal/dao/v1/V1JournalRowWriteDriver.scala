@@ -19,7 +19,7 @@ import org.apache.pekko.NotUsed
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.stream.scaladsl.{ Flow, Source }
 import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDB, AmazonDynamoDBAsync }
-import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.ClientVariant
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ ClientVariant, DdbClientAdapter }
 import com.github.j5ik2o.pekko.persistence.dynamodb.utils.V1ClientUtils
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1.V1ClientAdapter
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal._
@@ -99,6 +99,11 @@ final class V1JournalRowWriteDriver(
     syncClient
   )
 
+  private[dynamodb] def arrangeDirectQueryAdapter(adapter: DdbClientAdapter): Unit = {
+    store.queryAdapter = Some(adapter)
+    readDriver.arrangeDirectQueryAdapter(adapter)
+  }
+
   override private[dynamodb] def readRowStrongly(
       persistenceId: PersistenceId,
       sequenceNumber: SequenceNumber
@@ -147,6 +152,7 @@ final class V1JournalRowWriteDriver(
   override def dispose(): Unit =
     OneAttemptLowerDelete.closeAll(
       () => oneAttemptLowerDelete.closeAcquired(),
+      () => store.queryAdapter.foreach(_.close()),
       () => asyncClient.foreach(_.shutdown()),
       () => syncClient.foreach(_.shutdown())
     )

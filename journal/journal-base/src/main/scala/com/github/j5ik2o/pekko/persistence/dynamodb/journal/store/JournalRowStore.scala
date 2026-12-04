@@ -97,6 +97,10 @@ final class JournalRowStore(
     */
   private[dynamodb] var lowerDeleteAdapter: Option[DdbClientAdapter] = None
 
+  // Set by a standard DAX binding before either store is published. Journal GSI reads, including every
+  // page, use run(Query). Calling the primary adapter's queryAll directly would bypass this selection.
+  private[dynamodb] var queryAdapter: Option[DdbClientAdapter] = None
+
   private val UpdateAttempts: Int = 3
 
   // The columns are rebuilt from the schema; the write-token name is handed over through the source config, so the
@@ -2107,8 +2111,12 @@ final class JournalRowStore(
     * escaping the function that built the Source and failing the whole stage.
     */
   private def run(operation: Operation, backoffConfig: BackoffConfig): Source[OperationResult, NotUsed] = {
+    val selected = operation match {
+      case _: Operation.Query => queryAdapter.getOrElse(adapter)
+      case _                  => adapter
+    }
     def source: Source[OperationResult, NotUsed] =
-      Try(adapter.run(operation)).fold(failure => Source.failed(failure), identity)
+      Try(selected.run(operation)).fold(failure => Source.failed(failure), identity)
     if (backoffConfig.enabled) {
       RestartSource.onFailuresWithBackoff(Backoff.restartSettings(backoffConfig))(() => source)
     } else {

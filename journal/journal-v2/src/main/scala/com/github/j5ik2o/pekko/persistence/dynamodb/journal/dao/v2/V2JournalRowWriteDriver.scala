@@ -105,6 +105,11 @@ final class V2JournalRowWriteDriver(
     syncClient
   )
 
+  private[dynamodb] def arrangeDirectQueryAdapter(adapter: DdbClientAdapter): Unit = {
+    store.queryAdapter = Some(adapter)
+    readDriver.arrangeDirectQueryAdapter(adapter)
+  }
+
   override private[dynamodb] def readRowStrongly(
       persistenceId: PersistenceId,
       sequenceNumber: SequenceNumber
@@ -153,6 +158,7 @@ final class V2JournalRowWriteDriver(
   override def dispose(): Unit =
     OneAttemptLowerDelete.closeAll(
       () => oneAttemptLowerDelete.closeAcquired(),
+      () => store.queryAdapter.foreach(_.close()),
       () => asyncClient.foreach(_.close()),
       () => syncClient.foreach(_.close())
     )

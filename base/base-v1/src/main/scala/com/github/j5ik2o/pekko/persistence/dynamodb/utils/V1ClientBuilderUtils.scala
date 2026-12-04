@@ -19,12 +19,16 @@ import com.amazonaws.auth.{ AWSStaticCredentialsProvider, BasicAWSCredentials }
 import com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration
 import com.amazonaws.services.dynamodbv2.{ AmazonDynamoDBAsyncClientBuilder, AmazonDynamoDBClientBuilder }
 import com.github.j5ik2o.pekko.persistence.dynamodb.client.v1._
+import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.{ ClientVersion, DynamoDBClientConfig }
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.v1.DynamoDBClientV1Config
 import com.github.j5ik2o.pekko.persistence.dynamodb.context.PluginContext
 
 import java.util.function.Consumer
 
 object V1ClientBuilderUtils {
+
+  private def directEndpoint(config: DynamoDBClientConfig): Option[String] =
+    if (config.clientVersion == ClientVersion.V1Dax) None else config.endpoint
 
   def setupSync(pluginContext: PluginContext): AmazonDynamoDBClientBuilder = {
     import pluginContext._
@@ -59,7 +63,7 @@ object V1ClientBuilderUtils {
           builder.setCredentials(cp)
         }
     }
-    (pluginConfig.clientConfig.region, pluginConfig.clientConfig.endpoint) match {
+    (pluginConfig.clientConfig.region, directEndpoint(pluginConfig.clientConfig)) match {
       case (Some(r), Some(e)) =>
         builder.setEndpointConfiguration(new EndpointConfiguration(e, r))
       case (Some(r), _) =>
@@ -114,7 +118,7 @@ object V1ClientBuilderUtils {
         }
     }
 
-    (pluginConfig.clientConfig.region, pluginConfig.clientConfig.endpoint) match {
+    (pluginConfig.clientConfig.region, directEndpoint(pluginConfig.clientConfig)) match {
       case (Some(r), Some(e)) =>
         builder.setEndpointConfiguration(new EndpointConfiguration(e, r))
       case (Some(r), _) =>

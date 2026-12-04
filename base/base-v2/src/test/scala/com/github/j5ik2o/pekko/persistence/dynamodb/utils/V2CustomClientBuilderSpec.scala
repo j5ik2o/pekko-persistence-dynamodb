@@ -257,6 +257,31 @@ final class V2CustomClientBuilderSpec extends AnyFreeSpec with Matchers with Bef
       new TestDynamicAccessor[A](this)
   }
 
+  "ordinary clients in a v2-dax journal accept only HTTP DynamoDB endpoints" in {
+    val endpoints = Seq(
+      "dax://cluster:8111",
+      "daxs://cluster:9111",
+      "a:8111,b:8111",
+      "cluster:8111",
+      "http://example.invalid",
+      "https://example.invalid"
+    )
+    endpoints.foreach { endpoint =>
+      val ctx = new TestPluginContext(parseClientConfig(s"""
+        |client-version = v2-dax
+        |region = "ap-northeast-1"
+        |endpoint = "$endpoint"
+        |""".stripMargin))
+      val expected = Option.when(endpoint.startsWith("http"))(java.net.URI.create(endpoint))
+      val sync     = V2ClientBuilderUtils.buildSync(ctx)
+      try Option(sync.serviceClientConfiguration().endpointOverride().orElse(null)) shouldBe expected
+      finally sync.close()
+      val async = V2ClientBuilderUtils.buildAsync(ctx)
+      try Option(async.serviceClientConfiguration().endpointOverride().orElse(null)) shouldBe expected
+      finally async.close()
+    }
+  }
+
   "Design (A) standard v2 config" - {
     "applies standard HTTP/override settings and custom AwsCredentialsProviderProvider" in {
       resetCounters()

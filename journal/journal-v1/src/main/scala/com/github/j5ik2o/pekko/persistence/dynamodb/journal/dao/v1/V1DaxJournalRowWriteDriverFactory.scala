@@ -16,10 +16,20 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.v1
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.ClientType
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.ClientVariant
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v1.V1ClientAdapter
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.JournalRowWriteDriver
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{ JournalPluginContext, JournalRowWriteDriverFactory }
-import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ V1DaxAsyncClientFactory, V1DaxSyncClientFactory }
-import scala.util.control.NonFatal
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{
+  DaxJournalClients,
+  JournalPluginContext,
+  JournalRowWriteDriverFactory
+}
+import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{
+  V1AsyncClientFactory,
+  V1DaxAsyncClientFactory,
+  V1DaxSyncClientFactory,
+  V1SyncClientFactory
+}
 
 @deprecated(
   "Use com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.JournalRowStore; this factory is a compatibility binding.",
@@ -29,43 +39,34 @@ final class V1DaxJournalRowWriteDriverFactory(pluginContext: JournalPluginContex
     extends JournalRowWriteDriverFactory {
 
   override def create: JournalRowWriteDriver = {
-    val (maybeSyncClient, maybeAsyncClient) =
-      pluginContext.pluginConfig.clientConfig.clientType match {
-        case ClientType.Sync =>
-          val f = pluginContext
-            .newDynamicAccessor[V1DaxSyncClientFactory]().createThrow(
-              pluginContext.pluginConfig.v1DaxSyncClientFactoryClassName
-            )
-          val client = f.create
-          (Some(client), None)
-        case ClientType.Async =>
-          val f = pluginContext
-            .newDynamicAccessor[V1DaxAsyncClientFactory]().createThrow(
-              pluginContext.pluginConfig.v1DaxAsyncClientFactoryClassName
-            )
-          val client = f.create
-          (None, Some(client))
-      }
-    try
-      new V1JournalRowWriteDriver(
-        pluginContext,
-        maybeAsyncClient,
-        maybeSyncClient
-      )
-    catch {
-      case failure: Throwable =>
-        // A factory that cannot return a driver unwinds the ordinary client it created.
-        try maybeAsyncClient.foreach(_.shutdown())
-        catch {
-          case NonFatal(closeFailure) =>
-            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
+    val config = pluginContext.pluginConfig
+    config.clientConfig.clientType match {
+      case ClientType.Sync =>
+        DaxJournalClients.create(
+          pluginContext
+            .newDynamicAccessor[V1DaxSyncClientFactory]().createThrow(config.v1DaxSyncClientFactoryClassName).create,
+          pluginContext
+            .newDynamicAccessor[V1SyncClientFactory]().createThrow(config.v1SyncClientFactoryClassName).create
+        )(_.shutdown()) { (dax, direct) =>
+          val driver = new V1JournalRowWriteDriver(pluginContext, None, Some(dax))
+          driver.arrangeDirectQueryAdapter(
+            new V1ClientAdapter(ClientVariant.V1, None, Some(direct), pluginContext.pluginExecutor)
+          )
+          driver
         }
-        try maybeSyncClient.foreach(_.shutdown())
-        catch {
-          case NonFatal(closeFailure) =>
-            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
+      case ClientType.Async =>
+        DaxJournalClients.create(
+          pluginContext
+            .newDynamicAccessor[V1DaxAsyncClientFactory]().createThrow(config.v1DaxAsyncClientFactoryClassName).create,
+          pluginContext
+            .newDynamicAccessor[V1AsyncClientFactory]().createThrow(config.v1AsyncClientFactoryClassName).create
+        )(_.shutdown()) { (dax, direct) =>
+          val driver = new V1JournalRowWriteDriver(pluginContext, Some(dax), None)
+          driver.arrangeDirectQueryAdapter(
+            new V1ClientAdapter(ClientVariant.V1, Some(direct), None, pluginContext.pluginExecutor)
+          )
+          driver
         }
-        throw failure
     }
   }
 }

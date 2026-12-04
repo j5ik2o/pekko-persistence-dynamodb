@@ -20,3 +20,28 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.JournalRowWriteD
 trait JournalRowWriteDriverFactory {
   def create: JournalRowWriteDriver
 }
+
+private[dynamodb] object DaxJournalClients {
+  def create[C](daxClient: => C, directClient: => C)(close: C => Unit)(
+      build: (C, C) => JournalRowWriteDriver
+  ): JournalRowWriteDriver = {
+    val dax = daxClient
+    closeOnFailure(close(dax)) {
+      val direct = directClient
+      closeOnFailure(close(direct))(build(dax, direct))
+    }
+  }
+
+  private def closeOnFailure[A](release: => Unit)(build: => A): A =
+    try build
+    catch {
+      case failure: Throwable =>
+        try release
+        catch {
+          case scala.util.control.NonFatal(closeFailure) =>
+            if ((closeFailure ne failure) && !failure.getSuppressed.exists(_ eq closeFailure))
+              failure.addSuppressed(closeFailure)
+        }
+        throw failure
+    }
+}

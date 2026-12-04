@@ -45,7 +45,7 @@ object V2ClientUtils extends LoggingSupport {
       pluginContext: PluginContext,
       configRootPath: String
   ): JavaDynamoDbSyncClient = {
-    if (pluginContext.pluginConfig.clientConfig.v2ClientConfig.dispatcherName.isEmpty)
+    if (DispatcherUtils.getV2DispatcherName(pluginContext.pluginConfig).isEmpty)
       logger.warn(
         s"Please set a dispatcher name defined by you to `${configRootPath}.dynamo-db-client.v2.dispatcher-name` if you are using the AWS-SDK API for blocking I/O"
       )

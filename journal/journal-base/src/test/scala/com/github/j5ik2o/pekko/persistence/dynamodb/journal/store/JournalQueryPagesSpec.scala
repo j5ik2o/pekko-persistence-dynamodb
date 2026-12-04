@@ -76,6 +76,58 @@ final class JournalQueryPagesSpec extends AnyFreeSpec with Matchers with BeforeA
       ()
     } finally super.afterAll()
 
+  "the direct adapter receives journal GSI queries for replay and delete discovery" in {
+    class RecordingAdapter extends QueryAdapter {
+      var sent          = Vector.empty[Operation]
+      var queryAllCalls = 0
+      override def run(op: Operation): Source[OperationResult, NotUsed] = synchronized {
+        sent :+= op
+        super.run(op)
+      }
+      override def queryAll(q: Operation.Query): Source[AttributeMap, NotUsed] = {
+        queryAllCalls += 1
+        super.queryAll(q)
+      }
+    }
+    val primary = new RecordingAdapter
+    val direct  = new RecordingAdapter
+    val journal = store(primary)
+    val visible = (1L to 4L).map(n => row(pid, n, s"payload-$n", deleted = n == 3))
+    Await.result(store(direct).write(visible).runWith(Sink.seq), deadline)
+    val seeded = direct.sent.size
+    journal.queryAdapter = Some(direct)
+    Await.result(journal.write(Seq(row(pid, 5, "primary"))).runWith(Sink.seq), deadline)
+    Await.result(journal.readRowStrongly(pid, SequenceNumber(5)).runWith(Sink.head), deadline) shouldBe
+    com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.StrongRowState.Live
+    Await.result(journal.highestSequenceNr(pid, None, None).runWith(Sink.head), deadline) shouldBe Some(4L)
+    Await
+      .result(journal.read(pid, None, SequenceNumber(9), None, Some(false)).runWith(Sink.seq), deadline)
+      .map(_.sequenceNumber.value) shouldBe Seq(1L, 2L, 4L)
+    Await.result(journal.highestSequenceNrUpTo(pid, SequenceNumber(3)).runWith(Sink.head), deadline) shouldBe Some(3L)
+    Await.result(
+      journal
+        .getDeletedSequenceNumbersInRange(pid, SequenceNumber(1), SequenceNumber(4))
+        .runWith(Sink.head),
+      deadline
+    ) shouldBe Set(3L)
+    Await
+      .result(journal.readAllRowsWithKeys(pid, SequenceNumber(4)).runWith(Sink.seq), deadline)
+      .flatten.map(_.sequenceNumber.value) shouldBe Seq(1L, 2L, 3L, 4L)
+    primary.sent.exists(_.isInstanceOf[Operation.Query]) shouldBe false
+    primary.sent.exists(_.isInstanceOf[Operation.Put]) shouldBe true
+    primary.sent.exists(_.isInstanceOf[Operation.Get]) shouldBe true
+    val directQueries = direct.sent.drop(seeded).collect { case q: Operation.Query => q }
+    direct.sent.drop(seeded) shouldBe directQueries
+    directQueries.forall(_.index.contains(schema.journalRowsIndex)) shouldBe true
+    directQueries.exists(_.exclusiveStartKey.nonEmpty) shouldBe true
+    (primary.queryAllCalls, direct.queryAllCalls) shouldBe ((0, 0))
+
+    // Calling queryAll on an adapter is outside JournalRowStore. It sees only that adapter's table.
+    val primaryRows = Await.result(primary.queryAll(directQueries.head).runWith(Sink.seq), deadline)
+    primaryRows.map(_.get(schema.sequenceNr)) shouldBe Seq(Some(DdbValue.Num(5)))
+    (primary.queryAllCalls, direct.queryAllCalls) shouldBe ((1, 0))
+  }
+
   "read carries an empty page's cursor and range to the next request and stops at the maximum" in {
     val requests    = scala.collection.mutable.ArrayBuffer.empty[Operation.Query]
     val firstCursor = Promise[AttributeMap]()

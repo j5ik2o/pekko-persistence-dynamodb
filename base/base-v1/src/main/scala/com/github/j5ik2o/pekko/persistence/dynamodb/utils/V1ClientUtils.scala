@@ -96,7 +96,7 @@ object V1ClientUtils extends LoggingSupport {
       pluginContext: PluginContext,
       configRootPath: String
   ): AmazonDynamoDB = {
-    if (pluginContext.pluginConfig.clientConfig.v1ClientConfig.dispatcherName.isEmpty)
+    if (DispatcherUtils.getV1DispatcherName(pluginContext.pluginConfig).isEmpty)
       logger.warn(
         s"Please set a dispatcher name defined by you to `${configRootPath}.dynamo-db-client.v1.dispatcher-name` if you are using the AWS-SDK API for blocking I/O"
       )
