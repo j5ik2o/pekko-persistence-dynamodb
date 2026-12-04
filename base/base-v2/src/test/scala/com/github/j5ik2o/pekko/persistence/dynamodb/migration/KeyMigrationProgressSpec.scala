@@ -282,7 +282,7 @@ final class KeyMigrationProgressSpec extends AnyWordSpec with Matchers {
       fixture.committed shouldBe Vector(afterFirst, afterBoth)
       fixture.rows shouldBe afterBoth
     } else {
-      fixture.requests shouldBe (scans :+ gets.head)
+      fixture.requests shouldBe (scans :+ (gets.head: DynamoDbRequest))
       writes shouldBe empty
       fixture.committed shouldBe empty
       fixture.rows shouldBe initialRows
