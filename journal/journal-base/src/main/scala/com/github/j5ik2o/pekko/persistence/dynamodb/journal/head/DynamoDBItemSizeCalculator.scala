@@ -15,7 +15,7 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal.head
 
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.JournalRow
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{ JournalRow, PartitionKey, SortKey }
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{
   JournalColumnsDefConfig,
   JournalHeadColumnsDefConfig
@@ -109,4 +109,28 @@ object DynamoDBItemSizeCalculator {
 
   private def attributeSize(name: String, valueSize: Int): Int = stringSize(name) + valueSize
 
+}
+
+// Keep typed keys on a separate owner so Java can still resolve the public methods with null literals.
+private[dynamodb] object JournalRowSize {
+  def withWriteToken(
+      row: JournalRow,
+      columnsDefConfig: JournalColumnsDefConfig,
+      partitionKey: PartitionKey,
+      sortKey: SortKey
+  ): Int =
+    DynamoDBItemSizeCalculator.journalItemSize(row, columnsDefConfig, partitionKey.asString, sortKey.asString)
+
+  def withoutWriteToken(
+      row: JournalRow,
+      columnsDefConfig: JournalColumnsDefConfig,
+      partitionKey: PartitionKey,
+      sortKey: SortKey
+  ): Int =
+    DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(
+      row,
+      columnsDefConfig,
+      partitionKey.asString,
+      sortKey.asString
+    )
 }

@@ -124,6 +124,64 @@ final class DynamoDBItemSizeCalculatorSpec extends AnyWordSpec with Matchers {
 
   "DynamoDBItemSizeCalculator" should {
 
+    "keep uncast Java null calls bound to the String methods" in {
+      val calls = compatibility.JournalSizeJavaCalls.nullKeyCalls(journalRow(1, 1), journalColumns)
+      calls.foreach { call =>
+        intercept[NullPointerException](call.getAsInt())
+      }
+    }
+
+    "count the same UTF-8 key bytes through both APIs at the journal item limit" in {
+      for {
+        deleted <- Seq(false, true)
+        countToken <- Seq(false, true)
+        (pk, sk, expected) <- Seq(("a", "bb", 409600), ("aa", "bb", 409601), ("é", "bb", 409601), ("a", "b界", 409602))
+      } {
+        val tags = "t" * (if (countToken && !deleted) 409504 else 409531)
+        val row  = journalRow(1, 1, Some(tags)).copy(persistenceId = PersistenceId("i"), deleted = deleted)
+        val typed =
+          if (countToken)
+            JournalRowSize.withWriteToken(row, journalColumns, PartitionKey(pk), SortKey(sk))
+          else
+            JournalRowSize.withoutWriteToken(
+              row,
+              journalColumns,
+              PartitionKey(pk),
+              SortKey(sk)
+            )
+        val raw =
+          if (countToken) DynamoDBItemSizeCalculator.journalItemSize(row, journalColumns, pk, sk)
+          else DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(row, journalColumns, pk, sk)
+        raw shouldBe expected
+        typed shouldBe expected
+      }
+    }
+
+    "preserve raw size arithmetic outside the physical key domain" in {
+      val row = journalRow(1, 1).copy(persistenceId = PersistenceId("i"))
+      val pk  = "é" * 1024
+      val sk  = "é" * 512
+      for (
+        (p, s, bytes) <- Seq(
+          ("", "bb", 64),
+          ("a", "", 63),
+          ("", "", 62),
+          (pk, sk, 3134),
+          (pk + "a", sk, 3135),
+          (pk, sk + "a", 3135)
+        )
+      ) {
+        DynamoDBItemSizeCalculator.journalItemSizeWithoutWriteToken(row, journalColumns, p, s) shouldBe bytes
+        DynamoDBItemSizeCalculator.journalItemSize(row, journalColumns, p, s) shouldBe bytes + 27
+      }
+      JournalRowSize.withoutWriteToken(
+        row,
+        journalColumns,
+        PartitionKey(pk),
+        SortKey(sk)
+      ) shouldBe 3134
+    }
+
     "count the list element and map entry overhead of every event" in {
       val head = JournalHeadRow(
         persistenceId,

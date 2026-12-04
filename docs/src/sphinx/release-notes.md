@@ -13,6 +13,12 @@ Replace `v1.5.0` and `<SHA>` with the approved version and commit. If `git ls-re
 
 ## Unreleased
 
+### JournalHead updates
+
+JournalHead updates require the stored head and event sequence numbers and the optional revision to be whole numbers between zero and `Long.MaxValue`. Updating an event at the maximum revision fails before the transaction. Existing string-based journal item size methods keep their signatures and arithmetic. Deprecation will accompany a public replacement.
+
+In the store-private `ObservedHead.Event`, the sequence number now uses `SequenceNumber`. The journal-base MiMa exceptions for its constructor, `apply`, `copy`, `sequenceNr`, `copy$default$1`, and Scala 3's `_1` expire when the comparison baseline includes this change.
+
 ### Physical key validation
 
 Version 2.0.0 allowed callers to construct journal, snapshot, and durable state

@@ -182,6 +182,32 @@ lazy val `journal-base` = (project in file("journal/journal-base"))
   .settings(
     publishedModuleSettings,
     name := "pekko-persistence-dynamodb-journal-base",
+    mimaBinaryIssueFilters ++= Seq(
+      // PR fix/ppd-1090-typed-journal-values (#1090): this belongs to the store-private observed event.
+      ProblemFilters.exclude[IncompatibleMethTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.ObservedHead#Event.this"
+      ),
+      // PR fix/ppd-1090-typed-journal-values (#1090): apply belongs to the store-private observed event.
+      ProblemFilters.exclude[IncompatibleMethTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.ObservedHead#Event.apply"
+      ),
+      // PR fix/ppd-1090-typed-journal-values (#1090): copy belongs to the store-private observed event.
+      ProblemFilters.exclude[IncompatibleMethTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.ObservedHead#Event.copy"
+      ),
+      // PR fix/ppd-1090-typed-journal-values (#1090): sequenceNr belongs to the store-private observed event.
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.ObservedHead#Event.sequenceNr"
+      ),
+      // PR fix/ppd-1090-typed-journal-values (#1090): copy$default$1 belongs to the store-private observed event.
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.ObservedHead#Event.copy$default$1"
+      ),
+      // PR fix/ppd-1090-typed-journal-values (#1090): _1 belongs to the store-private observed event.
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.ObservedHead#Event._1"
+      )
+    ),
     libraryDependencies ++= Seq(
       pekko.persistence(pekkoVersion),
       pekko.testkit(pekkoVersion)             % Test,

@@ -17,6 +17,10 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal.store
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ AttributeMap, AttributeName, ConditionFailure, DdbValue }
 
+import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ Revision, SequenceNumber }
+
+import scala.util.Try
+
 /** A JournalHead item that was read, with every attribute the update needs already checked.
   *
   * An item that does not have this shape was not written by the plugin or the migration tool, so `parse` reports it as
@@ -24,12 +28,12 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ AttributeMap, Attribut
   */
 private[store] final case class ObservedHead(
     item: AttributeMap,
-    sequenceNr: BigDecimal,
-    revision: Option[BigDecimal],
+    sequenceNr: SequenceNumber,
+    revision: Option[Revision],
     events: Vector[ObservedHead.Event]
 ) {
 
-  def revisionOrZero: BigDecimal = revision.getOrElse(BigDecimal(0))
+  def revisionOrZero: Revision = revision.getOrElse(Revision.MinValue)
 
   /** The head only moves forward: a write raises `sequence-nr` and an update raises `revision`. */
   def isBehind(previous: ObservedHead): Boolean =
@@ -39,7 +43,7 @@ private[store] final case class ObservedHead(
 
 private[store] object ObservedHead {
 
-  final case class Event(sequenceNr: BigDecimal, entries: Vector[(String, DdbValue)], message: Vector[Byte]) {
+  final case class Event(sequenceNr: SequenceNumber, entries: Vector[(String, DdbValue)], message: Vector[Byte]) {
 
     def withMessage(messageName: String, value: Vector[Byte]): Event =
       copy(
@@ -62,17 +66,24 @@ private[store] object ObservedHead {
       eventMessage: String
   )
 
+  private def nonNegativeLong(value: BigDecimal, field: String): Either[String, Long] = {
+    if (value < 0 || value > Long.MaxValue) Left(s"`$field` is outside the non-negative Long range")
+    else Try(value.toLongExact).toEither.left.map(_ => s"`$field` is not a whole number")
+  }
+
   def parse(item: AttributeMap, names: Names): Either[String, ObservedHead] =
     for {
       sequenceNr <- item.get(names.sequenceNr) match {
-        case Some(DdbValue.Num(value)) => Right(value)
-        case Some(other)               => Left(s"`${names.sequenceNr.value}` is not a number: $other")
-        case None                      => Left(s"`${names.sequenceNr.value}` is missing")
+        case Some(DdbValue.Num(value)) =>
+          nonNegativeLong(value, names.sequenceNr.value).flatMap(SequenceNumber.fromLong)
+        case Some(other) => Left(s"`${names.sequenceNr.value}` is not a number: $other")
+        case None        => Left(s"`${names.sequenceNr.value}` is missing")
       }
       revision <- item.get(names.revision) match {
-        case Some(DdbValue.Num(value)) => Right(Some(value))
-        case Some(other)               => Left(s"`${names.revision.value}` is not a number: $other")
-        case None                      => Right(None)
+        case Some(DdbValue.Num(value)) =>
+          nonNegativeLong(value, names.revision.value).flatMap(Revision.fromLong).map(Some(_))
+        case Some(other) => Left(s"`${names.revision.value}` is not a number: $other")
+        case None        => Right(None)
       }
       rawEvents <- item.get(names.events) match {
         case Some(DdbValue.L(values)) => Right(values)
@@ -92,7 +103,9 @@ private[store] object ObservedHead {
         }
         val message = entries.collectFirst { case (name, DdbValue.Bin(value)) if name == names.eventMessage => value }
         (sequenceNr, message) match {
-          case (Some(sequenceNr), Some(message)) => Right(Event(sequenceNr, entries, message))
+          case (Some(value), Some(bytes)) =>
+            nonNegativeLong(value, s"${names.events.value}.${names.eventSequenceNr}")
+              .flatMap(SequenceNumber.fromLong).map(Event(_, entries, bytes))
           case _ =>
             Left(
               s"an element of `${names.events.value}` has no numeric `${names.eventSequenceNr}` or binary `${names.eventMessage}`"
