@@ -1,0 +1,19 @@
+name: Isolated CI concurrency observation
+on:
+  pull_request:
+    types: [labeled]
+permissions: {}
+jobs:
+  holder:
+    if: >-
+      github.event.label.name == 'github_actions' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'ppd-pr-ci-edits-probe'
+    concurrency:
+      group: ci-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Hold the isolated PR group briefly
+        run: sleep 150

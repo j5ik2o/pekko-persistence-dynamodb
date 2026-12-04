@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
+from pr_ci_text_edit import TEXT_EDIT, normalized
+
 try:
     import yaml
     HAVE_PYYAML = True
@@ -380,6 +382,23 @@ class CiRequiredNeedsTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_PYYAML, PYYAML_REASON)
 class CiJobNameTests(unittest.TestCase):
+    def test_text_edits_use_their_own_group_and_skip_the_jobs_with_status_conditions(self):
+        ci = yaml.safe_load(CI.read_text())
+        jobs = ci["jobs"]
+        group = "ci-${{ (" + TEXT_EDIT + ") && format('text-{0}', github.run_id) || github.event.pull_request.number || github.run_id }}"
+        self.assertEqual(normalized(ci["concurrency"]["group"]), group)
+        self.assertIs(ci["concurrency"]["cancel-in-progress"], True)
+        canonical = "!(" + TEXT_EDIT + ")"
+        self.assertEqual(normalized(jobs["changes"]["if"]), "${{ " + canonical + " }}")
+        self.assertEqual(normalized(jobs["test"]["if"]),
+                         "${{ !cancelled() && " + canonical + " && (github.event_name != 'pull_request' || "
+                         "github.base_ref == 'main' || needs.changes.outputs.scala == 'true') }}")
+        self.assertEqual(normalized(jobs["required"]["if"]),
+                         "${{ always() && github.base_ref == 'main' && " + canonical + " }}")
+        self.assertEqual(normalized(jobs["required"]["name"]),
+                         "${{ (" + TEXT_EDIT + ") && 'CI text edit (summary)' || github.base_ref == 'main' "
+                         "&& 'PR CI Required' || 'CI Summary (other refs)' }}")
+
     def test_test_and_mima_jobs_are_named_by_the_scala_line_without_the_patch_version(self):
         jobs = yaml.safe_load(CI.read_text())["jobs"]
         names = []
@@ -393,7 +412,14 @@ class CiJobNameTests(unittest.TestCase):
                 self.assertIn("scala-version", combo, f"jobs.{job_id}: {combo} has no scala-version for sbt")
                 self.assertEqual(combo["scala"], ".".join(str(combo["scala-version"]).split(".")[:2]),
                                  f"jobs.{job_id}: scala of {combo} is not its scala-version without the patch")
-                names.append(render(job["name"], combo))
+                template = normalized(job["name"])
+                if job_id == "test":
+                    prefix = "${{ (" + TEXT_EDIT + ") && 'CI text edit' || 'test' }}"
+                    self.assertTrue(template.startswith(prefix), template)
+                    suffix = template[len(prefix):]
+                    self.assertNotIn(render("CI text edit" + suffix, combo), MATRIX)
+                    template = "test" + suffix
+                names.append(render(template, combo))
         self.assertEqual(sorted(names), sorted(MATRIX + MIMA))
 
     def test_lint_and_mima_run_on_java_17_and_drop_scala_212(self):
