@@ -173,6 +173,31 @@ final class V1CustomClientBuilderSpec extends AnyFreeSpec with Matchers with Bef
     field.get(client).asInstanceOf[ClientConfiguration]
   }
 
+  "ordinary builders in a v1-dax journal use its region and credentials without its cluster endpoint" in {
+    val daxProvider   = classOf[com.amazonaws.auth.EnvironmentVariableCredentialsProvider]
+    val plainProvider = classOf[com.amazonaws.auth.SystemPropertiesCredentialsProvider]
+    for {
+      endpoint <- Seq("cluster:8111", "dax://cluster:8111", "a:8111,b:8111", "https://example.invalid")
+      overrideCredentials <- Seq(true, false)
+    } {
+      val cc = parseClientConfig(s"""
+           |client-version = v1-dax
+           |endpoint = "$endpoint"
+           |region = "ap-northeast-1"
+           |v1.aws-credentials-provider-class-name = "${plainProvider.getName}"
+           |v1-dax.aws-credentials-provider-class-name = ${if (overrideCredentials) "\"" + daxProvider.getName + "\""
+                                   else "null"}
+           |""".stripMargin)
+      val ctx   = new TestPluginContext(cc)
+      val sync  = V1ClientBuilderUtils.setupSync(ctx)
+      val async = V1ClientBuilderUtils.setupAsync(ctx)
+      Seq(sync.getEndpoint, async.getEndpoint) shouldBe Seq(null, null)
+      Seq(sync.getRegion, async.getRegion) shouldBe Seq.fill(2)("ap-northeast-1")
+      val provider = if (overrideCredentials) daxProvider else plainProvider
+      Seq(sync.getCredentials.getClass, async.getCredentials.getClass) shouldBe Seq.fill(2)(provider)
+    }
+  }
+
   "Design (A) standard v1 config" - {
     "applies standard HTTP settings and custom AWSCredentialsProviderProvider" in {
       val cc = parseClientConfig(

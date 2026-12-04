@@ -37,7 +37,12 @@ object AWSCredentialsProviderProvider {
 
   final class Default(pluginContext: PluginContext) extends AWSCredentialsProviderProvider {
     override def create: Option[AWSCredentialsProvider] = {
-      val classNameOpt = pluginContext.pluginConfig.clientConfig.v1ClientConfig.awsCredentialsProviderClassName
+      val config   = pluginContext.pluginConfig.clientConfig
+      val ordinary = config.v1ClientConfig.awsCredentialsProviderClassName
+      val classNameOpt =
+        if (config.clientVersion == ClientVersion.V1Dax)
+          config.v1DaxClientConfig.awsCredentialsProviderClassName.orElse(ordinary)
+        else ordinary
       classNameOpt.map { className =>
         pluginContext.newDynamicAccessor[AWSCredentialsProvider]().createThrow(className)
       }

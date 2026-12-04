@@ -17,7 +17,7 @@ package com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.v2
 
 import org.apache.pekko.NotUsed
 import org.apache.pekko.stream.scaladsl.Source
-import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.ClientVariant
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.{ ClientVariant, DdbClientAdapter }
 import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v2.V2ClientAdapter
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.JournalRowReadDriver
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.JournalRowStore
@@ -60,6 +60,9 @@ final class V2JournalRowReadDriver(
     pluginContext,
     new V2ClientAdapter(clientVariant, asyncClient, syncClient, pluginExecutor)
   )
+
+  private[dynamodb] def arrangeDirectQueryAdapter(adapter: DdbClientAdapter): Unit =
+    store.queryAdapter = Some(adapter)
 
   override def dispose(): Unit = {
     (asyncClient, syncClient) match {

@@ -16,10 +16,20 @@
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.v2
 
 import com.github.j5ik2o.pekko.persistence.dynamodb.config.client.ClientType
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.ClientVariant
+import com.github.j5ik2o.pekko.persistence.dynamodb.ddb.v2.V2ClientAdapter
 import com.github.j5ik2o.pekko.persistence.dynamodb.journal.dao.JournalRowWriteDriver
-import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{ JournalPluginContext, JournalRowWriteDriverFactory }
-import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{ V2DaxAsyncClientFactory, V2DaxSyncClientFactory }
-import scala.util.control.NonFatal
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.{
+  DaxJournalClients,
+  JournalPluginContext,
+  JournalRowWriteDriverFactory
+}
+import com.github.j5ik2o.pekko.persistence.dynamodb.utils.{
+  V2AsyncClientFactory,
+  V2DaxAsyncClientFactory,
+  V2DaxSyncClientFactory,
+  V2SyncClientFactory
+}
 
 @deprecated(
   "Use com.github.j5ik2o.pekko.persistence.dynamodb.journal.store.JournalRowStore; this factory is a compatibility binding.",
@@ -29,44 +39,34 @@ final class V2DaxJournalRowWriteDriverFactory(pluginContext: JournalPluginContex
     extends JournalRowWriteDriverFactory {
 
   override def create: JournalRowWriteDriver = {
-    val (maybeSyncClient, maybeAsyncClient) =
-      pluginContext.pluginConfig.clientConfig.clientType match {
-        case ClientType.Sync =>
-          val f = pluginContext
-            .newDynamicAccessor[V2DaxSyncClientFactory]().createThrow(
-              pluginContext.pluginConfig.v2DaxSyncClientFactoryClassName
-            )
-          val client = f.create
-          (Some(client), None)
-        case ClientType.Async =>
-          val f = pluginContext
-            .newDynamicAccessor[V2DaxAsyncClientFactory]().createThrow(
-              pluginContext.pluginConfig.v2DaxAsyncClientFactoryClassName
-            )
-          val client = f.create
-          (None, Some(client))
-      }
-    try
-      new V2JournalRowWriteDriver(
-        pluginContext,
-        maybeAsyncClient,
-        maybeSyncClient
-      )
-    catch {
-      case failure: Throwable =>
-        // A factory that cannot return a driver unwinds the ordinary client it created.
-        try maybeAsyncClient.foreach(_.close())
-        catch {
-          case NonFatal(closeFailure) =>
-            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
+    val config = pluginContext.pluginConfig
+    config.clientConfig.clientType match {
+      case ClientType.Sync =>
+        DaxJournalClients.create(
+          pluginContext
+            .newDynamicAccessor[V2DaxSyncClientFactory]().createThrow(config.v2DaxSyncClientFactoryClassName).create,
+          pluginContext
+            .newDynamicAccessor[V2SyncClientFactory]().createThrow(config.v2SyncClientFactoryClassName).create
+        )(_.close()) { (dax, direct) =>
+          val driver = new V2JournalRowWriteDriver(pluginContext, None, Some(dax))
+          driver.arrangeDirectQueryAdapter(
+            new V2ClientAdapter(ClientVariant.V2, None, Some(direct), pluginContext.pluginExecutor)
+          )
+          driver
         }
-        try maybeSyncClient.foreach(_.close())
-        catch {
-          case NonFatal(closeFailure) =>
-            if (closeFailure ne failure) failure.addSuppressed(closeFailure)
+      case ClientType.Async =>
+        DaxJournalClients.create(
+          pluginContext
+            .newDynamicAccessor[V2DaxAsyncClientFactory]().createThrow(config.v2DaxAsyncClientFactoryClassName).create,
+          pluginContext
+            .newDynamicAccessor[V2AsyncClientFactory]().createThrow(config.v2AsyncClientFactoryClassName).create
+        )(_.close()) { (dax, direct) =>
+          val driver = new V2JournalRowWriteDriver(pluginContext, Some(dax), None)
+          driver.arrangeDirectQueryAdapter(
+            new V2ClientAdapter(ClientVariant.V2, Some(direct), None, pluginContext.pluginExecutor)
+          )
+          driver
         }
-        throw failure
     }
   }
-
 }
