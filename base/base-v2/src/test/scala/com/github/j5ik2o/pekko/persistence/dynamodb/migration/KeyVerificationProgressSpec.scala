@@ -83,10 +83,10 @@ final class KeyVerificationProgressSpec extends AnyWordSpec with Matchers {
     ).build()
 
   private final class Fixture(indexTimesOut: Boolean) extends InvocationHandler {
-    var requests      = Vector.empty[DynamoDbRequest]
-    var notifications = Vector.empty[(Int, String)]
-    private val rowA  = row("A")
-    private val rowB  = row("B")
+    var requests: Vector[DynamoDbRequest]    = Vector.empty
+    var notifications: Vector[(Int, String)] = Vector.empty
+    private val rowA                         = row("A")
+    private val rowB                         = row("B")
     private val tablePages = Iterator(
       ScanResponse.builder().items(rowA).lastEvaluatedKey(cursor).consumedCapacity(capacity).build(),
       ScanResponse.builder().items(rowB).consumedCapacity(capacity).build()
@@ -213,5 +213,33 @@ final class KeyVerificationProgressSpec extends AnyWordSpec with Matchers {
     "report an index scan timeout without querying for any progress callback" in {
       checkVerification(indexTimesOut = true)
     }
+
+    "warn once after the index requery or timeout when the observer throws" in {
+      for {
+        indexTimesOut <- Seq(false, true)
+        throwProgress <- Seq(false, true)
+      } {
+        val fixture = new Fixture(indexTimesOut)
+        val (result, events) = ProgressWarningLog.capture(fixture.requests.size) {
+          KeyVerification.run(
+            fixture.client,
+            table,
+            index,
+            plan,
+            settings,
+            text => {
+              fixture.record(text)
+              if (throwProgress) throw new IllegalStateException("private fixture detail")
+            }
+          )
+        }
+        checkRequests(fixture.requests, indexTimesOut)
+        result.verified shouldBe !indexTimesOut
+        result.stoppedBy shouldBe (if (indexTimesOut) Some("the scan of the index rows") else None)
+        val expected = ProgressWarningLog.expected("key_verification", "verify", fixture.requests.size)
+        events shouldBe (if (throwProgress) Vector(expected) else Vector.empty)
+      }
+    }
+
   }
 }

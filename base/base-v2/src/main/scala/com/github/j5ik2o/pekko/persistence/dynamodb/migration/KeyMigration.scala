@@ -293,8 +293,8 @@ private[dynamodb] object KeyMigration {
       plan: KeyPlan,
       settings: MigrationSettings,
       progress: String => Unit = _ => ()
-  ): MigrationReport = {
-    val session = new Session(client, table, settings, progress)
+  ): MigrationReport = ProgressWarning.keyMigration(settings.execute).run(progress) { notify =>
+    val session = new Session(client, table, settings, notify)
     try session.run(plan)
     finally session.close()
   }
@@ -639,7 +639,7 @@ private[dynamodb] object KeyMigration {
       client: DynamoDbClient,
       table: MigrationTable,
       settings: MigrationSettings,
-      progress: String => Unit
+      emit: String => Unit
   ) {
     private val usage   = new UsageCounter
     private val limiter = settings.maxRate.map(new RateLimiter(_))
@@ -655,10 +655,6 @@ private[dynamodb] object KeyMigration {
         pool.awaitTermination(1, TimeUnit.MINUTES)
       }
     }
-
-    private def emit(text: String): Unit =
-      try progress(text)
-      catch { case NonFatal(_) => () }
 
     private def selected(persistenceId: String): Boolean = settings.persistenceIds.forall(_.contains(persistenceId))
 

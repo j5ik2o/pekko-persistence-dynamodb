@@ -15,6 +15,16 @@
  */
 package com.github.j5ik2o.pekko.persistence.dynamodb.journal.head
 
+import ch.qos.logback.classic.{ Level, Logger }
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
+import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{ JournalColumnsDefConfig, JournalHeadConfig }
+import com.typesafe.config.ConfigFactory
+import org.slf4j.LoggerFactory
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient
+import software.amazon.awssdk.services.dynamodb.model._
+import scala.jdk.CollectionConverters._
+import scala.util.Try
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
@@ -103,5 +113,103 @@ class JournalHeadMigrationProgressSpec extends AnyWordSpec with Matchers {
       val fatal = new LinkageError("fatal sink")
       intercept[LinkageError](notifyProgress(_ => throw fatal, SnapshotSkipped)) shouldBe fatal
     }
+
+    "warn after head processing and preserve failures outside the progress callback" in {
+      val columns =
+        JournalColumnsDefConfig(ConfigFactory.empty, "pk", "sk", "id", "seq", "deleted", "message", "ordering", "tags")
+      val config = JournalHeadConfig.fromConfig(ConfigFactory.empty)
+      val logger =
+        LoggerFactory.getLogger("com.github.j5ik2o.pekko.persistence.dynamodb.migration.progress").asInstanceOf[Logger]
+      for {
+        execute <- Seq(false, true)
+        failure <- Seq("none", "get", "selection", "plan")
+        broken <- Seq(false, true)
+      } {
+        var calls    = Vector.empty[String]
+        var progress = Vector.empty[Progress]
+        val primary  = new IllegalArgumentException("private fixture failure")
+        val client = new DynamoDbClient {
+          override def serviceName(): String = "DynamoDb"
+          override def close(): Unit         = ()
+          override def scan(request: ScanRequest): ScanResponse = {
+            calls :+= "scan"
+            val item = Map(
+              "id"  -> AttributeValue.builder().s("fixture").build(),
+              "seq" -> AttributeValue.builder().n("2").build()
+            )
+            ScanResponse.builder().items(item.asJava).build()
+          }
+          override def getItem(request: GetItemRequest): GetItemResponse = {
+            calls :+= "get"
+            if (failure == "get") throw primary
+            GetItemResponse.builder().build()
+          }
+          override def putItem(request: PutItemRequest): PutItemResponse = {
+            calls :+= "put"
+            PutItemResponse.builder().build()
+          }
+        }
+        val appender = new ListAppender[ILoggingEvent]
+        appender.start()
+        logger.addAppender(appender)
+        val result =
+          try
+            Try(
+              runObserved(
+                client,
+                "fixture",
+                columns,
+                config,
+                execute,
+                None,
+                event => {
+                  progress :+= event
+                  if (broken) throw new IllegalStateException("private observer detail")
+                },
+                Some(Set(PersistenceId("fixture"))),
+                (_, _) => if (failure == "selection") throw primary,
+                _ => {
+                  if (failure == "plan") throw primary
+                }
+              )
+            )
+          finally {
+            logger.detachAppender(appender)
+            appender.stop()
+          }
+        val expected =
+          if (failure == "selection") Vector("scan")
+          else if (failure != "none" || !execute) Vector("scan", "get")
+          else Vector("scan", "get", "put")
+        calls shouldBe expected
+        if (failure == "none") result.get shouldBe Result(1, 1, 0, 0, Seq.empty, snapshotTableScanned = false)
+        else (result.failed.get eq primary) shouldBe true
+        val scanned   = Vector(SourceStarted(Journal), ScanPage(Journal, 1L, 1L, 1L, true), SnapshotSkipped)
+        val afterScan = if (failure == "selection") Vector.empty else Vector(PhaseStarted("read-heads"))
+        val planned   = if (failure == "plan" || failure == "none") Vector(PhaseStarted("plan")) else Vector.empty
+        val wrote     = if (failure == "none" && execute) Vector(PhaseStarted("execute")) else Vector.empty
+        progress shouldBe (scanned ++ afterScan ++ planned ++ wrote)
+        val messages = appender.list.asScala.toVector.map(event =>
+          (
+            event.getLevel,
+            event.getFormattedMessage,
+            Option(event.getArgumentArray).exists(_.nonEmpty),
+            event.getThrowableProxy != null
+          )
+        )
+        val mode = if (execute) "execute" else "dry_run"
+        messages shouldBe (if (broken)
+                             Vector(
+                               (
+                                 Level.WARN,
+                                 s"event=progress_callback_failed operation=journal_head_migration mode=$mode",
+                                 false,
+                                 false
+                               )
+                             )
+                           else Vector.empty)
+      }
+    }
+
   }
 }

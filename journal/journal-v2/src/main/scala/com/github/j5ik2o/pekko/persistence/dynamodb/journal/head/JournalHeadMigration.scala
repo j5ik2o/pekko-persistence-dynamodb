@@ -22,6 +22,7 @@ import com.github.j5ik2o.pekko.persistence.dynamodb.journal.config.{
   JournalHeadConfig,
   JournalPluginConfig
 }
+import com.github.j5ik2o.pekko.persistence.dynamodb.migration.ProgressWarning
 import com.github.j5ik2o.pekko.persistence.dynamodb.model.{ PersistenceId, SequenceNumber }
 import com.github.j5ik2o.pekko.persistence.dynamodb.utils.V2SyncClientFactory
 import com.typesafe.config.{ Config, ConfigFactory }
@@ -39,7 +40,6 @@ import software.amazon.awssdk.services.dynamodb.{ DynamoDbClient => JavaDynamoDb
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.util.Try
-import scala.util.control.NonFatal
 
 /** Creates the JournalHead items of the aggregates that were written before `head.enabled` was turned on.
   *
@@ -134,8 +134,7 @@ object JournalHeadMigration {
   }
 
   private[journal] def notifyProgress(emit: Progress => Unit, progress: Progress): Unit =
-    try emit(progress)
-    catch { case NonFatal(_) => () }
+    ProgressWarning.deliver(emit, progress)(())
 
   private[journal] def progressSink(args: Array[String], execute: Boolean): Progress => Unit =
     if (args.contains("--progress")) progress => Console.err.println(renderProgress(progress, execute))
@@ -225,38 +224,37 @@ object JournalHeadMigration {
       selectedIds: Option[Set[PersistenceId]],
       reportSelection: (Int, Int) => Unit,
       reportPlan: MigrationPlan => Unit = _ => ()
-  ): Result = {
+  ): Result = ProgressWarning.journalHead(execute).run(emit) { notify =>
     val allJournalVersions = scanHighestSequenceNrs(
       syncClient,
       journalTableName,
       journalColumnsDefConfig.persistenceIdColumnName,
       journalColumnsDefConfig.sequenceNrColumnName,
       Journal,
-      emit
+      notify
     )
     val allSnapshotVersions = snapshotTable match {
-      case Some(table) => scanSnapshotHighestSequenceNrs(syncClient, table, emit)
+      case Some(table) => scanSnapshotHighestSequenceNrs(syncClient, table, notify)
       case None =>
-        notifyProgress(emit, SnapshotSkipped)
+        notify(SnapshotSkipped)
         None
     }
     val journalVersions =
       selectedIds.fold(allJournalVersions)(ids => allJournalVersions.filter { case (id, _) => ids(id) })
-    val snapshotVersions = allSnapshotVersions.map(versions =>
-      selectedIds.fold(versions)(ids => versions.filter { case (id, _) => ids(id) })
-    )
+    val snapshotVersions = allSnapshotVersions
+      .map(versions => selectedIds.fold(versions)(ids => versions.filter { case (id, _) => ids(id) }))
     val persistenceIds =
       journalVersions.keySet ++ snapshotVersions.getOrElse(Map.empty[PersistenceId, SequenceNumber]).keySet
     selectedIds.foreach(ids => reportSelection(ids.size, persistenceIds.size))
-    notifyProgress(emit, PhaseStarted("read-heads"))
+    notify(PhaseStarted("read-heads"))
     val currentHeads = persistenceIds.iterator
       .flatMap(persistenceId => readHeadSequenceNr(syncClient, headConfig, persistenceId).map(persistenceId -> _))
       .toMap
-    notifyProgress(emit, PhaseStarted("plan"))
+    notify(PhaseStarted("plan"))
     val plan = MigrationPlanner.plan(journalVersions, snapshotVersions, currentHeads)
     reportPlan(plan)
     if (execute) {
-      notifyProgress(emit, PhaseStarted("execute"))
+      notify(PhaseStarted("execute"))
       val result = MigrationExecutor.execute(plan, headWriter(syncClient, headConfig))
       Result(
         plan.scannedPersistenceIds,
@@ -310,7 +308,7 @@ object JournalHeadMigration {
       )
     } catch {
       case _: ResourceNotFoundException =>
-        notifyProgress(emit, SnapshotUnavailable)
+        emit(SnapshotUnavailable)
         None
     }
 
@@ -322,7 +320,7 @@ object JournalHeadMigration {
       source: Source,
       emit: Progress => Unit
   ): Map[PersistenceId, SequenceNumber] = {
-    notifyProgress(emit, SourceStarted(source))
+    emit(SourceStarted(source))
     var pages              = 0L
     var rows               = 0L
     val result             = mutable.Map.empty[PersistenceId, SequenceNumber]
@@ -352,7 +350,7 @@ object JournalHeadMigration {
       hasMoreItemsToRead = exclusiveStartKey.nonEmpty
       pages += 1L
       rows += response.items().size().toLong
-      notifyProgress(emit, ScanPage(source, pages, rows, result.size.toLong, !hasMoreItemsToRead))
+      emit(ScanPage(source, pages, rows, result.size.toLong, !hasMoreItemsToRead))
     }
     result.toMap
   }

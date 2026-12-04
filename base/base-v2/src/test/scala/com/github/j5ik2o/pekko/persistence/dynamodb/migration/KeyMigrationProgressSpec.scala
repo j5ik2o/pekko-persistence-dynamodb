@@ -24,7 +24,7 @@ import software.amazon.awssdk.services.dynamodb.model._
 
 import java.lang.reflect.{ InvocationHandler, Method, Proxy }
 import java.util.UUID
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.{ ConcurrentLinkedQueue, CyclicBarrier, TimeUnit }
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.Try
@@ -75,11 +75,11 @@ final class KeyMigrationProgressSpec extends AnyWordSpec with Matchers {
 
   private final class Fixture(failSecondScan: Boolean = false, waitForRound: Boolean = false)
       extends InvocationHandler {
-    var rows        = initialRows
-    var requests    = Vector.empty[DynamoDbRequest]
-    var progress    = Vector.empty[(Int, String)]
-    var committed   = Vector.empty[Map[StoredKey, Row]]
-    val scanFailure = SdkClientException.create("fixture-scan")
+    var rows                                   = initialRows
+    var requests: Vector[DynamoDbRequest]      = Vector.empty
+    var progress: Vector[(Int, String)]        = Vector.empty
+    var committed: Vector[Map[StoredKey, Row]] = Vector.empty
+    val scanFailure: SdkClientException        = SdkClientException.create("fixture-scan")
     val client: DynamoDbClient = Proxy
       .newProxyInstance(classOf[DynamoDbClient].getClassLoader, Array(classOf[DynamoDbClient]), this).asInstanceOf[
         DynamoDbClient
@@ -354,5 +354,78 @@ final class KeyMigrationProgressSpec extends AnyWordSpec with Matchers {
         }
       }
     }
+
+    "warn once after the migration result or SDK failure has been determined" in {
+      for {
+        execute <- Seq(false, true)
+        failScan <- Seq(false, true)
+        throwProgress <- Seq(false, true)
+      } {
+        val fixture = new Fixture(failSecondScan = failScan)
+        val (result, events) = ProgressWarningLog.capture(fixture.requests.size) {
+          Try(
+            KeyMigration.run(
+              fixture.client,
+              table,
+              plan,
+              settings(execute),
+              text => {
+                fixture.record(text)
+                if (throwProgress) throw new IllegalStateException("private fixture detail")
+              }
+            )
+          )
+        }
+        if (failScan) {
+          (result.failed.get eq fixture.scanFailure) shouldBe true
+          fixture.requests should have size 2
+          fixture.rows shouldBe initialRows
+          fixture.committed shouldBe empty
+        } else checkCompleted(fixture, result.get, execute)
+        val mode     = if (execute) "execute" else "dry_run"
+        val expected = ProgressWarningLog.expected("key_migration", mode, fixture.requests.size)
+        events shouldBe (if (throwProgress) Vector(expected) else Vector.empty)
+      }
+    }
+
+    "coalesce simultaneous progress failures from two real scan segments" in {
+      val scans      = new ConcurrentLinkedQueue[Int]()
+      val pages      = new ConcurrentLinkedQueue[String]()
+      val rendezvous = new CyclicBarrier(2)
+      val client = new DynamoDbClient {
+        override def serviceName(): String = "DynamoDb"
+        override def close(): Unit         = ()
+        override def scan(request: ScanRequest): ScanResponse = {
+          request.totalSegments().intValue() shouldBe 2
+          scans.add(request.segment().intValue())
+          ScanResponse.builder().build()
+        }
+      }
+      val (report, events) = ProgressWarningLog.capture(scans.size()) {
+        KeyMigration.run(
+          client,
+          table,
+          plan,
+          settings(execute = false).copy(segments = 2),
+          text => {
+            if (text.startsWith("phase=scan segment=")) {
+              rendezvous.await(10, TimeUnit.SECONDS)
+              pages.add(text)
+              throw new IllegalStateException("fixture parallel observer")
+            }
+          }
+        )
+      }
+      scans.asScala.toVector.sorted shouldBe Vector(0, 1)
+      val segmentPage = """phase=scan segment=(\d+) pages=(\d+) rows-observed=0""".r
+      pages.size() shouldBe 2
+      val seen = pages.asScala.toVector.collect { case segmentPage(segment, page) => (segment, page) }
+      seen.map(_._1).sorted shouldBe Vector("0", "1")
+      seen.map(_._2).sorted shouldBe Vector("1", "2")
+      report.scannedRows shouldBe 0L
+      report.usage.requests shouldBe Map("Scan" -> 2L)
+      events shouldBe Vector(ProgressWarningLog.expected("key_migration", "dry_run", 2))
+    }
+
   }
 }
