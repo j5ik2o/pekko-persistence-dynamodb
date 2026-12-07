@@ -11,6 +11,11 @@ object FactoryClassReferences {
 
   private val ReferencePattern: Regex = "\"(com\\.github\\.j5ik2o\\.[A-Za-z0-9_.$]+)\"".r
 
+  // A logger name passed to `getLogger` is a category, not a class reference. Strip it before
+  // matching `ReferencePattern` so a name such as `com.github.j5ik2o...migration.progress` is not
+  // mistaken for a missing class, object, or trait.
+  private val LoggerCategoryPattern: Regex = """\bgetLogger\s*\(\s*"(com\.github\.j5ik2o\.[A-Za-z0-9_.$]+)"\s*\)""".r
+
   private val TokenPattern: Regex = """[A-Za-z_][A-Za-z0-9_]*|[{}()\[\].,;=:]|\n""".r
 
   private val ReservedWords: Set[String] = Set(
@@ -50,7 +55,8 @@ object FactoryClassReferences {
 
   def references(repo: Repo): Seq[Reference] = {
     val scalaReferences = repo.files(".scala").flatMap { path =>
-      ReferencePattern.findAllMatchIn(repo.read(path)).map(matched => Reference(matched.group(1), repo.relative(path)))
+      val source = LoggerCategoryPattern.replaceAllIn(repo.read(path), " ")
+      ReferencePattern.findAllMatchIn(source).map(matched => Reference(matched.group(1), repo.relative(path)))
     }
     val confReferences = repo.files(".conf").flatMap { path =>
       ReferencePattern.findAllMatchIn(repo.read(path)).map(matched => Reference(matched.group(1), repo.relative(path)))

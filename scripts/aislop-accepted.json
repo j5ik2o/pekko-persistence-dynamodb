@@ -86,24 +86,12 @@
       ]
     },
     {
-      "reason": "aislop 0.22.2 で Scala が検査の対象になって初めて見えた指摘。直すか受け入れたままにするかを https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1061 で決める。進捗の通知（progress の callback）の失敗で移行や検査を止めないための形で、KeyMigration.scala・KeyVerification.scala・JournalHeadMigration.scala の各 emit が NonFatal を捨てている。",
+      "reason": "進捗警告（ProgressWarning）が logger を取得して WARN を書くところだけを狭い NonFatal ガードで囲む。logger 自体が同期 NonFatal を投げても、移行・検証の元の結果と本来の例外を保つため、ログの再試行・同じ sink への再通知・stderr への代替出力はせず静かに捨てる（https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1061 の進捗コールバック失敗の通知設計）。",
       "findings": [
         {
           "engine": "ai-slop",
           "rule": "ai-slop/swallowed-exception",
-          "file": "base/base-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/migration/KeyMigration.scala",
-          "message": "Catch clause discards an exception and carries on"
-        },
-        {
-          "engine": "ai-slop",
-          "rule": "ai-slop/swallowed-exception",
-          "file": "base/base-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/migration/KeyVerification.scala",
-          "message": "Catch clause discards an exception and carries on"
-        },
-        {
-          "engine": "ai-slop",
-          "rule": "ai-slop/swallowed-exception",
-          "file": "journal/journal-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/head/JournalHeadMigration.scala",
+          "file": "base/base-v2/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/migration/ProgressWarning.scala",
           "message": "Catch clause discards an exception and carries on"
         }
       ]

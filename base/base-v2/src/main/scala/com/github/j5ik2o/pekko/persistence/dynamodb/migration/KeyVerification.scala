@@ -98,14 +98,11 @@ private[dynamodb] object KeyVerification {
       settings: VerifySettings,
       progress: String => Unit = _ => (),
       reverse: Boolean = false
-  ): VerifyReport = {
+  ): VerifyReport = ProgressWarning.keyVerification.run(progress) { emit =>
     val started  = System.nanoTime()
     val deadline = started + settings.timeout.toNanos
     val usage    = new KeyMigration.UsageCounter
     val limiter  = settings.maxRate.map(new KeyMigration.RateLimiter(_))
-    def emit(text: String): Unit =
-      try progress(text)
-      catch { case NonFatal(_) => () }
 
     val (projected, indexProblems) = indexDefinition(client, table, indexName, usage, deadline)
 
