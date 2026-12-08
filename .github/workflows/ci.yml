@@ -22,7 +22,11 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  # An edit in the PR group would also replace its pending run.
+  group: >-
+    ci-${{ (github.event_name == 'pull_request' && github.event.action == 'edited' &&
+    !github.event.changes.base && (github.event.changes.title || github.event.changes.body)) &&
+    format('text-{0}', github.run_id) || github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 env:
   JAVA_OPTS: -Xms2048M -Xmx2048M -Xss6M -XX:ReservedCodeCacheSize=256M -Dfile.encoding=UTF-8
@@ -31,6 +35,9 @@ env:
   AWS_REGION: ap-northeast-1
 jobs:
   changes:
+    if: >-
+      ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' &&
+      !github.event.changes.base && (github.event.changes.title || github.event.changes.body)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -277,11 +284,16 @@ jobs:
             sleep "$delay"
           done
   test:
-    name: test (${{ matrix.jdk }}, ${{ matrix.scala }})
+    # A skipped check counts as passing. Reserve the protected names for canonical runs.
+    name: >-
+      ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' &&
+      !github.event.changes.base && (github.event.changes.title || github.event.changes.body)) &&
+      'CI text edit' || 'test' }} (${{ matrix.jdk }}, ${{ matrix.scala }})
     # Main PRs need every legacy check even when lint fails or Scala is out of scope.
     if: >-
-      !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main' ||
-      needs.changes.outputs.scala == 'true')
+      ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'edited' &&
+      !github.event.changes.base && (github.event.changes.title || github.event.changes.body)) &&
+      (github.event_name != 'pull_request' || github.base_ref == 'main' || needs.changes.outputs.scala == 'true') }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -585,7 +597,9 @@ jobs:
   quint_seed:
     name: quint-seed
     needs: changes
-    if: ${{ !cancelled() }}
+    if: >-
+      ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'edited' &&
+      !github.event.changes.base && (github.event.changes.title || github.event.changes.body)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -907,9 +921,14 @@ jobs:
       - name: Check aislop
         run: npm run check:aislop
   required:
-    name: ${{ github.base_ref == 'main' && 'PR CI Required' || 'CI Summary (other refs)' }}
+    name: >-
+      ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' &&
+      !github.event.changes.base && (github.event.changes.title || github.event.changes.body)) &&
+      'CI text edit (summary)' || github.base_ref == 'main' && 'PR CI Required' || 'CI Summary (other refs)' }}
     needs: [changes, lint, mima, test, tools, quint, aislop]
-    if: always() && github.base_ref == 'main'
+    if: >-
+      ${{ always() && github.base_ref == 'main' && !(github.event_name == 'pull_request' && github.event.action == 'edited' &&
+      !github.event.changes.base && (github.event.changes.title || github.event.changes.body)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
