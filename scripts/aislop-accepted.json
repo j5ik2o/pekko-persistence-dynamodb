@@ -1,7 +1,6 @@
 {
   "engines": ["format", "code-quality", "ai-slop", "security"],
   "missingToolsAllowed": {
-    "ruff": "Python のファイルも aislop の走査対象に含まれる（tools/ と tools/tests/ に .py がある）が、このリポジトリは ruff を導入しないため、format エンジンの Python の整形は実行されない。ruff で整形しない方針なので、その欠落を許可する。",
     "scalafmt": "整形は sbt の scalafmtCheck・scalafmtAll で行い、aislop から見える scalafmt の実行ファイルは置かない。aislop 0.22.2 で Scala が走査の対象に含まれ、format エンジンが scalafmt を探すようになったため、その欠落を許可する。"
   },
   "accepted": [
@@ -19,17 +18,6 @@
           "rule": "ai-slop/unused-css",
           "file": "docs/src/sphinx/static/css/my_theme.css",
           "message": "CSS class '.wy-table-responsive' is defined but never referenced in the codebase"
-        }
-      ]
-    },
-    {
-      "reason": "scripts/aislop-check-bootstrap.mjs は j5ik2o/ci の aislop-check-v6 の aislop/bootstrap.mjs の写しで、scripts/aislop-check-pin.json の SHA-256 で中身を固定している。ここでは分けられないため、理由付きで受け入れる。上流で bootstrap が 400 行以下になるか検査の対象から外れたら、このエントリを削除する。解消は https://github.com/j5ik2o/takt-dash/issues/476 で追う。",
-      "findings": [
-        {
-          "engine": "code-quality",
-          "rule": "complexity/file-too-large",
-          "file": "scripts/aislop-check-bootstrap.mjs",
-          "message": "File too large (limit: 400, flagged above 441 lines)"
         }
       ]
     },

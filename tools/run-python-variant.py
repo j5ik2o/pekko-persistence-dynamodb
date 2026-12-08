@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """Record one caller-prepared Python variant; see run-python-variant.md."""
+
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import signal
 import stat
 import subprocess
 import sys
 import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 
-
-BOOTSTRAP = r'''import hashlib
+BOOTSTRAP = r"""import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,7 +35,7 @@ with open(observation, "x", encoding="utf-8") as stream:
                "source": record(source), "test": record(test)}, stream, indent=2)
 sys.argv = [test]
 runpy.run_path(test, run_name="__main__")
-'''
+"""
 
 
 class InvalidInput(ValueError):
@@ -63,7 +63,9 @@ def manifest(root):
             files[str(rel)] = {"kind": "directory"}
             continue
         if not stat.S_ISREG(mode.st_mode):
-            raise InvalidInput("input must contain only regular files/directories: " + str(rel))
+            raise InvalidInput(
+                "input must contain only regular files/directories: " + str(rel)
+            )
         identity = (mode.st_dev, mode.st_ino)
         if identity in identities or mode.st_nlink != 1:
             raise InvalidInput("input file alias: " + str(rel))
@@ -74,8 +76,12 @@ def manifest(root):
 
 def regular_relative(root, value):
     path = Path(value)
-    if (path.is_absolute() or path.as_posix() != value or
-            any(part in {".", "..", ""} for part in value.split("/")) or path.suffix != ".py"):
+    if (
+        path.is_absolute()
+        or path.as_posix() != value
+        or any(part in {".", "..", ""} for part in value.split("/"))
+        or path.suffix != ".py"
+    ):
         raise InvalidInput("source/test must be canonical relative .py paths")
     target = root / path
     if not target.is_file() or target.is_symlink():
@@ -113,72 +119,127 @@ def write_json(path, value):
         stream.write("\n")
 
 
+def _stage_inputs(root, stage, before):
+    for rel, expected in before.items():
+        if expected == {"kind": "directory"}:
+            (stage / rel).mkdir(parents=True, exist_ok=True)
+            continue
+        raw = (root / rel).read_bytes()
+        if {
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        } != expected:
+            raise ValueError("input changed during copy: " + rel)
+        target = stage / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+    staged_files = manifest(stage)
+    if manifest(root) != before or staged_files != before:
+        raise ValueError("input/stage changed during copy")
+    return staged_files
+
+
+def _run_child(argv, stage, cache, out, timeout, result):
+    env = dict(os.environ, PYTHONPYCACHEPREFIX=str(cache))
+    with (
+        (out / "stdout.raw").open("xb") as stdout,
+        (out / "stderr.raw").open("xb") as stderr,
+    ):
+        child = subprocess.Popen(
+            argv,
+            cwd=stage,
+            env=env,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+        )
+        result["child_pid"] = child.pid
+        try:
+            result["child_exit"] = child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            result["timeout"] = True
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                # The timed-out child exited between wait() and group cleanup.
+                pass
+            except OSError as error:
+                result["errors"].append(
+                    "timeout process-group cleanup failed: " + str(error)
+                )
+                try:
+                    child.kill()
+                except OSError as fallback_error:
+                    result["errors"].append(
+                        "timeout child cleanup failed: " + str(fallback_error)
+                    )
+            try:
+                result["child_exit"] = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                result["errors"].append("timeout child wait expired after cleanup")
+            result["errors"].append("timeout")
+        return child.pid
+
+
+def _verify_observation(observation, result, source, test, before):
+    observed = json.loads(observation.read_bytes())
+    result["observed"] = observed
+    expected = {
+        "run_id": result["run_id"],
+        "pid": result["child_pid"],
+        "isolated": 1,
+        "cache": result["cache"],
+        "source": dict(path=result["source"], **before[str(source)]),
+        "test": dict(path=result["test"], **before[str(test)]),
+    }
+    if any(observed.get(key) != value for key, value in expected.items()):
+        result["errors"].append("bootstrap observation mismatch")
+    if not observed.get("executable") or not observed.get("version"):
+        result["errors"].append("missing Python observation")
+
+
 def execute(args, root, out, source, test, before):
     out.mkdir()
     stage, cache = out / "input", out / "cache"
     observation = out / "observation.json"
     bootstrap = out / "bootstrap.py"
-    result = {"schema": 1, "label": args.label, "run_id": uuid.uuid4().hex,
-              "started": stamp(), "status": "incomplete", "errors": [],
-              "input_dir": str(root), "input_files": before, "staged_dir": str(stage),
-              "source": str(stage / source), "test": str(stage / test),
-              "cache": str(cache), "child_exit": None, "timeout": False}
+    result = {
+        "schema": 1,
+        "label": args.label,
+        "run_id": uuid.uuid4().hex,
+        "started": stamp(),
+        "status": "incomplete",
+        "errors": [],
+        "input_dir": str(root),
+        "input_files": before,
+        "staged_dir": str(stage),
+        "source": str(stage / source),
+        "test": str(stage / test),
+        "cache": str(cache),
+        "child_exit": None,
+        "timeout": False,
+    }
     try:
         stage.mkdir()
         cache.mkdir()
-        for rel, expected in before.items():
-            if expected == {"kind": "directory"}:
-                (stage / rel).mkdir(parents=True, exist_ok=True)
-                continue
-            raw = (root / rel).read_bytes()
-            if {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()} != expected:
-                raise ValueError("input changed during copy: " + rel)
-            target = stage / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(raw)
-        result["staged_files"] = manifest(stage)
-        if manifest(root) != before or result["staged_files"] != before:
-            raise ValueError("input/stage changed during copy")
+        result["staged_files"] = _stage_inputs(root, stage, before)
         bootstrap.write_text(BOOTSTRAP, encoding="utf-8")
         result["bootstrap"] = dict(path=str(bootstrap), **digest(bootstrap))
-        argv = [args.python, "-I", "-X", "pycache_prefix=" + str(cache), str(bootstrap),
-                result["run_id"], str(stage), str(stage / source), str(stage / test), str(observation)]
+        argv = [
+            args.python,
+            "-I",
+            "-X",
+            "pycache_prefix=" + str(cache),
+            str(bootstrap),
+            result["run_id"],
+            str(stage),
+            str(stage / source),
+            str(stage / test),
+            str(observation),
+        ]
         result.update(argv=argv, cwd=str(stage))
-        env = dict(os.environ, PYTHONPYCACHEPREFIX=str(cache))
-        with (out / "stdout.raw").open("xb") as stdout, (out / "stderr.raw").open("xb") as stderr:
-            child = subprocess.Popen(argv, cwd=stage, env=env, stdout=stdout, stderr=stderr,
-                                     start_new_session=True)
-            result["child_pid"] = child.pid
-            try:
-                result["child_exit"] = child.wait(timeout=args.timeout)
-            except subprocess.TimeoutExpired:
-                result["timeout"] = True
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    # The timed-out child exited between wait() and group cleanup.
-                    pass
-                except OSError as error:
-                    result["errors"].append("timeout process-group cleanup failed: " + str(error))
-                    try:
-                        child.kill()
-                    except OSError as fallback_error:
-                        result["errors"].append("timeout child cleanup failed: " + str(fallback_error))
-                try:
-                    result["child_exit"] = child.wait(timeout=args.timeout)
-                except subprocess.TimeoutExpired:
-                    result["errors"].append("timeout child wait expired after cleanup")
-                result["errors"].append("timeout")
-        observed = json.loads(observation.read_bytes())
-        result["observed"] = observed
-        expected = {"run_id": result["run_id"], "pid": child.pid, "isolated": 1,
-                    "cache": str(cache),
-                    "source": dict(path=str(stage / source), **before[str(source)]),
-                    "test": dict(path=str(stage / test), **before[str(test)])}
-        if any(observed.get(key) != value for key, value in expected.items()):
-            result["errors"].append("bootstrap observation mismatch")
-        if not observed.get("executable") or not observed.get("version"):
-            result["errors"].append("missing Python observation")
+        _run_child(argv, stage, cache, out, args.timeout, result)
+        _verify_observation(observation, result, source, test, before)
     except Exception as error:
         result["errors"].append(type(error).__name__ + ": " + str(error))
     try:
@@ -186,8 +247,10 @@ def execute(args, root, out, source, test, before):
         result["post_files"] = manifest(stage)
         if result["post_files"] != before:
             result["errors"].append("staged files changed after execution")
-        result["logs"] = {name: dict(path=str(out / name), **digest(out / name))
-                          for name in ("stdout.raw", "stderr.raw")}
+        result["logs"] = {
+            name: dict(path=str(out / name), **digest(out / name))
+            for name in ("stdout.raw", "stderr.raw")
+        }
     except Exception as error:
         result["errors"].append(type(error).__name__ + ": " + str(error))
     result["finished"] = stamp()
@@ -196,8 +259,12 @@ def execute(args, root, out, source, test, before):
     path = out / "result.json"
     try:
         write_json(path, result)
-        metadata = dict(result=str(path), **digest(path), status=result["status"],
-                        child_exit=result["child_exit"])
+        metadata = dict(
+            result=str(path),
+            **digest(path),
+            status=result["status"],
+            child_exit=result["child_exit"],
+        )
     except Exception as error:
         print("incomplete: cannot save result: " + str(error), file=sys.stderr)
         return 1
@@ -212,7 +279,9 @@ def main():
     parser.add_argument("--test", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--label", required=True)
-    parser.add_argument("--python", default=sys.executable, help="one Python executable (no shell)")
+    parser.add_argument(
+        "--python", default=sys.executable, help="one Python executable (no shell)"
+    )
     parser.add_argument("--timeout", type=float, default=60, help="seconds; default 60")
     args = parser.parse_args()
     try:

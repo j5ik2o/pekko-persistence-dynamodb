@@ -266,7 +266,7 @@ class VariantTests(unittest.TestCase):
         # Each runner copy is separate from suite input and gets fresh process/cache/output.
         original = RUNNER.read_bytes()
         mutations = [
-            ('"cache": str(cache),\n                    "source":', '"cache": observed.get("cache"),\n                    "source":',
+            ('"cache": result["cache"],\n        "source":', '"cache": observed.get("cache"),\n        "source":',
              "test_different_observed_prefix", "0 != 1"),
             ('if result["post_files"] != before:', 'if False:', "test_staged_rewrite", "0 != 1")]
         for index, (old, new, test, message) in enumerate(mutations):

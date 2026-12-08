@@ -3,6 +3,7 @@
 Run with boto3 installed: python retained_row_trial.py PORT
 The only table created/deleted is the uniquely named table for this invocation.
 """
+
 import argparse
 import time
 import uuid
@@ -20,9 +21,16 @@ def text(value):
 
 
 def event(key, seq):
-    return {"pk": text(key), "pid": text("A"), "seq": {"N": str(seq)},
-            "gone": {"BOOL": False}, "body": {"B": b"payload"},
-            "tags": {"SS": ["blue"]}, "token": {"B": b"trial"}, "created": {"N": "91"}}
+    return {
+        "pk": text(key),
+        "pid": text("A"),
+        "seq": {"N": str(seq)},
+        "gone": {"BOOL": False},
+        "body": {"B": b"payload"},
+        "tags": {"SS": ["blue"]},
+        "token": {"B": b"trial"},
+        "created": {"N": "91"},
+    }
 
 
 def logical(row):
@@ -40,7 +48,9 @@ def run_trial(client, table, guarded, case):
         client.put_item(TableName=table, Item=row)
 
     def read(key):
-        return client.get_item(TableName=table, Key={"pk": text(key)}, ConsistentRead=True).get("Item")
+        return client.get_item(
+            TableName=table, Key={"pk": text(key)}, ConsistentRead=True
+        ).get("Item")
 
     def remove(key):
         client.delete_item(TableName=table, Key={"pk": text(key)})
@@ -53,7 +63,13 @@ def run_trial(client, table, guarded, case):
     put(low)
     after_update = case in {"soft after Update", "soft after Update missing reasons"}
     lower_requests = []
-    duplicates = after_update or case in {"soft copy", "soft keeper plus live copy", "invalidated keeper", "no transaction", "copy softens late"}
+    duplicates = after_update or case in {
+        "soft copy",
+        "soft keeper plus live copy",
+        "invalidated keeper",
+        "no transaction",
+        "copy softens late",
+    }
     if duplicates:
         put(copy)
     candidates = [key for key in ("cur", "copy", "low") if read(key)]
@@ -82,7 +98,11 @@ def run_trial(client, table, guarded, case):
             remove("cur")
 
     def absent(key):
-        return dict(TableName=table, Key={"pk": text(key)}, ConditionExpression="attribute_not_exists(pk)")
+        return dict(
+            TableName=table,
+            Key={"pk": text(key)},
+            ConditionExpression="attribute_not_exists(pk)",
+        )
 
     def command(key, seq, kind="eligible"):
         # Attribute types and sequence/owner are checked by the same request as the mutation.
@@ -94,23 +114,39 @@ def run_trial(client, table, guarded, case):
                 state = "gone = :yes AND body > :empty"
             else:
                 values[":no"] = {"BOOL": False}
-                state = "(gone = :no AND body > :empty) OR (gone = :yes AND body = :empty)"
+                state = (
+                    "(gone = :no AND body > :empty) OR (gone = :yes AND body = :empty)"
+                )
             cond += " AND (" + state + ")"
-        return dict(TableName=table, Key={"pk": text(key)}, ConditionExpression=cond, ExpressionAttributeValues=values)
+        return dict(
+            TableName=table,
+            Key={"pk": text(key)},
+            ConditionExpression=cond,
+            ExpressionAttributeValues=values,
+        )
 
     def mark(key, other_condition=None):
         op = command(key, 2)
-        op["ExpressionAttributeValues"].update({":yes": {"BOOL": True}, ":empty": {"B": b""}})
-        op.update(UpdateExpression="SET gone = :yes, body = :empty REMOVE tags, #t",
-                  ExpressionAttributeNames={"#t": "token"})
+        op["ExpressionAttributeValues"].update(
+            {":yes": {"BOOL": True}, ":empty": {"B": b""}}
+        )
+        op.update(
+            UpdateExpression="SET gone = :yes, body = :empty REMOVE tags, #t",
+            ExpressionAttributeNames={"#t": "token"},
+        )
         if other_condition:
-            client.transact_write_items(TransactItems=[
-                {"ConditionCheck": other_condition}, {"Update": op}])
+            client.transact_write_items(
+                TransactItems=[{"ConditionCheck": other_condition}, {"Update": op}]
+            )
         else:
             client.update_item(**op)
 
     def attempt(retry=False):
-        keys = ["cur", "copy"] if guarded or case == "late Put" else [k for k in candidates if k != "low"]
+        keys = (
+            ["cur", "copy"]
+            if guarded or case == "late Put"
+            else [k for k in candidates if k != "low"]
+        )
         rows = {k: read(k) for k in keys}
         retained = []
         same_number = [k for k in keys if rows[k] is not None]
@@ -146,9 +182,15 @@ def run_trial(client, table, guarded, case):
                 raise Unclassified()
             client.transact_write_items(TransactItems=actions)
         elif not same_number:
-            item = dict(TableName=table, Item=tomb(top), ConditionExpression="attribute_not_exists(pk)")
+            item = dict(
+                TableName=table,
+                Item=tomb(top),
+                ConditionExpression="attribute_not_exists(pk)",
+            )
             if guarded:
-                client.transact_write_items(TransactItems=[{"ConditionCheck": absent("copy")}, {"Put": item}])
+                client.transact_write_items(
+                    TransactItems=[{"ConditionCheck": absent("copy")}, {"Put": item}]
+                )
             else:
                 client.put_item(**item)
         else:
@@ -164,12 +206,24 @@ def run_trial(client, table, guarded, case):
             for k in same_number:
                 if k != keeper:
                     if guarded:
-                        client.transact_write_items(TransactItems=[
-                            {"ConditionCheck": dict(TableName=table, Key={"pk": text(keeper)},
-                             ConditionExpression="pid = :p AND seq = :s AND gone = :yes AND body = :empty",
-                             ExpressionAttributeValues={":p": text("A"), ":s": {"N": "2"},
-                                                        ":yes": {"BOOL": True}, ":empty": {"B": b""}})},
-                            {"Delete": command(k, 2)}])
+                        client.transact_write_items(
+                            TransactItems=[
+                                {
+                                    "ConditionCheck": dict(
+                                        TableName=table,
+                                        Key={"pk": text(keeper)},
+                                        ConditionExpression="pid = :p AND seq = :s AND gone = :yes AND body = :empty",
+                                        ExpressionAttributeValues={
+                                            ":p": text("A"),
+                                            ":s": {"N": "2"},
+                                            ":yes": {"BOOL": True},
+                                            ":empty": {"B": b""},
+                                        },
+                                    )
+                                },
+                                {"Delete": command(k, 2)},
+                            ]
+                        )
                     else:
                         client.delete_item(**command(k, 2))
         if case == "partial retry" and not retry:
@@ -183,8 +237,14 @@ def run_trial(client, table, guarded, case):
             if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
                 raise
             row = read("low")
-            if not (row and row.get("pid") == low["pid"] and row.get("seq") == low["seq"]
-                    and row.get("gone") == {"BOOL": True} and "body" in row and row["body"].get("B")):
+            if not (
+                row
+                and row.get("pid") == low["pid"]
+                and row.get("seq") == low["seq"]
+                and row.get("gone") == {"BOOL": True}
+                and "body" in row
+                and row["body"].get("B")
+            ):
                 raise
 
     try:
@@ -192,18 +252,32 @@ def run_trial(client, table, guarded, case):
         ok = True
     except (Unclassified, ClientError) as err:
         if isinstance(err, ClientError) and err.response["Error"]["Code"] not in {
-                "ConditionalCheckFailedException", "TransactionCanceledException"}:
+            "ConditionalCheckFailedException",
+            "TransactionCanceledException",
+        }:
             raise
         ok = False
         if after_update and guarded:
-            assert isinstance(err, ClientError) and err.response["Error"]["Code"] == "TransactionCanceledException"
-            assert not lower_requests and (read("cur"), read("copy"), read("low")) == (tomb(top), logical(copy), low)
-            reasons = [r.get("Code") for r in err.response.get("CancellationReasons", [])]
+            assert (
+                isinstance(err, ClientError)
+                and err.response["Error"]["Code"] == "TransactionCanceledException"
+            )
+            assert not lower_requests and (read("cur"), read("copy"), read("low")) == (
+                tomb(top),
+                logical(copy),
+                low,
+            )
+            reasons = [
+                r.get("Code") for r in err.response.get("CancellationReasons", [])
+            ]
             assert reasons == ["None", "ConditionalCheckFailed"]
             if case == "soft after Update missing reasons":
                 reasons = []  # Inject a missing reason list for this real cancellation.
-            if (len(reasons) == 2 and "ConditionalCheckFailed" in reasons
-                    and all(r in {"None", "ConditionalCheckFailed"} for r in reasons)):
+            if (
+                len(reasons) == 2
+                and "ConditionalCheckFailed" in reasons
+                and all(r in {"None", "ConditionalCheckFailed"} for r in reasons)
+            ):
                 attempt(retry=True)
                 ok = True
     cur, old, lower = map(read, ("cur", "copy", "low"))
@@ -212,8 +286,16 @@ def run_trial(client, table, guarded, case):
             assert ok and cur == tomb(top) and old is None and lower is None
             return False
         if case == "soft after Update missing reasons":
-            return not ok and not lower_requests and (cur, old, lower) == (tomb(top), logical(copy), low)
-        return ok and lower_requests == ["low"] and (cur, old, lower) == (None, logical(copy), None)
+            return (
+                not ok
+                and not lower_requests
+                and (cur, old, lower) == (tomb(top), logical(copy), low)
+            )
+        return (
+            ok
+            and lower_requests == ["low"]
+            and (cur, old, lower) == (None, logical(copy), None)
+        )
     # (success, current image, copy image, lower image) after the first attempt.
     expected_images = {
         "soft highest": (True, logical(top), None, None),
@@ -230,14 +312,27 @@ def run_trial(client, table, guarded, case):
         if not guarded:
             assert ok and cur == tomb(top) and old == logical(copy)
             return False
-        assert not ok and cur == (None if case == "late Put" else top) and old == logical(copy) and lower == low
+        assert (
+            not ok
+            and cur == (None if case == "late Put" else top)
+            and old == logical(copy)
+            and lower == low
+        )
         attempt(retry=True)
-        return read("cur") is None and read("copy") == logical(copy) and read("low") is None
+        return (
+            read("cur") is None
+            and read("copy") == logical(copy)
+            and read("low") is None
+        )
     if case == "copy softens late":
         if ok or cur != top or old != logical(copy) or lower != low:
             return False
         attempt(retry=True)
-        return read("cur") is None and read("copy") == logical(copy) and read("low") is None
+        return (
+            read("cur") is None
+            and read("copy") == logical(copy)
+            and read("low") is None
+        )
     if case in {"foreign", "missing body", "read error"}:
         expected = dict(top)
         if case == "foreign":
@@ -256,6 +351,7 @@ def run_trial(client, table, guarded, case):
 def lower_retry_trial(db, table, guarded):
     """One request from a fresh index page, with a lower row changing just before delete."""
     pid = text("guarded" if guarded else "old")
+
     def key(n):
         return {"pk": text(pid["S"] + str(n))}
 
@@ -266,8 +362,12 @@ def lower_retry_trial(db, table, guarded):
         db.put_item(TableName=table, Item=row)
 
     def page():
-        rows = db.query(TableName=table, IndexName="by-event", KeyConditionExpression="pid = :p",
-                        ExpressionAttributeValues={":p": pid})["Items"]
+        rows = db.query(
+            TableName=table,
+            IndexName="by-event",
+            KeyConditionExpression="pid = :p",
+            ExpressionAttributeValues={":p": pid},
+        )["Items"]
         return [({"pk": row["pk"]}, row["seq"]) for row in rows]
 
     for n in range(1, 5):
@@ -283,9 +383,14 @@ def lower_retry_trial(db, table, guarded):
         if guarded:
             condition += " AND ((gone = :no AND body > :empty) OR (gone = :yes AND body = :empty))"
             values[":no"] = {"BOOL": False}
-        db.update_item(TableName=table, Key=high, UpdateExpression="SET gone = :yes, body = :empty REMOVE tags, #t",
-                       ExpressionAttributeNames={"#t": "token"}, ConditionExpression=condition,
-                       ExpressionAttributeValues=values)
+        db.update_item(
+            TableName=table,
+            Key=high,
+            UpdateExpression="SET gone = :yes, body = :empty REMOVE tags, #t",
+            ExpressionAttributeNames={"#t": "token"},
+            ConditionExpression=condition,
+            ExpressionAttributeValues=values,
+        )
         for k, seq in candidates[:-1]:
             attempts.append(k)
             if inject and k == key(2):
@@ -297,9 +402,20 @@ def lower_retry_trial(db, table, guarded):
             values = {":p": pid, ":s": seq}
             if guarded:
                 condition += " AND ((gone = :no AND body > :empty) OR (gone = :yes AND body = :empty))"
-                values.update({":yes": {"BOOL": True}, ":no": {"BOOL": False}, ":empty": {"B": b""}})
+                values.update(
+                    {
+                        ":yes": {"BOOL": True},
+                        ":no": {"BOOL": False},
+                        ":empty": {"B": b""},
+                    }
+                )
             try:
-                db.delete_item(TableName=table, Key=k, ConditionExpression=condition, ExpressionAttributeValues=values)
+                db.delete_item(
+                    TableName=table,
+                    Key=k,
+                    ConditionExpression=condition,
+                    ExpressionAttributeValues=values,
+                )
             except ClientError as err:
                 if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
                     raise
@@ -331,28 +447,61 @@ def main(port):
     if not __debug__:
         raise RuntimeError("the trial requires Python assertions")
     credential = "".join(("lo", "cal"))
-    db = boto3.client("dynamodb", endpoint_url=f"http://127.0.0.1:{port}", region_name="us-east-1",
-                      aws_access_key_id=credential, aws_secret_access_key=credential)
+    db = boto3.client(
+        "dynamodb",
+        endpoint_url=f"http://127.0.0.1:{port}",
+        region_name="us-east-1",
+        aws_access_key_id=credential,
+        aws_secret_access_key=credential,
+    )
     table = "stage4b2-" + uuid.uuid4().hex
-    db.create_table(TableName=table, KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
-                    AttributeDefinitions=[{"AttributeName": k, "AttributeType": t} for k, t in
-                                          (("pk", "S"), ("pid", "S"), ("seq", "N"))],
-                    GlobalSecondaryIndexes=[{"IndexName": "by-event",
-                                            "KeySchema": [{"AttributeName": "pid", "KeyType": "HASH"},
-                                                          {"AttributeName": "seq", "KeyType": "RANGE"}],
-                                            "Projection": {"ProjectionType": "ALL"}}],
-                    BillingMode="PAY_PER_REQUEST")
+    db.create_table(
+        TableName=table,
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        AttributeDefinitions=[
+            {"AttributeName": k, "AttributeType": t}
+            for k, t in (("pk", "S"), ("pid", "S"), ("seq", "N"))
+        ],
+        GlobalSecondaryIndexes=[
+            {
+                "IndexName": "by-event",
+                "KeySchema": [
+                    {"AttributeName": "pid", "KeyType": "HASH"},
+                    {"AttributeName": "seq", "KeyType": "RANGE"},
+                ],
+                "Projection": {"ProjectionType": "ALL"},
+            }
+        ],
+        BillingMode="PAY_PER_REQUEST",
+    )
     try:
-        for case in ("soft highest", "soft copy", "soft lower", "soft keeper plus live copy", "invalidated keeper",
-                     "soft after Update", "soft after Update missing reasons",
-                     "no transaction", "copy softens late", "read error", "foreign", "missing body", "partial retry", "late Put", "late Update", "omitted soft"):
+        for case in (
+            "soft highest",
+            "soft copy",
+            "soft lower",
+            "soft keeper plus live copy",
+            "invalidated keeper",
+            "soft after Update",
+            "soft after Update missing reasons",
+            "no transaction",
+            "copy softens late",
+            "read error",
+            "foreign",
+            "missing body",
+            "partial retry",
+            "late Put",
+            "late Update",
+            "omitted soft",
+        ):
             old = run_trial(db, table, False, case)
             new = run_trial(db, table, True, case)
             print(f"{case}: old={old} revised={new}", flush=True)
             assert new and old == (case in {"foreign", "partial retry"}), case
         for guarded in (False, True):
             lower_retry_trial(db, table, guarded)
-        print("lower retry: old deleted through row 3; revised stopped at 2 and retried using the moved key")
+        print(
+            "lower retry: old deleted through row 3; revised stopped at 2 and retried using the moved key"
+        )
     finally:
         db.delete_table(TableName=table)
 
