@@ -1,0 +1,1 @@
+# The event table and both concurrency positions are enumerated in ciEdit_test.qnt.
