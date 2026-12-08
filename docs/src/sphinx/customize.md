@@ -173,9 +173,9 @@ From 1.5.0, with the JournalHead disabled (the default), the journal writes a ne
 row (`attribute_not_exists` on the partition key), the condition that the journal rows of the JournalHead path already
 had. Up to 1.4.0, the write was accepted when the key held a row of the same `persistenceId`, and it replaced that row.
 
-A recovery reads the highest sequence number through the `persistence-id` index, which is eventually consistent, and
-with DAX possibly from the query cache. When that read misses the latest events, for example right after a write on
-another node, during or after a key migration, or while DAX returns a cached result, the actor writes a sequence number
+With the JournalHead disabled, recovery reads the highest sequence number from the eventually consistent
+`persistence-id` index. A recent write on another node or a key migration can leave the index behind the base table.
+Earlier journal versions can also read a stale number from the DAX query cache. The actor can then write a sequence number
 that is already stored. Up to 1.4.0, that write replaced the stored event, and the event was lost without a trace. From
 1.5.0, it fails instead:
 
@@ -324,15 +324,25 @@ a release up to 1.4.0 reads every row, ignores `write-token`, and no longer has 
 
 ### DAX
 
-```{admonition} DAX: a write can keep failing until the query cache expires
+With the change merged in [PR #1110](https://github.com/j5ik2o/pekko-persistence-dynamodb/commit/2b0b6d640d3ea01a58665b6b8e59169d68f9e526), the standard
+`v1-dax` and `v2-dax` journal bindings send the highest-sequence-number and replay queries directly to DynamoDB.
+Index queries that locate journal rows for deletion use the same route. Journal event writes still use the DAX client.
+
+Recording SDK clients at [`9bd920be`](https://github.com/j5ik2o/pekko-persistence-dynamodb/commit/9bd920bea75dd32847c31578f32a29562d44e7c0)
+received one highest-sequence-number query and four replay queries on the direct client in each of the four
+configurations (v1 and v2, synchronous and asynchronous). These calls included a request for the next page after an
+empty page and a retry with the same continuation key. The DAX clients received no queries. The merged version uses
+the same [query routing](https://github.com/j5ik2o/pekko-persistence-dynamodb/blob/2b0b6d640d3ea01a58665b6b8e59169d68f9e526/journal/journal-base/src/main/scala/com/github/j5ik2o/pekko/persistence/dynamodb/journal/store/JournalRowStore.scala#L2113-L2125).
+The index remains eventually consistent. See {ref}`replay and recovery completion <journal-replay-refresh>`.
+
+```{admonition} Earlier journal versions that send recovery queries through DAX
 :class: warning
 
 DAX does not update or drop the results in its query cache when a write goes through DAX or reaches the table, and it
-caches empty results too. A recovery through `v1-dax` or `v2-dax` reads the highest sequence number and the events with
-queries, so within the TTL of the query cache (`query-ttl-millis` of the parameter group, 5 minutes by default) it can
-get the result that an earlier recovery read. We infer that the queries of the `persistence-id` index enter the query
-cache: the DAX documentation describes queries in general and does not name the queries of an index. DAX was not
-measured with this change.
+caches empty results too. In those versions a recovery through `v1-dax` or `v2-dax` sends its queries for the highest
+sequence number and events to DAX. Within the TTL of the query cache (`query-ttl-millis` of the parameter group,
+5 minutes by default), it can get the result that an earlier recovery read. Caching of these index queries was
+inferred from the DAX documentation. These index queries were not measured on a DAX cluster.
 
 From 1.5.0, a write that follows such a stale highest sequence number fails instead of replacing the stored event. An
 actor that recovers, writes, and recovers again within the TTL, for example after a passivation or a rebalance of
@@ -357,9 +367,6 @@ What to do:
   to its stash capacity (`pekko.actor.typed.restart-stash-capacity`, 1000 by default) and drops the rest.
 - After a key migration, restart the DAX cluster, or wait for both the item cache TTL and the query cache TTL to pass,
   before you start the application ({ref}`before you start the application <key-migration-restart>`).
-
-Sending the queries of the highest sequence number and of the replay around DAX is tracked in
-[#1050](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1050).
 ```
 
 ## Index names
@@ -842,11 +849,9 @@ What they leave open, and what to do:
   after the first, before you start. Two checks that match, apart in time, make an index that still lags less likely;
   they do not prove the absence of a lag. How long DynamoDB takes to update the index was not measured.
 - With DAX, a query or an item read through DAX can return what was cached before the migration. Drop both caches
-  before you start: restart the DAX cluster, or wait for both the item cache TTL and the query cache TTL to pass. From
-  1.5.0, a recovery that reads a cached highest sequence number fails its next write, and keeps failing until the
-  cached result expires, also long after the migration. Setting `query-ttl-millis` to 0 in the parameter group of the
-  cluster stops DAX from caching query results (see {ref}`DAX and journal writes <journal-write-dax>`; the plugin
-  sending these queries around DAX is tracked in [#1050](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1050)).
+  before you start: restart the DAX cluster, or wait for both the item cache TTL and the query cache TTL to pass.
+  Older journal versions that read the highest sequence number through DAX can reuse a cached result until it expires.
+  See {ref}`DAX and journal writes <journal-write-dax>`.
 
 
 The rows of issue #831 (`skey` is the sequence number alone in 19 digits, `"%019d"`, written by releases up to 1.0.59
@@ -881,10 +886,7 @@ DAX was not measured with this change. A delete or an update under an old key go
 but a read through the item cache or the query cache can return a row or a result that was cached before another client
 changed the table, until the cache entry expires. The migration tools do not go through DAX; before you start the
 application after a migration, drop both caches (see {ref}`before you start the application <key-migration-restart>`).
-From 1.5.0, a recovery that reads a cached highest sequence number makes the next write fail, and the actor can fail
-on every recovery until the cached result expires, with or without a migration. {ref}`DAX and journal writes
-<journal-write-dax>` gives what to set, such as `query-ttl-millis` = 0 for the cluster of the journal; the plugin
-sending these queries around DAX is tracked in [#1050](https://github.com/j5ik2o/pekko-persistence-dynamodb/issues/1050).
+For the journal's highest-number and replay queries, see {ref}`DAX and journal writes <journal-write-dax>`.
 ```
 
 ```{admonition} Writes never replace a row of another persistence id (issue #1009)
@@ -1555,18 +1557,39 @@ journal reads one window in one batch. A value of `0` or less fails journal acto
 `IllegalArgumentException` (enforced by both Pekko 2.0 `AsyncWriteJournal` and `ReplayBatchSizeSetting`). Persistent
 actors that use the journal then do not finish recovery, and the log shows the exception. Use a positive value.
 
+(journal-replay-refresh)=
+
 ### `replay-batch-refresh-interval`
 
-When `replay-batch-refresh-interval` is set (default `null`), a windowed replay checks missing sequence numbers against
-the base table with strongly consistent reads (`StrongRowReads`) so that a deleted prefix or a gap finishes recovery
-instead of stalling, while a lagging entry in the `persistence-id` index is still awaited.
+With `head.enabled = false` (the default), the journal reads the highest sequence number from the `persistence-id`
+GSI. Suppose the base table holds events 1, 2, and 3, and an actor recovers from the beginning. If the index reports
+2 as the highest number, Pekko requests only 1 through 2. The actor can finish recovery at 2 with event 3 still in
+the base table. If the query returns no rows, the journal reports 0 and Pekko skips replay. Refresh applies only
+within the requested range.
+
+With `head.enabled = true`, the journal uses the larger of the highest number from the index and the number read from
+the JournalHead item with a strongly consistent `GetItem`. This requires the non-DAX v2 client. For existing
+aggregates, complete the {doc}`JournalHead migration <journal-head>` and enable Head on every writer. Replay still
+reads the events from the index.
+
+With the default refresh interval (`null`), a short batch can finish the replay window. With refresh enabled, replay
+stops when it reaches the upper bound or delivers the requested number of events. If a short batch ends below the
+upper bound and more events can be delivered, replay checks the rest of the window with strongly consistent reads
+of the base table. It starts after the last row returned by the index, or at the current start if the batch was empty. For example, if the index returns 1 and 2 and a strong read finds a live
+row at 3, replay queries the index again for 3.
+
+A batch that reaches the upper bound finishes the window. Suppose the index returns only 1 and 3 in a single window
+from 1 through 3. Even with refresh enabled, replay skips the check for 2. The actor can receive events 1 and 3 and
+then `RecoveryCompleted` with `lastSequenceNr = 3`, both when the base table holds event 2 and when 2 was never
+written. These recovery examples used a synchronous non-DAX v2 client and controlled DynamoDB Local query responses
+at [`aeb6a5eb`](https://github.com/j5ik2o/pekko-persistence-dynamodb/commit/aeb6a5eb5ecd10f8fdf023b6e628dcce378437b6). Natural GSI propagation delays on AWS remain unmeasured.
 
 Note these operational limits:
 
 - Recovery fails with `IllegalStateException` if waiting for a lagging index entry exceeds `recovery-event-timeout`
   (default 30 seconds when unset) or if re-reads of rows that returned an error (`Unknown`) exceed
   `4 * replay-batch-size`.
-- This guarantee does not cover tables whose `partition-key-resolver-class-name` or `sort-key-resolver-class-name`
+- These base-table checks do not cover tables whose `partition-key-resolver-class-name` or `sort-key-resolver-class-name`
   changed after rows were written without migrating those rows, because strong reads look up the base table using the
   current key resolvers.
 - If `replay-batch-refresh-interval` is set together with a custom driver factory whose driver does not implement
