@@ -1,4 +1,4 @@
-"""Check the repository's adoption of the canonical aislop gate (j5ik2o/ci, tag aislop-check-v8).
+"""Check the repository's adoption of the canonical aislop gate (j5ik2o/ci, tag aislop-check-v12).
 
 The canonical checker and bootstrap live in j5ik2o/ci. This repository keeps
 only its own data (the accepted list) and a verbatim copy of the bootstrap.
@@ -20,10 +20,10 @@ PIN = SCRIPTS / "aislop-check-pin.json"
 ACCEPTED = SCRIPTS / "aislop-accepted.json"
 PACKAGE = ROOT / "package.json"
 
-PINNED_REF = "aislop-check-v8"
-PINNED_BOOTSTRAP_SHA256 = "3b9687a00459eb4ee84148eb76350e1e9ddcefe82b734337ee469194d427f57d"
-PINNED_CHECKER_SHA256 = "e4d261ba7970e07f2e8c4c5f91bd8ed9d4b7762d5f21f15a0fed72fb92fe4437"
-PINNED_TEST_SHA256 = "0af09dbe52df884a005cf1dc4fe334d626e4b36e9b184a18e5914d07c8ab6b22"
+PINNED_REF = "aislop-check-v12"
+PINNED_BOOTSTRAP_SHA256 = "04188dfc7f00c93c2938bba3d3a036ddbb4f16a85b2015dea236b1ab035c7e35"
+PINNED_CHECKER_SHA256 = "a577a582a962c804e920cffce7ce41fd1ed6ca7627e34715b37c3c103d44a1c9"
+PINNED_TEST_SHA256 = "84456200dc2eb37340505d11f60932b92d6bfaa823de63bcaa4039e81c51de1b"
 
 V2_HASHES = {
     "3cb6f3059008382927c73f10be2ea2cdede9c31ff4821f36c6cb074f9873453a",
@@ -124,7 +124,7 @@ class PackageTest(unittest.TestCase):
         self.package = json.loads(PACKAGE.read_text(encoding="utf-8"))
 
     def test_aislop_is_pinned_exactly(self):
-        self.assertEqual(self.package["devDependencies"]["aislop"], "0.22.2")
+        self.assertEqual(self.package["devDependencies"]["aislop"], "0.24.0")
 
     def test_scripts_run_the_bootstrap(self):
         scripts = self.package["scripts"]
