@@ -11,7 +11,8 @@ pull_request edited, so edited is subscribed and only edits that keep the base a
 skipped. The definition before the fix, the definition without edited, a
 definition with issue_comment or pull_request_review_comment re-added, a
 definition without the job if, and an if that skips bot reviews with no body are
-replayed as negative controls. Uses only the standard library.
+replayed as negative controls. Parses the workflow with PyYAML and rejects
+duplicate mapping keys.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ import re
 import unittest
 from pathlib import Path
 from typing import Literal
+
+import yaml
 
 WORKFLOW = (
     Path(__file__).resolve().parents[2]
@@ -184,36 +187,99 @@ def evaluate(expression: str, context: dict):
 Triggers = dict[str, "set[str] | None"]
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that rejects duplicate mapping keys."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeyLoader, node: yaml.MappingNode, deep: bool = False
+) -> dict:
+    mapping: dict = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"duplicate YAML key: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
+def _load_workflow(text: str) -> dict:
+    data = yaml.load(text, Loader=_UniqueKeyLoader)
+    if not isinstance(data, dict):
+        raise ValueError(f"workflow root must be a mapping, got {type(data).__name__}")
+    return data
+
+
+def _get_on_block(data: dict) -> dict:
+    # PyYAML SafeLoader follows YAML 1.1 and parses an unquoted `on:` key as True.
+    if "on" in data:
+        on_block = data["on"]
+    elif True in data:
+        on_block = data[True]
+    else:
+        raise ValueError("workflow has no 'on:' trigger block")
+    if not isinstance(on_block, dict):
+        raise ValueError(f"'on:' block must be a mapping, got {type(on_block).__name__}")
+    return on_block
+
+
 def read_definition(text: str) -> tuple[Triggers, str]:
     """Return the events under on: with their types (None for any), and the if of the refresh job."""
-    on_block = re.search(r"^on:\n((?:[ #].*\n|\n)*)", text, re.MULTILINE).group(1)
+    data = _load_workflow(text)
+    on_block = _get_on_block(data)
     triggers: Triggers = {}
-    for name, body in re.findall(r"^  ([a-z_]+):\n?((?:    .*\n)*)", on_block, re.MULTILINE):
-        types = re.search(r"^    types: \[(.*)\]$", body, re.MULTILINE)
-        triggers[name] = (
-            {t.strip() for t in types.group(1).split(",")} if types else None
-        )
-    block = re.search(r"^  refresh:\n((?:    .*\n)*)", text, re.MULTILINE).group(1)
-    folded = re.search(r"^    if: >-\n((?:      .*\n)+)", block, re.MULTILINE)
-    inline = re.search(r"^    if: (?!>-)(.+)$", block, re.MULTILINE)
-    if folded:
-        job_if = " ".join(line.strip() for line in folded.group(1).splitlines())
-    elif inline:
-        job_if = inline.group(1)
-    else:
+    for name, config in on_block.items():
+        if not isinstance(name, str):
+            raise ValueError(f"trigger name must be a string, got {name!r}")
+        if config is None or isinstance(config, list):
+            triggers[name] = None
+        elif isinstance(config, dict):
+            if "types" not in config:
+                triggers[name] = None
+            else:
+                raw_types = config["types"]
+                if not isinstance(raw_types, list) or not all(
+                    isinstance(t, str) for t in raw_types
+                ):
+                    raise ValueError(f"invalid types for {name!r}: {raw_types!r}")
+                triggers[name] = set(raw_types)
+        else:
+            raise ValueError(f"unsupported trigger config for {name!r}: {config!r}")
+
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict) or not isinstance(jobs.get("refresh"), dict):
+        raise ValueError("workflow must define jobs.refresh")
+    raw_if = jobs["refresh"].get("if")
+    if raw_if is None:
         job_if = "true"
-    job_if = job_if.strip()
-    if job_if.startswith("${{") and job_if.endswith("}}"):
-        job_if = job_if[3:-2].strip()
+    elif isinstance(raw_if, str):
+        job_if = raw_if.strip()
+        if job_if.startswith("${{") and job_if.endswith("}}"):
+            job_if = job_if[3:-2].strip()
+    else:
+        raise ValueError(f"unsupported jobs.refresh.if: {raw_if!r}")
     return triggers, job_if
 
 
-def pull_request_filters(text: str) -> dict[str, str]:
-    """Return the filters under on.pull_request, such as branches and types, as written."""
-    block = re.search(r"^  pull_request:\n((?:    .*\n)*)", text, re.MULTILINE)
-    if block is None:
+def pull_request_filters(text: str) -> dict[str, list[str]]:
+    """Return the structured branches and types filters under on.pull_request."""
+    on_block = _get_on_block(_load_workflow(text))
+    pr = on_block.get("pull_request")
+    if not isinstance(pr, dict):
         return {}
-    return dict(re.findall(r"^    ([a-z_-]+): (.+)$", block.group(1), re.MULTILINE))
+    result: dict[str, list[str]] = {}
+    for key in ("branches", "types"):
+        if key in pr:
+            value = pr[key]
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                raise ValueError(f"invalid on.pull_request.{key}: {value!r}")
+            result[key] = value
+    return result
 
 
 def sender(login: str) -> dict:
@@ -366,8 +432,18 @@ class ReviewThreadResolutionTriggers(unittest.TestCase):
     def test_every_new_head_on_main_gets_a_run(self):
         self.assertEqual(
             pull_request_filters(WORKFLOW.read_text(encoding="utf-8")),
-            {"branches": "[main]", "types": "[opened, synchronize, reopened, edited]"},
+            {"branches": ["main"], "types": ["opened", "synchronize", "reopened", "edited"]},
         )
+
+    def test_block_sequence_types_are_parsed_and_duplicate_keys_rejected(self):
+        block_seq = WORKFLOW.read_text(encoding="utf-8").replace(
+            "types: [submitted, edited, dismissed]",
+            "types:\n      - edited\n      - dismissed",
+        )
+        self.assertIn("bot review with a body: no run (expected evaluated)", violations(*read_definition(block_seq)))
+        dup = "on:\n  pull_request:\n    types: [opened]\n  pull_request:\n    types: [synchronize]\njobs:\n  refresh:\n    uses: x\n"
+        with self.assertRaisesRegex(ValueError, "duplicate YAML key"):
+            read_definition(dup)
 
     def test_before_the_fix_comments_ran_on_main_and_pushes_got_no_status(self):
         self.assertEqual(
