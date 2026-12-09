@@ -106,7 +106,7 @@ jobs:
                   scala=true ;;
               esac
               case "$path" in
-                tools/*|.github/workflows/tools-tests.yml|.github/workflows/ci.yml|.github/workflows/quint-scheduled.yml|.github/scripts/*) tools=true ;;
+                tools/*|.github/workflows/tools-tests.yml|.github/workflows/ci.yml|.github/workflows/quint-scheduled.yml|.github/workflows/review-thread-resolution.yml|.github/scripts/*) tools=true ;;
               esac
               case "$path" in
                 specs/*|tools/quint-check-specs.sh|tools/quint-scheduled-steps.sh|package.json|package-lock.json|.github/workflows/ci.yml) quint_seed=true ;;
