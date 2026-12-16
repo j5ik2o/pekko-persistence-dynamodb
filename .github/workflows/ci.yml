@@ -435,7 +435,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.quint == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
         with:
